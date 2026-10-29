@@ -245,8 +245,15 @@ def main():
     p.add_argument(
         "--stored", type=int, default=0, help="slots stored to partials, then reduced"
     )
+    p.add_argument("--occ", type=int, default=1, choices=[1, 2], help="WGs per CU")
     a = p.parse_args()
-    kw = {"rows": a.tile_rows, "turn_n": a.turn_n, "ring": a.ring, "stored": a.stored}
+    kw = {
+        "rows": a.tile_rows,
+        "turn_n": a.turn_n,
+        "ring": a.ring,
+        "stored": a.stored,
+        "occ": a.occ,
+    }
     rows = {"custom": tuple(a.shape)} if a.shape else {r: ROWS[r] for r in a.rows}
     for name, shape in rows.items():
         c = make_case(*shape, seed=a.seed)

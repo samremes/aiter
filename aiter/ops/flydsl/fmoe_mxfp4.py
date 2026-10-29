@@ -26,7 +26,7 @@ set_slp_vectorize_once_used(launch_fmoe_mxfp4, False)
 COLS = 256
 
 # Compiled launchers by their Constexprs
-# (D, I, cols, slices, grid, admit, dn_depth, rows, turn_n, ring, stored).
+# (D, I, cols, slices, grid, admit, dn_depth, rows, turn_n, ring, stored, occ).
 _COMPILED: dict[tuple, flyc.CompiledFunction] = {}
 _SEM: dict[torch.device, Tensor] = {}
 
@@ -61,12 +61,13 @@ def fmoe_mxfp4_config(inter_dim: int, rows: int = 64):
             return slices, turn_n, ring
 
 
-def fmoe_grid(device: torch.device, inter_dim: int, slices: int) -> int:
-    """One workgroup per CU, rounded down so the grid splits evenly into XCDs
-    and column tiles."""
+def fmoe_grid(device: torch.device, inter_dim: int, slices: int, occ: int = 1) -> int:
+    """``occ`` workgroups per CU, rounded down so the grid splits evenly into
+    XCDs and column tiles."""
     ps_deno = inter_dim // (COLS * slices)
     step = math.lcm(ps_deno, 16)
-    return torch.cuda.get_device_properties(device).multi_processor_count // step * step
+    cus = torch.cuda.get_device_properties(device).multi_processor_count
+    return cus * occ // step * step
 
 
 def fmoe_mxfp4_g1u1_flydsl(
@@ -89,6 +90,7 @@ def fmoe_mxfp4_g1u1_flydsl(
     ring: int | None = None,
     stored: int = 0,
     topk: int | None = None,
+    occ: int = 1,
 ) -> Tensor:
     """``out[t] += sum_k w_k * down(silu(gate(x_t)) * up(x_t))`` for sorted
     ``rows``-row blocks; ``out`` must be zeroed by the caller.
@@ -106,7 +108,7 @@ def fmoe_mxfp4_g1u1_flydsl(
     a reduce pass then adds them into ``out``. It moves output work from the
     L2 atomic units (one bf16 pair per clock and channel) to HBM bandwidth.
     With ``stored == topk`` the reduce writes ``out``, which then needs no
-    zeroing.
+    zeroing. ``occ``: workgroups per CU (2 needs ring 2 and half the LDS).
     """
     tokens = x_q.shape[0]
     model_dim = x_q.shape[1] * 2
@@ -131,7 +133,7 @@ def fmoe_mxfp4_g1u1_flydsl(
         )
     else:
         partial = out
-    grid = fmoe_grid(x_q.device, inter_dim, slices)
+    grid = fmoe_grid(x_q.device, inter_dim, slices, occ)
     constexprs = (
         model_dim,
         inter_dim,
@@ -144,6 +146,7 @@ def fmoe_mxfp4_g1u1_flydsl(
         turn_n,
         ring,
         stored,
+        occ,
     )
     tensors = (
         out,

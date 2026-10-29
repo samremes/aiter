@@ -95,6 +95,7 @@ from aiter.ops.flydsl.kernels.mxfp4_gemm_common import _e8m0_from_amax
 
 WAVE = 64
 THREADS = 256
+LDS_BYTES = 160 * 1024  # gfx950 LDS a CU
 STEP_K = 512  # K per gate/up step: two 256-K halves, four MFMAs
 ADMIT_WAIT = 5000  # longest down-admission wait, 100 MHz ticks (50 us)
 COLS = (256,)  # columns of one slice
@@ -223,9 +224,11 @@ def launch_fmoe_mxfp4(
     TURN_N: Constexpr[int],
     ring: Constexpr[int],
     stored: Constexpr[int],
+    occ: Constexpr[int],
 ):
     check_config(D, I, cols, slices, dn_depth, ROWS, TURN_N, ring)
     lm = lds_map(ROWS, TURN_N, cols, slices)
+    assert occ in (1, 2) and lm["end"] * occ <= LDS_BYTES, "workgroups a CU"
     PANEL = lm["panel"]
     RELAY_PITCH = lm["pitch"]
     RELAY = lm["relay"]
@@ -263,6 +266,7 @@ def launch_fmoe_mxfp4(
     kernel_name = format_kernel_name(
         f"fmoe_mxfp4_g1u1_silu_{ROWS}x{cols}x{slices}_t{TURN_N}_r{ring}_d{D}_i{I}"
         + (f"_p{stored}" if stored else "")
+        + (f"_o{occ}" if occ > 1 else "")
         + (f"_ko{'_'.join(sorted(KO))}_aux{AUX}" if KO or AUX >= 0 else "")
     )
 
@@ -1182,5 +1186,5 @@ def launch_fmoe_mxfp4(
         fx.Int64(fx.ptrtoint(arg_p)),
         i32_tokens,
         i32_experts,
-        value_attrs={"rocdl.waves_per_eu": 1},
+        value_attrs={"rocdl.waves_per_eu": occ},
     ).launch(grid=(grid, 1, 1), block=(THREADS, 1, 1), stream=stream)
