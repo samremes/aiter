@@ -133,6 +133,7 @@ def run_kernel(c, sq, slices=None, admit=0, **kw):
     sti, sw, sei, nvi, out, xq, xs = sq
     out.zero_()
     kw.setdefault("rows", sq_rows(sq))
+    kw.setdefault("topk", c["topk"])
     return fmoe_mxfp4_g1u1_flydsl(
         out,
         xq,
@@ -156,6 +157,7 @@ def run_flydsl(c, slices=None, admit=0, **kw):
     from aiter.ops.flydsl.fmoe_mxfp4 import fmoe_mxfp4_g1u1_flydsl
 
     sti, sw, sei, nvi, out, xq, xs = sort_quant(c, kw.get("rows", 64))
+    kw.setdefault("topk", c["topk"])
     return fmoe_mxfp4_g1u1_flydsl(
         out,
         xq,
@@ -240,8 +242,11 @@ def main():
     p.add_argument("--tile-rows", type=int, default=64, choices=[64, 128])
     p.add_argument("--turn-n", type=int, choices=[128, 256])
     p.add_argument("--ring", type=int, choices=[2, 4])
+    p.add_argument(
+        "--stored", type=int, default=0, help="slots stored to partials, then reduced"
+    )
     a = p.parse_args()
-    kw = {"rows": a.tile_rows, "turn_n": a.turn_n, "ring": a.ring}
+    kw = {"rows": a.tile_rows, "turn_n": a.turn_n, "ring": a.ring, "stored": a.stored}
     rows = {"custom": tuple(a.shape)} if a.shape else {r: ROWS[r] for r in a.rows}
     for name, shape in rows.items():
         c = make_case(*shape, seed=a.seed)

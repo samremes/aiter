@@ -18,14 +18,15 @@ from .kernels.fmoe_mxfp4_gfx950 import (
     lds_bytes,
 )
 from .kernels.kernels_common import set_slp_vectorize_once_used
-from .kernels.tensor_shim import _compile_and_run, ptr_arg
+from .kernels.moe_reduce import compile_moe_reduction
+from .kernels.tensor_shim import _compile_and_run, _run_compiled, ptr_arg
 
 set_slp_vectorize_once_used(launch_fmoe_mxfp4, False)
 
 COLS = 256
 
 # Compiled launchers by their Constexprs
-# (D, I, cols, slices, grid, admit, dn_depth, rows, turn_n, ring).
+# (D, I, cols, slices, grid, admit, dn_depth, rows, turn_n, ring, stored).
 _COMPILED: dict[tuple, flyc.CompiledFunction] = {}
 _SEM: dict[torch.device, Tensor] = {}
 
@@ -86,6 +87,8 @@ def fmoe_mxfp4_g1u1_flydsl(
     rows: int = 64,
     turn_n: int | None = None,
     ring: int | None = None,
+    stored: int = 0,
+    topk: int | None = None,
 ) -> Tensor:
     """``out[t] += sum_k w_k * down(silu(gate(x_t)) * up(x_t))`` for sorted
     ``rows``-row blocks; ``out`` must be zeroed by the caller.
@@ -98,6 +101,12 @@ def fmoe_mxfp4_g1u1_flydsl(
     ``dn_depth``: down weight buffers (units in flight + 1).
     ``turn_n``: down output columns per turn; ``ring``: gate/up weight phases
     buffered (both default per ``fmoe_mxfp4_config``).
+    ``stored``: routing slots (of ``topk``) whose rows the kernel stores into a
+    ``[T, stored, D]`` bf16 partial buffer instead of adding them atomically;
+    a reduce pass then adds them into ``out``. It moves output work from the
+    L2 atomic units (one bf16 pair per clock and channel) to HBM bandwidth.
+    With ``stored == topk`` the reduce writes ``out``, which then needs no
+    zeroing.
     """
     tokens = x_q.shape[0]
     model_dim = x_q.shape[1] * 2
@@ -113,6 +122,15 @@ def fmoe_mxfp4_g1u1_flydsl(
             d_slices if turn_n == d_turn else fmoe_mxfp4_slices(inter_dim, rows, turn_n)
         )
     check_config(model_dim, inter_dim, COLS, slices, dn_depth, rows, turn_n, ring)
+    if stored:
+        assert topk is not None and 0 < stored <= topk, "stored needs topk"
+        # A stored row must be one tile's whole sum: no column split.
+        assert slices * COLS == inter_dim, "stored needs slices * 256 == inter_dim"
+        partial = _partial(
+            out.device, max(tokens * stored, sorted_ids.numel()) * model_dim
+        )
+    else:
+        partial = out
     grid = fmoe_grid(x_q.device, inter_dim, slices)
     constexprs = (
         model_dim,
@@ -125,6 +143,7 @@ def fmoe_mxfp4_g1u1_flydsl(
         rows,
         turn_n,
         ring,
+        stored,
     )
     tensors = (
         out,
@@ -139,17 +158,59 @@ def fmoe_mxfp4_g1u1_flydsl(
         w1_scale,
         w2_scale,
         _semaphore(x_q.device),
+        partial,
     )
     stream = torch.cuda.current_stream(x_q.device)
     args = (*map(ptr_arg, tensors), tokens, experts, stream, *constexprs)
     compiled = _COMPILED.get(constexprs)
     if compiled is not None:
         compiled(*args)
-        return out
-    compiled = _compile_and_run(launch_fmoe_mxfp4, *args)
-    if compiled is not None:
-        _COMPILED[constexprs] = compiled
+    else:
+        compiled = _compile_and_run(launch_fmoe_mxfp4, *args)
+        if compiled is not None:
+            _COMPILED[constexprs] = compiled
+    if stored:
+        fmoe_reduce(partial, out, tokens, stored, accumulate=stored < topk)
     return out
+
+
+def fmoe_reduce(
+    partial: Tensor, out: Tensor, tokens: int, stored: int, accumulate: bool
+) -> None:
+    """``out (+)= partial[T, stored, D].sum(1)`` with aiter's FlyDSL topk reduce."""
+    model_dim = out.shape[-1]
+    exe = compile_moe_reduction(
+        topk=stored, model_dim=model_dim, dtype_str="bf16", accumulate=accumulate
+    )
+    empty = _EMPTY_I32.get(out.device)
+    if empty is None:
+        empty = _EMPTY_I32[out.device] = torch.empty(
+            0, dtype=torch.int32, device=out.device
+        )
+    stream = torch.cuda.current_stream(out.device)
+    _run_compiled(
+        exe,
+        ptr_arg(partial),
+        ptr_arg(out),
+        ptr_arg(empty),
+        ptr_arg(empty),
+        ptr_arg(empty),
+        tokens,
+        stream,
+    )
+
+
+_EMPTY_I32: dict[torch.device, Tensor] = {}
+_PARTIAL: dict[torch.device, Tensor] = {}
+
+
+def _partial(device: torch.device, numel: int) -> Tensor:
+    """The stored-partials scratch (bf16), grown on demand; every element the
+    reduce reads is written by the kernel, so it is never zeroed."""
+    buf = _PARTIAL.get(device)
+    if buf is None or buf.numel() < numel:
+        buf = _PARTIAL[device] = torch.empty(numel, dtype=torch.bfloat16, device=device)
+    return buf
 
 
 __all__ = [
@@ -158,4 +219,5 @@ __all__ = [
     "fmoe_mxfp4_config",
     "fmoe_mxfp4_g1u1_flydsl",
     "fmoe_mxfp4_slices",
+    "fmoe_reduce",
 ]
