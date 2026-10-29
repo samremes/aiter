@@ -105,9 +105,11 @@ RINGS = (2, 4)  # gate/up weight buffers, one phase (kh, projection) each
 # Profiling knockouts (wrong results): FMOE_KO=gu_mfma,gu_w,gu_dma,dn_mfma,dn_w,atomic,store
 # (store: plain bf16 stores in place of the output atomics; hot: all output to
 # token rows 0..127, an L2-resident target; sorted: partials at the sorted row;
-# narrow: stored partials a dword a lane, not 16 bytes)
+# narrow: stored partials a dword a lane, not 16 bytes; phot: wide partial
+# stores to token rows 0..15, an L2-resident target; wait: barrier waits)
 KO = set(filter(None, os.environ.get("FMOE_KO", "").split(",")))
 AUX = int(os.environ.get("FMOE_AUX", "-1"))  # raw atomic cache-policy bits
+SAUX = int(os.environ.get("FMOE_SAUX", "0"))  # partial-store cache-policy bits
 
 
 def h_kq(cols, slices):
@@ -118,9 +120,11 @@ def h_kq(cols, slices):
 def lds_map(rows, turn_n, cols, slices, ws=0):
     """LDS offsets, bytes. The down relay overlays the gate/up token panels,
     which are dead by then; at offset 0 every relay access folds its constant
-    part into the 16-bit ds offset. Under ``ws`` the output waves drain the
-    last turn during the next tile's first step, so the relay sits above the
-    panels. The token scales, h panels and h scales sit above both."""
+    part into the 16-bit ds offset. Under ``ws`` the relay is live during
+    gate/up (the output waves drain the last turn during the next tile's
+    first step; ``ws`` 2 runs down beside gate/up), so it sits above the
+    panels. The token scales, h panels and h scales sit above both; ``ws`` 2
+    double-buffers h."""
     panel = rows * 256  # one token panel: (kh 2, group rows/16, token 16, 128 B)
     pitch = turn_n + 8  # bf16 per relay row; the pad staggers banks
     relay = rows * pitch * 2
@@ -131,8 +135,10 @@ def lds_map(rows, turn_n, cols, slices, ws=0):
     off_xs = max(off_relay + 2 * relay, 2 * panel)
     off_stage = off_xs + 2 * (rows // 16) * 256  # one h panel per column slice
     h_panel = cols // 256 * rows * 128  # (group rows/16, token 16, 128 B) per 256 K
-    off_hs = off_stage + slices * h_panel
-    end = off_hs + h_kq(cols, slices) * (rows // 16) * 256
+    nh = 2 if ws == 2 else 1
+    off_hs = off_stage + nh * slices * h_panel
+    hs_bytes = h_kq(cols, slices) * (rows // 16) * 256
+    end = off_hs + nh * hs_bytes
     assert off_stage % 1024 == 0
     return {
         "panel": panel,
@@ -143,12 +149,24 @@ def lds_map(rows, turn_n, cols, slices, ws=0):
         "off_stage": off_stage,
         "h_panel": h_panel,
         "off_hs": off_hs,
+        "hs_bytes": hs_bytes,
         "end": end,
     }
 
 
-def lds_bytes(cols, slices, rows=64, turn_n=256):
-    return lds_map(rows, turn_n, cols, slices)["end"]
+def lds_bytes(cols, slices, rows=64, turn_n=256, ws=0):
+    return lds_map(rows, turn_n, cols, slices, ws)["end"]
+
+
+def pp_rates(slices, turn_n):
+    """``ws`` 2: barriers a gate/up step and a down turn, so both roles pass
+    the same count a tile (slices * n_steps * a == n_turns * b) with the down
+    turns spread evenly over the gate/up steps."""
+    k = slices * turn_n  # down turns per gate/up step, times STEP_K
+    if k % STEP_K == 0:
+        return 1, k // STEP_K
+    assert STEP_K % k == 0 and STEP_K // k in (2, 4)
+    return STEP_K // k, 1
 
 
 def down_group(slices, dn_depth):
@@ -176,7 +194,15 @@ def step_plan(ring, last):
 
 
 def check_config(
-    model_dim, inter_dim, cols, slices=1, dn_depth=2, rows=64, turn_n=256, ring=4
+    model_dim,
+    inter_dim,
+    cols,
+    slices=1,
+    dn_depth=2,
+    rows=64,
+    turn_n=256,
+    ring=4,
+    ws=0,
 ):
     if rows not in ROW_TILES or turn_n not in TURNS or ring not in RINGS:
         raise ValueError(f"rows {rows}, turn {turn_n}, ring {ring}: unsupported")
@@ -186,7 +212,7 @@ def check_config(
         raise ValueError(
             f"inter_dim {inter_dim} does not split into {slices} slices of {cols} columns"
         )
-    if lds_bytes(cols, slices, rows, turn_n) > 160 * 1024:
+    if lds_bytes(cols, slices, rows, turn_n, ws) > 160 * 1024:
         raise ValueError(f"{slices} slices of {cols} columns do not fit LDS")
     if model_dim % (2 * STEP_K):
         # Even step count: a slice's last step and the next prologue use
@@ -230,11 +256,13 @@ def launch_fmoe_mxfp4(
     occ: Constexpr[int],
     ws: Constexpr[int],
 ):
-    check_config(D, I, cols, slices, dn_depth, ROWS, TURN_N, ring)
+    check_config(D, I, cols, slices, dn_depth, ROWS, TURN_N, ring, ws)
     lm = lds_map(ROWS, TURN_N, cols, slices, ws)
     assert occ in (1, 2) and lm["end"] * occ <= LDS_BYTES, "workgroups a CU"
-    assert ws in (0, 1) and not (ws and occ > 1), "output waves at one WG a CU"
-    threads = THREADS * (1 + ws)  # ws: four output waves after the compute ones
+    assert ws in (0, 1, 2) and not (ws and occ > 1), "eight waves at one WG a CU"
+    pp = ws == 2  # ping-pong: gate/up waves 0-3, down + output waves 4-7
+    threads = THREADS * (2 if ws else 1)  # four more waves after waves 0-3
+    HS_BYTES = lm["hs_bytes"]
     PANEL = lm["panel"]
     RELAY_PITCH = lm["pitch"]
     RELAY = lm["relay"]
@@ -253,8 +281,15 @@ def launch_fmoe_mxfp4(
         if admit
         else grid * (2 * TURN_N + slices * cols) // (8 * TURN_N)
     )
+    if pp:
+        down_limit = grid  # down never waits on gate/up: no admission
     n_steps = D // STEP_K
     n_turns = D // TURN_N
+    # ws 2: barriers a gate/up step (pp_a) and a down turn (pp_b); both roles
+    # pass n_pp a round (+1: the h handoff).
+    pp_a, pp_b = pp_rates(slices, TURN_N) if pp else (1, 1)
+    n_pp = n_turns * pp_b + 1
+    assert not pp or slices * n_steps * pp_a == n_turns * pp_b
     n_j = cols // 64  # 16-column MFMA tiles per wave
     n_pairs = n_j // 2  # their 32-row scale groups
     n_t = TURN_N // 64  # 16-column down tiles per wave
@@ -273,8 +308,9 @@ def launch_fmoe_mxfp4(
         f"fmoe_mxfp4_g1u1_silu_{ROWS}x{cols}x{slices}_t{TURN_N}_r{ring}_d{D}_i{I}"
         + (f"_p{stored}" if stored else "")
         + (f"_o{occ}" if occ > 1 else "")
-        + ("_ws" if ws else "")
+        + ("_ws" if ws == 1 else "_pp" if ws == 2 else "")
         + (f"_ko{'_'.join(sorted(KO))}_aux{AUX}" if KO or AUX >= 0 else "")
+        + (f"_saux{SAUX}" if SAUX else "")
     )
 
     @fx.struct
@@ -305,9 +341,11 @@ def launch_fmoe_mxfp4(
         lane = tid % WAVE
         lane16 = lane % 16
         kgrp = lane // 16
-        # The wave whose relay rows this wave merges: under ws, output wave
-        # 4 + w merges compute wave w's rows.
-        mw = wave % 4 if const_expr(ws) else wave
+        # The wave's index in its role (waves 4-7 are the output waves under
+        # ws 1, the down waves under ws 2), and the wave whose relay rows it
+        # merges: under ws 1, output wave 4 + w merges compute wave w's rows.
+        cw = wave % 4 if const_expr(ws) else wave
+        mw = cw
 
         def _buffer(base, elem, align, nbytes):
             ptr_ty = fx.PointerType.get(
@@ -346,8 +384,8 @@ def launch_fmoe_mxfp4(
         atomic_bf16x2 = fx.make_copy_atom(
             fx.rocdl.BufferAtomicPkAdd(BFloat16), BFloat16
         )
-        store_bf16x2 = fx.make_copy_atom(fx.rocdl.BufferCopy32b(), BFloat16)
-        store_x4 = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), 32)
+        store_bf16x2 = fx.make_copy_atom(fx.rocdl.BufferCopy32b(SAUX), BFloat16)
+        store_x4 = fx.make_copy_atom(fx.rocdl.BufferCopy128b(SAUX), 32)
         if const_expr("store" in KO):
             atomic_bf16x2 = fx.make_copy_atom(fx.rocdl.BufferCopy32b(), BFloat16)
 
@@ -415,13 +453,27 @@ def launch_fmoe_mxfp4(
         # LDS past 64 KiB goes through per-lane bases. The h panels: B reads
         # (chunk half mm) and the requant's 2-byte writes (column pair p: chunk
         # 4 p + w, byte 2 kgrp; the odd tile of the pair is 8 bytes on).
-        st_b = [opaque(OFF_STAGE // 4 + b_off[mm]) for mm in range_constexpr(2)]
-        st_w = [
-            opaque((OFF_STAGE + panel_off(lane16, p * 64 + wave * 16 + kgrp * 2)) // 2)
-            for p in range_constexpr(n_pairs)
-        ]
-        hs_w = opaque(off_hs + (wave * 16 + lane16) * 4)  # bytes
-        hs_r = opaque(off_hs // 4 + lane)
+        def h_bases(hb):
+            """The h panel and h scale bases of h buffer ``hb`` (0 but under
+            ws 2): B reads, requant writes, scale writes and reads."""
+            hp = hb * (slices * h_panel // 4)  # i32
+            hq = hb * (HS_BYTES // 4)
+            st_b = [
+                opaque(OFF_STAGE // 4 + hp + b_off[mm]) for mm in range_constexpr(2)
+            ]
+            st_w = [
+                opaque(
+                    (OFF_STAGE + panel_off(lane16, p * 64 + wave * 16 + kgrp * 2)) // 2
+                    + hp * 2
+                )
+                for p in range_constexpr(n_pairs)
+            ]
+            hs_w = opaque(off_hs + hq * 4 + (wave * 16 + lane16) * 4)  # bytes
+            hs_r = opaque(off_hs // 4 + hq + lane)
+            return st_b, st_w, hs_w, hs_r
+
+        if const_expr(not pp):
+            h_base0 = h_bases(0)
         xs_r = opaque(OFF_XS // 4 + lane)
         # One base per relay slot: past the first slot a 128-row relay's
         # offsets overflow the 16-bit ds offset.
@@ -429,7 +481,7 @@ def launch_fmoe_mxfp4(
             opaque(
                 (OFF_RELAY + slot * RELAY) // 2
                 + lane16 * RELAY_PITCH
-                + wave * 32
+                + cw * 32
                 + kgrp * 4
             )
             for slot in range_constexpr(2)
@@ -565,8 +617,35 @@ def launch_fmoe_mxfp4(
             """``gpu.barrier`` that is never merged into an adjacent one (the
             canonicalizer drops back-to-back barriers): under ``ws`` the output
             waves count the compute waves' barriers one for one."""
+            if const_expr("wait" in KO):
+                t_in = now()
             llvm.inline_asm(None, [], "", "", has_side_effects=True)
             gpu.barrier()
+            if const_expr("wait" in KO):  # noqa: SIM102
+                # Barrier wait ticks of waves 0 and 4, summed over the launch.
+                if tid % THREADS == 0:
+                    at = arg_sem + fx.Int64(16 + 16384 + bid * 2 + tid // THREADS) * 4
+                    llvm.atomicrmw(
+                        llvm.AtomicBinOp.add,
+                        llvm.inttoptr(ir.Type.parse("!llvm.ptr<1>"), at.ir_value()),
+                        (now() - t_in).ir_value(),
+                        llvm.AtomicOrdering.monotonic,
+                        syncscope="agent",
+                        alignment=4,
+                    )
+
+        def step_barrier():
+            """The gate/up step and down turn barrier: unmergeable under ws 2,
+            where the two roles count each other's barriers."""
+            if const_expr(pp):
+                barrier()
+            else:
+                gpu.barrier()
+
+        def idle(n):
+            """ws 2: a role with no tile this round passes the other's barriers."""
+            for _ in range(n):
+                barrier()
 
         def trace(it, k):
             """KO=trace: the clock at point k of tile it, at sem[16 + ...]."""
@@ -709,6 +788,8 @@ def launch_fmoe_mxfp4(
                     for j in range_constexpr(1, rpi):
                         tok = (lane_row == j).select(out_tok(q * rpi + j), tok)
                         sl_l = (lane_row == j).select(out_slot(q * rpi + j), sl_l)
+                    if const_expr("phot" in KO):
+                        tok = tok & 15
                     p_at = fx.slice(
                         p_i32,
                         (None, (tok * stored + sl_l) * (D // 2) + lane % lpr * 4),
@@ -740,6 +821,8 @@ def launch_fmoe_mxfp4(
                     frag,
                 )
                 st = store_x4.set_value("soffset", turn * (TURN_N // 2))
+                if const_expr("phot" in KO):
+                    tok = tok & 15
                 p_at = fx.slice(
                     p_i32, (None, (tok * stored + sl_l) * (D // 2) + lane % lpr * 4)
                 )
@@ -784,7 +867,9 @@ def launch_fmoe_mxfp4(
 
             return merge
 
-        def compute_tile(eb, nb, row0, it):
+        def compute_tile(eb, nb, row0, it, gu=True, dn=True, hb=0):
+            """Tile (eb, nb): gate/up and requant (``gu``) into h buffer
+            ``hb``, then down and the output (``dn``); ws 2 splits the roles."""
             expert = sload(eids_src, eb)
             e64 = fx.Int64(expert)
             gu_w = _buffer(arg_gu + e64 * (I * D), T.i32, 16, fx.Int64(I * D))
@@ -797,9 +882,13 @@ def launch_fmoe_mxfp4(
                 arg_ds + e64 * (D * I // 32), T.i32, 4, fx.Int64(D * I // 32)
             )
 
+            if const_expr(pp):
+                st_b, st_w, hs_w, hs_r = h_bases(hb)
+            else:
+                st_b, st_w, hs_w, hs_r = h_base0
             # Wave w gathers rows rpw w + 8 b + (l >> 3).
             dma_src = []
-            for b in range_constexpr(rpw // 8):
+            for b in range_constexpr(rpw // 8 * gu):
                 tok = (
                     vload(
                         load_i32, ids_src, row0 + wave * rpw + b * 8 + lane // 8, Int32
@@ -810,7 +899,7 @@ def launch_fmoe_mxfp4(
             # Routing weights of the B lanes, group gi.
             rw_b = [
                 vload(load_f32, rw_src, row0 + gi * 16 + lane16, Float32)
-                for gi in range_constexpr(n_groups)
+                for gi in range_constexpr(n_groups * dn)
             ]
             # Wave w's token-scale blocks bi = n_xsb w + i of the step: 32-row
             # group bi // 2, chunk bi % 2 (i32 units, wave-uniform).
@@ -820,7 +909,7 @@ def launch_fmoe_mxfp4(
                     + (n_xsb * wave + i) % 2
                 )
                 * 64
-                for i in range_constexpr(n_xsb)
+                for i in range_constexpr(n_xsb * gu)
             ]
 
             def issue_tokens(s, buf):
@@ -897,7 +986,7 @@ def launch_fmoe_mxfp4(
                 return out
 
             def down_loads(turn, cs, buf):
-                rt0 = turn * (TURN_N // 16) + 2 * wave
+                rt0 = turn * (TURN_N // 16) + 2 * cw
                 out = []
                 if const_expr("dn_w" in KO):
                     return out
@@ -1006,7 +1095,7 @@ def launch_fmoe_mxfp4(
                 # vmcnt is in order: waiting for the step's DMA means waiting
                 # until only the loads issued after it are in flight.
                 rocdl.s_waitcnt(vmcnt=(ring - 1) * n_phase_loads)
-                gpu.barrier()
+                step_barrier()
                 xs = [
                     [
                         fx.ptr_load(
@@ -1031,224 +1120,253 @@ def launch_fmoe_mxfp4(
                         lambda kh=(ph + 1) // 2: read_tok(buf, 2 * kh, 0),
                         lambda: None,
                     ][ph // 3]
+                    if const_expr(pp and ph > 0 and ph % (4 // pp_a) == 0):
+                        barrier()  # ws 2: one down turn a 4 / pp_a phases
                     rocdl.sched_barrier(0)
                     b0 = phase(ph, xs, side, buf, b0, b_next)
 
-            gate_up_prologue(nb * slices)
-            for sl in range_constexpr(slices):
-                cs = nb * slices + sl
-                for j in range_constexpr(n_j):
-                    for gi in range_constexpr(n_groups):
-                        acc_g[j][gi].store(fx.full(4, 0.0, Float32))
-                        acc_u[j][gi].store(fx.full(4, 0.0, Float32))
-                for s in range(n_steps - 1):
-                    gate_up_step(s, False, cs)
-                gate_up_step(n_steps - 1, True, cs)
+            if const_expr(gu):
+                gate_up_prologue(nb * slices)
+                for sl in range_constexpr(slices):
+                    cs = nb * slices + sl
+                    for j in range_constexpr(n_j):
+                        for gi in range_constexpr(n_groups):
+                            acc_g[j][gi].store(fx.full(4, 0.0, Float32))
+                            acc_u[j][gi].store(fx.full(4, 0.0, Float32))
+                    for s in range(n_steps - 1):
+                        gate_up_step(s, False, cs)
+                    gate_up_step(n_steps - 1, True, cs)
 
-                # h = silu(g) * u.
-                h = [[None] * n_groups for _ in range_constexpr(n_j)]
-                for j in range_constexpr(n_j):
-                    for gi in range_constexpr(n_groups):
-                        g = acc_g[j][gi].load()
-                        u = acc_u[j][gi].load()
-                        vals = []
-                        for r in range_constexpr(4):
-                            e = fx.exp2(g[r] * fx.Float32(-LOG2E), fastmath="afn")
-                            sig = Float32(
-                                rocdl.rcp(T.f32, (fx.Float32(1.0) + e).ir_value())
+                    # h = silu(g) * u.
+                    h = [[None] * n_groups for _ in range_constexpr(n_j)]
+                    for j in range_constexpr(n_j):
+                        for gi in range_constexpr(n_groups):
+                            g = acc_g[j][gi].load()
+                            u = acc_u[j][gi].load()
+                            vals = []
+                            for r in range_constexpr(4):
+                                e = fx.exp2(g[r] * fx.Float32(-LOG2E), fastmath="afn")
+                                sig = Float32(
+                                    rocdl.rcp(T.f32, (fx.Float32(1.0) + e).ir_value())
+                                )
+                                vals.append(g[r] * sig * u[r])
+                            h[j][gi] = vals
+                    # The next slice's first loads, or the first down weights, land
+                    # during the requant.
+                    rocdl.sched_barrier(0)
+                    if const_expr(sl + 1 < slices):
+                        gate_up_prologue(cs + 1)
+                    else:
+                        # Units (turn, slice) 0 .. dn_depth - 2, unit u in buffer u.
+                        for q in range_constexpr((dn_depth - 1) * dn):
+                            load_down(
+                                fx.Int32(q // slices), nb * slices + q % slices, q
                             )
-                            vals.append(g[r] * sig * u[r])
-                        h[j][gi] = vals
-                # The next slice's first loads, or the first down weights, land
-                # during the requant.
-                rocdl.sched_barrier(0)
-                if const_expr(sl + 1 < slices):
-                    gate_up_prologue(cs + 1)
-                else:
-                    # Units (turn, slice) 0 .. dn_depth - 2, unit u in buffer u.
+                    rocdl.sched_barrier(0)
+                    # The per-token 1x32 requant: the pair's two tiles hold the 32
+                    # columns 128 p + 32 w + [0, 32) of the slice, 8 a lane.
+                    for p in range_constexpr(n_pairs):
+                        kb = sl * n_kb + p  # the down GEMM's 128-K block
+                        for gi in range_constexpr(n_groups):
+                            m = fx.Float32(0.0)
+                            for j in range_constexpr(2 * p, 2 * p + 2):
+                                for r in range_constexpr(4):
+                                    m = fx.maxnumf(
+                                        m, fx.maxnumf(h[j][gi][r], -h[j][gi][r])
+                                    )
+                            m = fx.maxnumf(m, m.shuffle_xor(16, WAVE))
+                            m = fx.maxnumf(m, m.shuffle_xor(32, WAVE))
+                            e8, qs = _e8m0_from_amax(m)
+                            # Byte kb % 4 of the (kq, gi) dword of token lane16,
+                            # K block w; the four kgrp lanes store the same byte.
+                            fx.ptr_store(
+                                e8.to(Int8),
+                                fx.add_offset(
+                                    lds_u8,
+                                    hs_w + ((kb // 4) * n_groups + gi) * 256 + kb % 4,
+                                ),
+                            )
+                            for jj in range_constexpr(2):
+                                v = h[2 * p + jj][gi]
+                                pk = rocdl.cvt_scalef32_pk_fp4_f32(
+                                    T.i32,
+                                    fx.Int32(0).ir_value(),
+                                    v[0].ir_value(),
+                                    v[1].ir_value(),
+                                    qs.ir_value(),
+                                    0,
+                                )
+                                pk = rocdl.cvt_scalef32_pk_fp4_f32(
+                                    T.i32,
+                                    pk,
+                                    v[2].ir_value(),
+                                    v[3].ir_value(),
+                                    qs.ir_value(),
+                                    1,
+                                )
+                                off = (
+                                    st_w[p]
+                                    + (sl * h_panel + stack_off(0, gi) + jj * 8) // 2
+                                )
+                                fx.ptr_store(
+                                    Int32(pk).to(Int16), fx.add_offset(lds_i16, off)
+                                )
+                step_barrier()  # ws 2: h of this tile handed to the down waves
+
+            if const_expr(dn):
+                # Admission: wait (bounded) while down_limit workgroups are in down.
+                # (admit 16 lets every workgroup in: no semaphore at all.)
+                if const_expr(down_limit < grid):  # noqa: SIM102 (trace-time if)
+                    if tid == 0:
+                        t_dead = now() + ADMIT_WAIT
+                        while (sem_load() >= down_limit) & (now() - t_dead < 0):
+                            llvm.inline_asm(
+                                None, [], "s_sleep 2", "", has_side_effects=True
+                            )
+                        sem_add(1)
+                if const_expr(not pp):
+                    barrier()
+                if const_expr("trace" in KO and not pp):  # noqa: SIM102
+                    if tid == 0:
+                        trace(it, 1)
+                if const_expr(not gu):
+                    # ws 2: the first down weights (gate/up issues them
+                    # during its requant otherwise).
                     for q in range_constexpr(dn_depth - 1):
                         load_down(fx.Int32(q // slices), nb * slices + q % slices, q)
-                rocdl.sched_barrier(0)
-                # The per-token 1x32 requant: the pair's two tiles hold the 32
-                # columns 128 p + 32 w + [0, 32) of the slice, 8 a lane.
-                for p in range_constexpr(n_pairs):
-                    kb = sl * n_kb + p  # the down GEMM's 128-K block
-                    for gi in range_constexpr(n_groups):
-                        m = fx.Float32(0.0)
-                        for j in range_constexpr(2 * p, 2 * p + 2):
-                            for r in range_constexpr(4):
-                                m = fx.maxnumf(m, fx.maxnumf(h[j][gi][r], -h[j][gi][r]))
-                        m = fx.maxnumf(m, m.shuffle_xor(16, WAVE))
-                        m = fx.maxnumf(m, m.shuffle_xor(32, WAVE))
-                        e8, qs = _e8m0_from_amax(m)
-                        # Byte kb % 4 of the (kq, gi) dword of token lane16,
-                        # K block w; the four kgrp lanes store the same byte.
-                        fx.ptr_store(
-                            e8.to(Int8),
-                            fx.add_offset(
-                                lds_u8,
-                                hs_w + ((kb // 4) * n_groups + gi) * 256 + kb % 4,
+
+                # The h scales, the down B scale: dword (kq, gi), byte kb % 4.
+                hs = [
+                    [
+                        fx.ptr_load(
+                            fx.add_offset(lds_i32, hs_r + (kq * n_groups + gi) * 64)
+                        )
+                        for gi in range_constexpr(n_groups)
+                    ]
+                    for kq in range_constexpr(n_kq)
+                ]
+                if const_expr(ws != 1):
+                    merge = make_merge(row0)
+
+                def epilogue(slot, gi):
+                    """Group gi's results, times the routing weight, into the relay."""
+                    for t in range_constexpr(n_t):
+                        v = y[t][gi].load() * Vec.filled(4, rw_b[gi], Float32)
+                        frag = fx.make_rmem_tensor(4, BFloat16)
+                        frag.store(v.to(BFloat16))
+                        idx = relay_w[slot] + (
+                            gi * 16 * RELAY_PITCH + 128 * (t // 2) + 16 * (t % 2)
+                        )
+                        fx.copy(
+                            write8,
+                            frag,
+                            fx.make_view(
+                                fx.add_offset(lds_bf16, idx), fx.make_layout(4, 1)
                             ),
                         )
-                        for jj in range_constexpr(2):
-                            v = h[2 * p + jj][gi]
-                            pk = rocdl.cvt_scalef32_pk_fp4_f32(
-                                T.i32,
-                                fx.Int32(0).ir_value(),
-                                v[0].ir_value(),
-                                v[1].ir_value(),
-                                qs.ir_value(),
-                                0,
-                            )
-                            pk = rocdl.cvt_scalef32_pk_fp4_f32(
-                                T.i32,
-                                pk,
-                                v[2].ir_value(),
-                                v[3].ir_value(),
-                                qs.ir_value(),
-                                1,
-                            )
-                            off = (
-                                st_w[p]
-                                + (sl * h_panel + stack_off(0, gi) + jj * 8) // 2
-                            )
-                            fx.ptr_store(
-                                Int32(pk).to(Int16), fx.add_offset(lds_i16, off)
-                            )
-            gpu.barrier()
 
-            # Admission: wait (bounded) while down_limit workgroups are in down.
-            # (admit 16 lets every workgroup in: no semaphore at all.)
-            if const_expr(down_limit < grid):  # noqa: SIM102 (trace-time if)
-                if tid == 0:
-                    t_dead = now() + ADMIT_WAIT
-                    while (sem_load() >= down_limit) & (now() - t_dead < 0):
-                        llvm.inline_asm(
-                            None, [], "s_sleep 2", "", has_side_effects=True
+                def down_turn(turn, slot, u0, prev):
+                    """MFMAs of ``turn`` into relay ``slot``, one unit per column slice
+                    (K = cols), the weights of unit u in buffer u % dn_depth;
+                    meanwhile loads the weights dn_depth - 1 units ahead and merges
+                    turn ``prev`` (the other slot)."""
+                    for sl in range_constexpr(slices):
+                        u = u0 + sl
+                        ahead = sl + dn_depth - 1
+                        nxt = turn + ahead // slices
+                        if const_expr(ahead >= slices):
+                            # Past the last turn: re-read it (an L2 hit), unused.
+                            nxt = (nxt < n_turns).select(nxt, fx.Int32(n_turns - 1))
+                        side = down_loads(
+                            nxt,
+                            nb * slices + ahead % slices,
+                            (u + dn_depth - 1) % dn_depth,
                         )
-                    sem_add(1)
-            barrier()
-            if const_expr("trace" in KO):  # noqa: SIM102 (trace-time if)
-                if tid == 0:
-                    trace(it, 1)
+                        w = w_d[u % dn_depth]
+                        sw = s_d[u % dn_depth]
 
-            # The h scales, the down B scale: dword (kq, gi), byte kb % 4.
-            hs = [
-                [
-                    fx.ptr_load(
-                        fx.add_offset(lds_i32, hs_r + (kq * n_groups + gi) * 64)
-                    )
-                    for gi in range_constexpr(n_groups)
-                ]
-                for kq in range_constexpr(n_kq)
-            ]
-            if const_expr(not ws):
-                merge = make_merge(row0)
-
-            def epilogue(slot, gi):
-                """Group gi's results, times the routing weight, into the relay."""
-                for t in range_constexpr(n_t):
-                    v = y[t][gi].load() * Vec.filled(4, rw_b[gi], Float32)
-                    frag = fx.make_rmem_tensor(4, BFloat16)
-                    frag.store(v.to(BFloat16))
-                    idx = relay_w[slot] + (
-                        gi * 16 * RELAY_PITCH + 128 * (t // 2) + 16 * (t % 2)
-                    )
-                    fx.copy(
-                        write8,
-                        frag,
-                        fx.make_view(
-                            fx.add_offset(lds_bf16, idx), fx.make_layout(4, 1)
-                        ),
-                    )
-
-            def down_turn(turn, slot, u0, prev):
-                """MFMAs of ``turn`` into relay ``slot``, one unit per column slice
-                (K = cols), the weights of unit u in buffer u % dn_depth;
-                meanwhile loads the weights dn_depth - 1 units ahead and merges
-                turn ``prev`` (the other slot)."""
-                for sl in range_constexpr(slices):
-                    u = u0 + sl
-                    ahead = sl + dn_depth - 1
-                    nxt = turn + ahead // slices
-                    if const_expr(ahead >= slices):
-                        # Past the last turn: re-read it (an L2 hit), unused.
-                        nxt = (nxt < n_turns).select(nxt, fx.Int32(n_turns - 1))
-                    side = down_loads(
-                        nxt, nb * slices + ahead % slices, (u + dn_depth - 1) % dn_depth
-                    )
-                    w = w_d[u % dn_depth]
-                    sw = s_d[u % dn_depth]
-
-                    def read_dn(gi, frags):
-                        for kb in range_constexpr(n_kb):
-                            frags[kb].store(
-                                read_frag(
-                                    st_b[kb % 2]
-                                    + (sl * h_panel + stack_off(kb // 2, gi)) // 4
+                        def read_dn(gi, frags):
+                            for kb in range_constexpr(n_kb):
+                                frags[kb].store(
+                                    read_frag(
+                                        st_b[kb % 2]
+                                        + (sl * h_panel + stack_off(kb // 2, gi)) // 4
+                                    )
                                 )
+
+                        def job(gi, kb, t, b):
+                            k = sl * n_kb + kb  # 128-K block of the down GEMM
+
+                            def f():
+                                if const_expr("dn_mfma" in KO):
+                                    return
+                                mfma(
+                                    y[t][gi],
+                                    w[t][kb],
+                                    b[kb],
+                                    zero if const_expr(k == 0) else y[t][gi],
+                                    (kb % 2) * 2 + t % 2,
+                                    k % 4,
+                                    sw[t // 2][kb // 2].load()[0],
+                                    hs[k // 4][gi],
+                                )
+
+                            return f
+
+                        # Token group major: a group's B is read from the h panel one
+                        # group ahead and lives for its MFMAs only.
+                        read_dn(0, b_dn[0])
+                        n_side = len(side)
+                        for gi in range_constexpr(n_groups):
+                            if const_expr(gi + 1 < n_groups):
+                                read_dn(gi + 1, b_dn[(gi + 1) % 2])
+                            b = b_dn[gi % 2]
+                            mfma_run(
+                                [
+                                    job(gi, kb, t, b)
+                                    for kb in range_constexpr(n_kb)
+                                    for t in range_constexpr(n_t)
+                                ],
+                                side[
+                                    n_side
+                                    * gi
+                                    // n_groups : n_side
+                                    * (gi + 1)
+                                    // n_groups
+                                ],
                             )
+                            if const_expr(sl + 1 == slices and gi > 0):
+                                epilogue(slot, gi - 1)
+                            if const_expr(prev is not None and ws != 1):
+                                merge(
+                                    prev,
+                                    1 - slot,
+                                    sl * n_groups + gi,
+                                    n_groups * slices,
+                                )
+                        if const_expr(sl + 1 == slices):
+                            epilogue(slot, n_groups - 1)
+                        elif const_expr(pp and (sl + 1) % (slices // pp_b) == 0):
+                            barrier()  # ws 2: one gate/up step a slices / pp_b units
+                    step_barrier()
 
-                    def job(gi, kb, t, b):
-                        k = sl * n_kb + kb  # 128-K block of the down GEMM
+                # Turns go in groups of n_group so the relay slots alternate and the
+                # weight buffers cycle; turn t's merge runs under turn t + 1's MFMAs.
+                def down_group_turns(t0, first):
+                    for i in range_constexpr(n_group):
+                        prev = None if const_expr(first and i == 0) else t0 + (i - 1)
+                        down_turn(t0 + i, i % 2, (i * slices) % dn_depth, prev)
 
-                        def f():
-                            if const_expr("dn_mfma" in KO):
-                                return
-                            mfma(
-                                y[t][gi],
-                                w[t][kb],
-                                b[kb],
-                                zero if const_expr(k == 0) else y[t][gi],
-                                (kb % 2) * 2 + t % 2,
-                                k % 4,
-                                sw[t // 2][kb // 2].load()[0],
-                                hs[k // 4][gi],
-                            )
-
-                        return f
-
-                    # Token group major: a group's B is read from the h panel one
-                    # group ahead and lives for its MFMAs only.
-                    read_dn(0, b_dn[0])
-                    n_side = len(side)
-                    for gi in range_constexpr(n_groups):
-                        if const_expr(gi + 1 < n_groups):
-                            read_dn(gi + 1, b_dn[(gi + 1) % 2])
-                        b = b_dn[gi % 2]
-                        mfma_run(
-                            [
-                                job(gi, kb, t, b)
-                                for kb in range_constexpr(n_kb)
-                                for t in range_constexpr(n_t)
-                            ],
-                            side[
-                                n_side * gi // n_groups : n_side * (gi + 1) // n_groups
-                            ],
-                        )
-                        if const_expr(sl + 1 == slices and gi > 0):
-                            epilogue(slot, gi - 1)
-                        if const_expr(prev is not None and not ws):
-                            merge(prev, 1 - slot, sl * n_groups + gi, n_groups * slices)
-                    if const_expr(sl + 1 == slices):
-                        epilogue(slot, n_groups - 1)
-                gpu.barrier()
-
-            # Turns go in groups of n_group so the relay slots alternate and the
-            # weight buffers cycle; turn t's merge runs under turn t + 1's MFMAs.
-            def down_group_turns(t0, first):
-                for i in range_constexpr(n_group):
-                    prev = None if const_expr(first and i == 0) else t0 + (i - 1)
-                    down_turn(t0 + i, i % 2, (i * slices) % dn_depth, prev)
-
-            down_group_turns(fx.Int32(0), True)
-            for grp in range(1, n_turns // n_group):
-                down_group_turns(grp * n_group, False)
-            if const_expr(not ws):
-                merge(fx.Int32(n_turns - 1), 1, 0, 1)
-            if const_expr(down_limit < grid):  # noqa: SIM102 (trace-time if)
-                if tid == 0:
-                    sem_add(-1)
+                down_group_turns(fx.Int32(0), True)
+                for grp in range(1, n_turns // n_group):
+                    down_group_turns(grp * n_group, False)
+                if const_expr(ws != 1):
+                    merge(fx.Int32(n_turns - 1), 1, 0, 1)
+                if const_expr(pp):
+                    barrier()  # matches gate/up's h handoff
+                if const_expr(down_limit < grid):  # noqa: SIM102 (trace-time if)
+                    if tid == 0:
+                        sem_add(-1)
 
         def output_tile(row0):
             """The output waves (``ws``): one barrier per compute barrier, and
@@ -1268,26 +1386,60 @@ def launch_fmoe_mxfp4(
                 barrier()
             merge(fx.Int32(n_turns - 1), 1, 0, 1)
 
-        for it in range(n_tiles):
+        def tile_at(it):
             w_idx = (it < full).select(it * grid + lin, full * grid + tail)
-            eb = w_idx // ps_deno
-            nb = w_idx % ps_deno
-            row0 = eb * ROWS
-            if const_expr("trace" in KO):  # noqa: SIM102 (trace-time if)
-                if tid == 0:
-                    trace(it, 0)
-            if const_expr(ws):
+            return w_idx // ps_deno, w_idx % ps_deno
+
+        if const_expr(pp):
+            # Round r: waves 0-3 run gate/up of tile r into h buffer r % 2,
+            # waves 4-7 down and the output of tile r - 1, both passing n_pp
+            # barriers.
+            for it in range(n_tiles + 1):
+                eb, nb = tile_at(it)
+                eb_d, nb_d = tile_at(it - 1)
                 if wave < 4:
-                    compute_tile(eb, nb, row0, it)
+                    if const_expr("trace" in KO):  # noqa: SIM102
+                        if tid == 0:
+                            trace(it, 0)
+                    if it < n_tiles:
+                        compute_tile(eb, nb, eb * ROWS, it, dn=False, hb=it % 2)
+                    else:
+                        idle(n_pp)
+                    if const_expr("trace" in KO):  # noqa: SIM102
+                        if tid == 0:
+                            trace(it, 1)
                 else:
-                    output_tile(row0)
-            else:
-                compute_tile(eb, nb, row0, it)
-            if const_expr("trace" in KO):
-                if tid == 0:
-                    trace(it, 2)
-                if tid == THREADS:
-                    trace(it, 3)
+                    if const_expr("trace" in KO):  # noqa: SIM102
+                        if tid == THREADS:
+                            trace(it, 2)
+                    if it > 0:
+                        compute_tile(
+                            eb_d, nb_d, eb_d * ROWS, it, gu=False, hb=(it - 1) % 2
+                        )
+                    else:
+                        idle(n_pp)
+                    if const_expr("trace" in KO):  # noqa: SIM102
+                        if tid == THREADS:
+                            trace(it, 3)
+        else:
+            for it in range(n_tiles):
+                eb, nb = tile_at(it)
+                row0 = eb * ROWS
+                if const_expr("trace" in KO):  # noqa: SIM102 (trace-time if)
+                    if tid == 0:
+                        trace(it, 0)
+                if const_expr(ws):
+                    if wave < 4:
+                        compute_tile(eb, nb, row0, it)
+                    else:
+                        output_tile(row0)
+                else:
+                    compute_tile(eb, nb, row0, it)
+                if const_expr("trace" in KO):
+                    if tid == 0:
+                        trace(it, 2)
+                    if tid == THREADS:
+                        trace(it, 3)
 
     kernel_fmoe(
         fx.Int64(fx.ptrtoint(arg_o)),
@@ -1305,5 +1457,5 @@ def launch_fmoe_mxfp4(
         fx.Int64(fx.ptrtoint(arg_p)),
         i32_tokens,
         i32_experts,
-        value_attrs={"rocdl.waves_per_eu": occ * (1 + ws)},
+        value_attrs={"rocdl.waves_per_eu": occ * (2 if ws else 1)},
     ).launch(grid=(grid, 1, 1), block=(threads, 1, 1), stream=stream)

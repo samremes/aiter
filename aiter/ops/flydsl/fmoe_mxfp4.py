@@ -113,8 +113,10 @@ def fmoe_mxfp4_g1u1_flydsl(
     L2 atomic units (one bf16 pair per clock and channel) to HBM bandwidth.
     With ``stored == topk`` the reduce writes ``out``, which then needs no
     zeroing. ``occ``: workgroups per CU (2 needs ring 2 and half the LDS).
-    ``ws``: four output waves merge the relay, so stores and atomics stay out
-    of the compute waves' vmcnt (256 VGPRs a wave: ring 2).
+    ``ws``: eight waves (256 VGPRs a wave: ring 2). 1: four output waves
+    merge the relay, so stores and atomics stay out of the compute waves'
+    vmcnt. 2: ping-pong; waves 0-3 run gate/up of tile i while waves 4-7 run
+    down and the output of tile i - 1, so the output spreads over the tile.
     """
     tokens = x_q.shape[0]
     model_dim = x_q.shape[1] * 2
@@ -129,7 +131,7 @@ def fmoe_mxfp4_g1u1_flydsl(
         slices = (
             d_slices if turn_n == d_turn else fmoe_mxfp4_slices(inter_dim, rows, turn_n)
         )
-    check_config(model_dim, inter_dim, COLS, slices, dn_depth, rows, turn_n, ring)
+    check_config(model_dim, inter_dim, COLS, slices, dn_depth, rows, turn_n, ring, ws)
     if stored:
         assert topk is not None and 0 < stored <= topk, "stored needs topk"
         # A stored row must be one tile's whole sum: no column split.

@@ -246,7 +246,13 @@ def main():
         "--stored", type=int, default=0, help="slots stored to partials, then reduced"
     )
     p.add_argument("--occ", type=int, default=1, choices=[1, 2], help="WGs per CU")
-    p.add_argument("--ws", type=int, default=0, choices=[0, 1], help="output waves")
+    p.add_argument(
+        "--ws",
+        type=int,
+        default=0,
+        choices=[0, 1, 2],
+        help="1 output waves, 2 ping-pong",
+    )
     a = p.parse_args()
     kw = {
         "rows": a.tile_rows,
