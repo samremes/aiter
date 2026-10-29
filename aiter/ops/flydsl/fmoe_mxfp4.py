@@ -1,0 +1,111 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+
+"""Host wrapper for the FlyDSL fused MXFP4 (a4w4) g1u1 silu MoE (gfx950)."""
+
+from __future__ import annotations
+
+import math
+
+import flydsl.compiler as flyc
+import torch
+from torch import Tensor
+
+from .kernels.fmoe_mxfp4_gfx950 import ROWS, check_config, launch_fmoe_mxfp4
+from .kernels.kernels_common import set_slp_vectorize_once_used
+from .kernels.tensor_shim import _compile_and_run, ptr_arg
+
+set_slp_vectorize_once_used(launch_fmoe_mxfp4, False)
+
+COLS = 256
+
+# Compiled launchers by their Constexprs (D, I, cols, slices, grid, admit).
+_COMPILED: dict[tuple, flyc.CompiledFunction] = {}
+_SEM: dict[torch.device, Tensor] = {}
+
+
+def _semaphore(device: torch.device) -> Tensor:
+    """The down-phase admission counter; every launch leaves it at zero."""
+    sem = _SEM.get(device)
+    if sem is None:
+        sem = _SEM[device] = torch.zeros(16, dtype=torch.int32, device=device)
+    return sem
+
+
+def fmoe_mxfp4_slices(inter_dim: int) -> int:
+    """Column slices one tile runs: all of them up to eight (one routed
+    partial per expert and token), else the largest divisor that fits."""
+    n = inter_dim // COLS
+    return next(s for s in range(min(n, 8), 0, -1) if n % s == 0)
+
+
+def fmoe_grid(device: torch.device, inter_dim: int, slices: int) -> int:
+    """One workgroup per CU, rounded down so the grid splits evenly into XCDs
+    and column tiles."""
+    ps_deno = inter_dim // (COLS * slices)
+    step = math.lcm(ps_deno, 16)
+    return torch.cuda.get_device_properties(device).multi_processor_count // step * step
+
+
+def fmoe_mxfp4_g1u1_flydsl(
+    out: Tensor,
+    x_q: Tensor,
+    w1: Tensor,
+    w2: Tensor,
+    sorted_ids: Tensor,
+    sorted_weights: Tensor,
+    sorted_expert_ids: Tensor,
+    num_valid_ids: Tensor,
+    x_scale: Tensor,
+    w1_scale: Tensor,
+    w2_scale: Tensor,
+    slices: int | None = None,
+    admit: int = 0,
+) -> Tensor:
+    """``out[t] += sum_k w_k * down(silu(gate(x_t)) * up(x_t))`` for sorted
+    64-row blocks; ``out`` must be zeroed by the caller.
+
+    ``x_q`` ``[T, D/2]`` fp4x2 and ``x_scale`` ``[pad32(S), pad8(D/32)]`` e8m0
+    are ``fused_dynamic_mxfp4_quant_moe_sort`` over the ``moe_sorting`` (block
+    64) outputs; ``w1`` ``[E, 2I, D/2]`` and ``w2`` ``[E, D, I/2]`` fp4x2
+    preshuffled (16, 16), ``w1_scale`` / ``w2_scale`` ``e8m0_shuffle``d.
+    ``admit``: down-phase workgroups at once in grid / 16 (0: default).
+    """
+    tokens = x_q.shape[0]
+    model_dim = x_q.shape[1] * 2
+    experts = w2.shape[0]
+    inter_dim = w2.shape[2] * 2
+    assert w1.shape[1] == 2 * inter_dim and w1.shape[2] * 2 == model_dim
+    assert x_scale.shape[1] == model_dim // 32  # D % 1024 == 0: no pad8
+    if slices is None:
+        slices = fmoe_mxfp4_slices(inter_dim)
+    check_config(model_dim, inter_dim, COLS, slices)
+    grid = fmoe_grid(x_q.device, inter_dim, slices)
+    constexprs = (model_dim, inter_dim, COLS, slices, grid, admit)
+    tensors = (
+        out,
+        x_q,
+        w1,
+        w2,
+        sorted_ids,
+        sorted_weights,
+        sorted_expert_ids,
+        num_valid_ids,
+        x_scale,
+        w1_scale,
+        w2_scale,
+        _semaphore(x_q.device),
+    )
+    stream = torch.cuda.current_stream(x_q.device)
+    args = (*map(ptr_arg, tensors), tokens, experts, stream, *constexprs)
+    compiled = _COMPILED.get(constexprs)
+    if compiled is not None:
+        compiled(*args)
+        return out
+    compiled = _compile_and_run(launch_fmoe_mxfp4, *args)
+    if compiled is not None:
+        _COMPILED[constexprs] = compiled
+    return out
+
+
+__all__ = ["ROWS", "fmoe_grid", "fmoe_mxfp4_g1u1_flydsl", "fmoe_mxfp4_slices"]
