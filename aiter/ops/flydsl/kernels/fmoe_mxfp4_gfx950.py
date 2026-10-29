@@ -106,7 +106,8 @@ RINGS = (2, 4)  # gate/up weight buffers, one phase (kh, projection) each
 # (store: plain bf16 stores in place of the output atomics; hot: all output to
 # token rows 0..127, an L2-resident target; sorted: partials at the sorted row;
 # narrow: stored partials a dword a lane, not 16 bytes; phot: wide partial
-# stores to token rows 0..15, an L2-resident target; wait: barrier waits)
+# stores to token rows 0..15, an L2-resident target; pring: wide partial
+# stores to a private 4-row ring a workgroup; wait: barrier waits)
 KO = set(filter(None, os.environ.get("FMOE_KO", "").split(",")))
 AUX = int(os.environ.get("FMOE_AUX", "-1"))  # raw atomic cache-policy bits
 SAUX = int(os.environ.get("FMOE_SAUX", "0"))  # partial-store cache-policy bits
@@ -788,13 +789,20 @@ def launch_fmoe_mxfp4(
                     for j in range_constexpr(1, rpi):
                         tok = (lane_row == j).select(out_tok(q * rpi + j), tok)
                         sl_l = (lane_row == j).select(out_slot(q * rpi + j), sl_l)
-                    if const_expr("phot" in KO):
-                        tok = tok & 15
                     p_at = fx.slice(
-                        p_i32,
-                        (None, (tok * stored + sl_l) * (D // 2) + lane % lpr * 4),
+                        p_i32, (None, p_row(tok, sl_l) * (D // 2) + lane % lpr * 4)
                     )
                     fx.copy(st, frag, p_at)
+
+            def p_row(tok, sl_l):
+                """The partial row of (token, slot); KO=phot folds it into
+                token rows 0..15 (shared by all workgroups), KO=pring into
+                four rows of the workgroup's own (57 KB, L2-resident)."""
+                if const_expr("phot" in KO):
+                    tok = tok & 15
+                if const_expr("pring" in KO):
+                    return bid * 4 + (sl_l & 3)
+                return tok * stored + sl_l
 
             def merge_wide(turn, slot, q):
                 """Relay rows rpi q .. rpi q + rpi - 1 of the wave, one 16-byte
@@ -821,10 +829,8 @@ def launch_fmoe_mxfp4(
                     frag,
                 )
                 st = store_x4.set_value("soffset", turn * (TURN_N // 2))
-                if const_expr("phot" in KO):
-                    tok = tok & 15
                 p_at = fx.slice(
-                    p_i32, (None, (tok * stored + sl_l) * (D // 2) + lane % lpr * 4)
+                    p_i32, (None, p_row(tok, sl_l) * (D // 2) + lane % lpr * 4)
                 )
                 if all_st:
                     fx.copy(st, frag, p_at)
