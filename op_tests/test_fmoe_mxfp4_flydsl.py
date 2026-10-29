@@ -121,7 +121,7 @@ def sort_quant(c, block_m=64):
     return sti, sw, sei, nvi, out, xq, xs
 
 
-def run_kernel(c, sq, slices=None, admit=0):
+def run_kernel(c, sq, slices=None, admit=0, **kw):
     """The fused kernel alone, on a prepared sort + quant (``out`` re-zeroed)."""
     from aiter.ops.flydsl.fmoe_mxfp4 import fmoe_mxfp4_g1u1_flydsl
 
@@ -141,10 +141,11 @@ def run_kernel(c, sq, slices=None, admit=0):
         c["w2_ss"],
         slices=slices,
         admit=admit,
+        **kw,
     )
 
 
-def run_flydsl(c, slices=None, admit=0):
+def run_flydsl(c, slices=None, admit=0, **kw):
     """End to end: sort, quant + scale sort, fused kernel."""
     from aiter.ops.flydsl.fmoe_mxfp4 import fmoe_mxfp4_g1u1_flydsl
 
@@ -163,6 +164,7 @@ def run_flydsl(c, slices=None, admit=0):
         c["w2_ss"],
         slices=slices,
         admit=admit,
+        **kw,
     )
 
 

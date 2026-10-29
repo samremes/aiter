@@ -19,7 +19,7 @@ set_slp_vectorize_once_used(launch_fmoe_mxfp4, False)
 
 COLS = 256
 
-# Compiled launchers by their Constexprs (D, I, cols, slices, grid, admit).
+# Compiled launchers by their Constexprs (D, I, cols, slices, grid, admit, dn_depth).
 _COMPILED: dict[tuple, flyc.CompiledFunction] = {}
 _SEM: dict[torch.device, Tensor] = {}
 
@@ -61,6 +61,7 @@ def fmoe_mxfp4_g1u1_flydsl(
     w2_scale: Tensor,
     slices: int | None = None,
     admit: int = 0,
+    dn_depth: int = 2,
 ) -> Tensor:
     """``out[t] += sum_k w_k * down(silu(gate(x_t)) * up(x_t))`` for sorted
     64-row blocks; ``out`` must be zeroed by the caller.
@@ -70,6 +71,7 @@ def fmoe_mxfp4_g1u1_flydsl(
     64) outputs; ``w1`` ``[E, 2I, D/2]`` and ``w2`` ``[E, D, I/2]`` fp4x2
     preshuffled (16, 16), ``w1_scale`` / ``w2_scale`` ``e8m0_shuffle``d.
     ``admit``: down-phase workgroups at once in grid / 16 (0: default).
+    ``dn_depth``: down weight buffers (units in flight + 1).
     """
     tokens = x_q.shape[0]
     model_dim = x_q.shape[1] * 2
@@ -79,9 +81,9 @@ def fmoe_mxfp4_g1u1_flydsl(
     assert x_scale.shape[1] == model_dim // 32  # D % 1024 == 0: no pad8
     if slices is None:
         slices = fmoe_mxfp4_slices(inter_dim)
-    check_config(model_dim, inter_dim, COLS, slices)
+    check_config(model_dim, inter_dim, COLS, slices, dn_depth)
     grid = fmoe_grid(x_q.device, inter_dim, slices)
-    constexprs = (model_dim, inter_dim, COLS, slices, grid, admit)
+    constexprs = (model_dim, inter_dim, COLS, slices, grid, admit, dn_depth)
     tensors = (
         out,
         x_q,

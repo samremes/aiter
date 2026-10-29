@@ -56,6 +56,8 @@ Down, relay, atomics and admission are the fp8 kernel's; the routing weight
 scales the f32 result before the bf16 pack.
 """
 
+import math
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir import ir
@@ -99,7 +101,13 @@ def lds_bytes(cols, slices):
     return OFF_STAGE + slices * (cols // 256) * H_BLOCK + h_kq(cols, slices) * 1024
 
 
-def check_config(model_dim, inter_dim, cols, slices=1):
+def down_group(slices, dn_depth):
+    """Turns unrolled per down-loop iteration: even (the relay slots
+    alternate) and a whole number of weight-buffer cycles."""
+    return math.lcm(2, dn_depth // math.gcd(dn_depth, slices))
+
+
+def check_config(model_dim, inter_dim, cols, slices=1, dn_depth=2):
     if cols not in COLS:
         raise ValueError(f"cols {cols}: the slice width is one of {COLS}")
     if slices < 1 or inter_dim % (cols * slices):
@@ -112,6 +120,10 @@ def check_config(model_dim, inter_dim, cols, slices=1):
         # Even step count: a slice's last step and the next prologue use
         # different panel buffers; the down turns pair up.
         raise ValueError(f"model_dim {model_dim} is not a multiple of {2 * STEP_K}")
+    if dn_depth not in (2, 4) or (model_dim // TURN_N) % down_group(slices, dn_depth):
+        raise ValueError(
+            f"down depth {dn_depth} does not fit {model_dim // TURN_N} turns"
+        )
 
 
 @flyc.jit
@@ -137,8 +149,10 @@ def launch_fmoe_mxfp4(
     slices: Constexpr[int],
     grid: Constexpr[int],
     admit: Constexpr[int],
+    dn_depth: Constexpr[int],
 ):
-    check_config(D, I, cols, slices)
+    check_config(D, I, cols, slices, dn_depth)
+    n_group = down_group(slices, dn_depth)
     ps_deno = I // (cols * slices)  # column tiles per row block
     ARENA = lds_bytes(cols, slices)
     assert grid % 16 == 0 and grid % ps_deno == 0
@@ -372,14 +386,14 @@ def launch_fmoe_mxfp4(
                 [fx.make_rmem_tensor(4, Int32) for _ in range_constexpr(n_kb)]
                 for _ in range_constexpr(4)
             ]
-            for _ in range_constexpr(2)
+            for _ in range_constexpr(dn_depth)
         ]  # [buffer][t][kb]
         s_d = [
             [
                 [fx.make_rmem_tensor(1, Int32) for _ in range_constexpr(n_kb // 2)]
                 for _ in range_constexpr(2)
             ]
-            for _ in range_constexpr(2)
+            for _ in range_constexpr(dn_depth)
         ]  # [buffer][pair][chunk]
 
         # Persistent walk: pid % 8 picks the XCD; each XCD takes a contiguous
@@ -691,7 +705,9 @@ def launch_fmoe_mxfp4(
                 if const_expr(sl + 1 < slices):
                     gate_up_prologue(cs + 1)
                 else:
-                    load_down(fx.Int32(0), nb * slices, 0)
+                    # Units (turn, slice) 0 .. dn_depth - 2, unit u in buffer u.
+                    for q in range_constexpr(dn_depth - 1):
+                        load_down(fx.Int32(q // slices), nb * slices + q % slices, q)
                 rocdl.sched_barrier(0)
                 # The per-token 1x32 requant: the pair's two tiles hold the 32
                 # columns 128 p + 32 w + [0, 32) of the slice, 8 a lane.
@@ -818,20 +834,21 @@ def launch_fmoe_mxfp4(
 
             def down_turn(turn, slot, u0, prev):
                 """MFMAs of ``turn`` into relay ``slot``, one unit per column slice
-                (K = cols), the weights of unit u in buffer u % 2; meanwhile loads
-                the next unit's weights and merges turn ``prev`` (the other slot)."""
+                (K = cols), the weights of unit u in buffer u % dn_depth;
+                meanwhile loads the weights dn_depth - 1 units ahead and merges
+                turn ``prev`` (the other slot)."""
                 for sl in range_constexpr(slices):
                     u = u0 + sl
-                    if const_expr(sl + 1 < slices):
-                        side = down_loads(turn, nb * slices + sl + 1, (u + 1) % 2)
-                    else:
-                        # The last turn re-reads its own weights (an L2 hit).
-                        nxt = (turn + 1 < n_turns).select(
-                            turn + 1, fx.Int32(n_turns - 1)
-                        )
-                        side = down_loads(nxt, nb * slices, (u + 1) % 2)
-                    w = w_d[u % 2]
-                    sw = s_d[u % 2]
+                    ahead = sl + dn_depth - 1
+                    nxt = turn + ahead // slices
+                    if const_expr(ahead >= slices):
+                        # Past the last turn: re-read it (an L2 hit), unused.
+                        nxt = (nxt < n_turns).select(nxt, fx.Int32(n_turns - 1))
+                    side = down_loads(
+                        nxt, nb * slices + ahead % slices, (u + dn_depth - 1) % dn_depth
+                    )
+                    w = w_d[u % dn_depth]
+                    sw = s_d[u % dn_depth]
 
                     def read_dn(gi, frags):
                         for kb in range_constexpr(n_kb):
@@ -885,15 +902,16 @@ def launch_fmoe_mxfp4(
                         epilogue(slot, n_groups - 1)
                 gpu.barrier()
 
-            # Turns go in pairs so the relay slots alternate; turn t's merge runs
-            # under turn t + 1's MFMAs.
-            u1 = slices % 2  # the second turn's first weight buffer
-            down_turn(fx.Int32(0), 0, 0, None)
-            down_turn(fx.Int32(1), 1, u1, fx.Int32(0))
-            for pair in range(1, n_turns // 2):
-                turn = pair * 2
-                down_turn(turn, 0, 0, turn - 1)
-                down_turn(turn + 1, 1, u1, turn)
+            # Turns go in groups of n_group so the relay slots alternate and the
+            # weight buffers cycle; turn t's merge runs under turn t + 1's MFMAs.
+            def down_group_turns(t0, first):
+                for i in range_constexpr(n_group):
+                    prev = None if const_expr(first and i == 0) else t0 + (i - 1)
+                    down_turn(t0 + i, i % 2, (i * slices) % dn_depth, prev)
+
+            down_group_turns(fx.Int32(0), True)
+            for grp in range(1, n_turns // n_group):
+                down_group_turns(grp * n_group, False)
             merge(fx.Int32(n_turns - 1), 1, 0, 1)
             if tid == 0:
                 sem_add(-1)
