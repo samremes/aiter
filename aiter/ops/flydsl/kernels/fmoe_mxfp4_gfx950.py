@@ -6,7 +6,8 @@
 
 The MXFP4 sibling of ``fmoe_blockscale_gfx950``: gate/up GEMM, silu(gate) * up,
 a per-token 1x32 MXFP4 requant, the down GEMM and the routed bf16 merge into
-the output, per 64-row sorted block and ``slices * cols`` intermediate columns.
+the output, per ``ROWS``-row (64 or 128) sorted block and ``slices * cols``
+intermediate columns.
 
 ===========  ===============================  ================================
 operand      shape                            notes
@@ -21,9 +22,9 @@ operand      shape                            notes
 ===========  ===============================  ================================
 
 ``X`` and ``XS`` are ``fused_dynamic_mxfp4_quant_moe_sort`` of the bf16 tokens
-over the ``moe_sorting`` (block 64) of the routing: ``sorted_ids`` holds
+over the ``moe_sorting`` (block ``ROWS``) of the routing: ``sorted_ids`` holds
 ``token | slot << 24`` (padding rows hold token T), ``sorted_expert_ids`` one
-expert per 64-row block and ``num_valid_ids[0]`` the sorted row count.
+expert per row block and ``num_valid_ids[0]`` the sorted row count.
 
 MFMA. ``V_MFMA_SCALE_F32_16X16X128_F8F6F4`` with fp4 on both sides: the weights
 are A, the tokens B, and the e8m0 block scales go to the hardware, so the
@@ -43,20 +44,35 @@ so one scale dword feeds both tiles of a pair and the requant's 1x32 amax
 stays in the wave. C lane l holds token ``l % 16`` and the weight rows
 ``4 (l // 16) + r``.
 
-Token panel (LDS). One K step is 512 fp4: two 256-K halves (kh) of four
-16-token groups, a 128-byte row per token, 16 KiB, double buffered: the fp8
-kernel's panel and DMA unchanged. MFMA ``m = 2 kh + mm`` reads chunk
-``4 mm + kgrp``. The step's token scales (1 KiB) ride in LDS with it.
+Token panel (LDS). One K step is 512 fp4: two 256-K halves (kh) of
+``ROWS / 16`` 16-token groups, a 128-byte row per token (16 KiB at 64 rows),
+double buffered: the fp8 kernel's panel and DMA. MFMA ``m = 2 kh + mm`` reads
+chunk ``4 mm + kgrp``. The step's token scales (1 KiB per 64 rows) ride in
+LDS with it.
+
+Gate/up weights. A step is four phases (kh, gate then up); a ring of ``ring``
+phase buffers holds each phase's weights and scales, and phase p issues the
+loads of phase ``p + ring - 1``, so the in-flight window is ``ring - 1``
+phases (``ring`` 4 at 64 rows, 2 at 128 where the accumulators take half the
+register file). The next step's token DMA is issued just before its first
+weight loads, so the step wait is always ``vmcnt((ring - 1) * loads/phase)``.
 
 h. The quantized h of a slice is a panel in the same layout (the down B
 operand), its scales a block per (512 K, group) in the MFMA B-scale layout
 (byte ``kb % 4`` of dword ``16 kblk + token``), read into VGPRs once a tile.
 
-Down, relay, atomics and admission are the fp8 kernel's; the routing weight
-scales the f32 result before the bf16 pack.
+Down, relay, atomics and admission are the fp8 kernel's, in ``TURN_N``-column
+turns; the routing weight scales the f32 result before the bf16 pack. LDS
+addresses past the 16-bit ds offset (64 KiB) use per-slot opaque VGPR bases;
+constant offsets there make the compiler hoist one address VGPR per offset
+(the 128-row build spilled 82-138 VGPRs that way).
+
+Profiling knockouts (``FMOE_KO``, ``FMOE_AUX``; wrong results, tagged in the
+kernel name) remove parts of the kernel to measure their cost.
 """
 
 import math
+import os
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -71,25 +87,17 @@ from aiter.ops.flydsl.kernels.mxfp4_gemm_common import _e8m0_from_amax
 
 WAVE = 64
 THREADS = 256
-ROWS = 64  # sorted rows per tile (moe_sorting block)
 STEP_K = 512  # K per gate/up step: two 256-K halves, four MFMAs
-TURN_N = 256  # down output columns per turn
 ADMIT_WAIT = 5000  # longest down-admission wait, 100 MHz ticks (50 us)
-
-# LDS map, bytes. The down relay overlays the gate/up token panels, which are
-# dead by then; at offset 0 every relay access folds its constant part into the
-# 16-bit ds offset. The token scales, h panels and h scales sit above it.
-PANEL = 16 * 1024  # one token panel: (kh 2, group 4, token 16, 128 B)
-RELAY_PITCH = TURN_N + 8  # bf16 per relay row; the pad staggers banks
-OFF_RELAY = 0
-RELAY = ROWS * RELAY_PITCH * 2
-# The token scales of a step, (buffer 2, wave 4, 256 B), DMA'd with the panels.
-# Outside the relay: a wave's next-tile DMA may overtake another's last merge.
-OFF_XS = OFF_RELAY + 2 * RELAY
-OFF_STAGE = OFF_XS + 2 * 4 * 256  # one h panel per column slice
-H_BLOCK = 8 * 1024  # 256 K of an h panel: (group 4, token 16, 128 B)
-assert OFF_STAGE % 1024 == 0
 COLS = (256,)  # columns of one slice
+ROW_TILES = (64, 128)  # sorted rows per tile (the moe_sorting block)
+TURNS = (128, 256)  # down output columns per turn
+RINGS = (2, 4)  # gate/up weight buffers, one phase (kh, projection) each
+# Profiling knockouts (wrong results): FMOE_KO=gu_mfma,gu_w,gu_dma,dn_mfma,dn_w,atomic,store
+# (store: plain bf16 stores in place of the output atomics; hot: all output to
+# token rows 0..127, an L2-resident target)
+KO = set(filter(None, os.environ.get("FMOE_KO", "").split(",")))
+AUX = int(os.environ.get("FMOE_AUX", "-1"))  # raw atomic cache-policy bits
 
 
 def h_kq(cols, slices):
@@ -97,8 +105,37 @@ def h_kq(cols, slices):
     return (slices * cols + 511) // 512
 
 
-def lds_bytes(cols, slices):
-    return OFF_STAGE + slices * (cols // 256) * H_BLOCK + h_kq(cols, slices) * 1024
+def lds_map(rows, turn_n, cols, slices):
+    """LDS offsets, bytes. The down relay overlays the gate/up token panels,
+    which are dead by then; at offset 0 every relay access folds its constant
+    part into the 16-bit ds offset. The token scales, h panels and h scales
+    sit above both."""
+    panel = rows * 256  # one token panel: (kh 2, group rows/16, token 16, 128 B)
+    pitch = turn_n + 8  # bf16 per relay row; the pad staggers banks
+    relay = rows * pitch * 2
+    # The token scales of a step, (buffer 2, block rows/16, 256 B), DMA'd with
+    # the panels. Outside the relay: a wave's next-tile DMA may overtake
+    # another's last merge.
+    off_xs = max(2 * relay, 2 * panel)
+    off_stage = off_xs + 2 * (rows // 16) * 256  # one h panel per column slice
+    h_panel = cols // 256 * rows * 128  # (group rows/16, token 16, 128 B) per 256 K
+    off_hs = off_stage + slices * h_panel
+    end = off_hs + h_kq(cols, slices) * (rows // 16) * 256
+    assert off_stage % 1024 == 0
+    return {
+        "panel": panel,
+        "pitch": pitch,
+        "relay": relay,
+        "off_xs": off_xs,
+        "off_stage": off_stage,
+        "h_panel": h_panel,
+        "off_hs": off_hs,
+        "end": end,
+    }
+
+
+def lds_bytes(cols, slices, rows=64, turn_n=256):
+    return lds_map(rows, turn_n, cols, slices)["end"]
 
 
 def down_group(slices, dn_depth):
@@ -107,22 +144,44 @@ def down_group(slices, dn_depth):
     return math.lcm(2, dn_depth // math.gcd(dn_depth, slices))
 
 
-def check_config(model_dim, inter_dim, cols, slices=1, dn_depth=2):
+def step_plan(ring, last):
+    """Per phase of a gate/up step: the loads it issues, ``(step offset,
+    phase, with the next step's DMA first)``. Phase ph loads phase
+    ph + ring - 1; the next step's DMA goes just before the first load into
+    that step, so the loads issued after it (the ones a step's wait leaves in
+    flight) are ring - 1 phases' worth, as after the prologue."""
+    plan = []
+    for ph in range(4):
+        tgt = ph + ring - 1
+        if tgt < 4:
+            plan.append([(0, tgt, False)])
+        elif last:
+            plan.append([])
+        else:
+            plan.append([(1, tgt - 4, tgt == 4)])
+    return plan
+
+
+def check_config(
+    model_dim, inter_dim, cols, slices=1, dn_depth=2, rows=64, turn_n=256, ring=4
+):
+    if rows not in ROW_TILES or turn_n not in TURNS or ring not in RINGS:
+        raise ValueError(f"rows {rows}, turn {turn_n}, ring {ring}: unsupported")
     if cols not in COLS:
         raise ValueError(f"cols {cols}: the slice width is one of {COLS}")
     if slices < 1 or inter_dim % (cols * slices):
         raise ValueError(
             f"inter_dim {inter_dim} does not split into {slices} slices of {cols} columns"
         )
-    if lds_bytes(cols, slices) > 160 * 1024:
+    if lds_bytes(cols, slices, rows, turn_n) > 160 * 1024:
         raise ValueError(f"{slices} slices of {cols} columns do not fit LDS")
     if model_dim % (2 * STEP_K):
         # Even step count: a slice's last step and the next prologue use
         # different panel buffers; the down turns pair up.
         raise ValueError(f"model_dim {model_dim} is not a multiple of {2 * STEP_K}")
-    if dn_depth not in (2, 4) or (model_dim // TURN_N) % down_group(slices, dn_depth):
+    if dn_depth not in (2, 4) or (model_dim // turn_n) % down_group(slices, dn_depth):
         raise ValueError(
-            f"down depth {dn_depth} does not fit {model_dim // TURN_N} turns"
+            f"down depth {dn_depth} does not fit {model_dim // turn_n} turns"
         )
 
 
@@ -150,11 +209,23 @@ def launch_fmoe_mxfp4(
     grid: Constexpr[int],
     admit: Constexpr[int],
     dn_depth: Constexpr[int],
+    ROWS: Constexpr[int],
+    TURN_N: Constexpr[int],
+    ring: Constexpr[int],
 ):
-    check_config(D, I, cols, slices, dn_depth)
+    check_config(D, I, cols, slices, dn_depth, ROWS, TURN_N, ring)
+    lm = lds_map(ROWS, TURN_N, cols, slices)
+    PANEL = lm["panel"]
+    RELAY_PITCH = lm["pitch"]
+    RELAY = lm["relay"]
+    OFF_RELAY = 0
+    OFF_XS = lm["off_xs"]
+    OFF_STAGE = lm["off_stage"]
+    h_panel = lm["h_panel"]  # bytes of one slice's h panel
+    off_hs = lm["off_hs"]
+    ARENA = lm["end"]
     n_group = down_group(slices, dn_depth)
     ps_deno = I // (cols * slices)  # column tiles per row block
-    ARENA = lds_bytes(cols, slices)
     assert grid % 16 == 0 and grid % ps_deno == 0
     # Workgroups let into down at once, in grid / 16 (0: the fp8 rule).
     down_limit = (
@@ -166,15 +237,18 @@ def launch_fmoe_mxfp4(
     n_turns = D // TURN_N
     n_j = cols // 64  # 16-column MFMA tiles per wave
     n_pairs = n_j // 2  # their 32-row scale groups
+    n_t = TURN_N // 64  # 16-column down tiles per wave
     n_groups = ROWS // 16
+    rpw = ROWS // 4  # relay rows (tokens) a wave merges; also its DMA rows
+    n_dw = TURN_N // 128  # relay dwords per row and lane
+    n_xsb = ROWS // 64  # token-scale blocks a wave DMAs per step
     n_kb = cols // 128  # 128-K down MFMAs per column slice
     n_kq = h_kq(cols, slices)
-    h_panel = cols // 256 * H_BLOCK  # bytes of one slice's h panel
-    off_hs = OFF_STAGE + slices * h_panel
     sn8_x = D // 256  # 256-K scale chunks per 32-row group, D-wide
     sn8_d = I // 256  # likewise, I-wide (the down weights)
     kernel_name = format_kernel_name(
-        f"fmoe_mxfp4_g1u1_silu_{ROWS}x{cols}x{slices}_d{D}_i{I}"
+        f"fmoe_mxfp4_g1u1_silu_{ROWS}x{cols}x{slices}_t{TURN_N}_r{ring}_d{D}_i{I}"
+        + (f"_ko{'_'.join(sorted(KO))}_aux{AUX}" if KO or AUX >= 0 else "")
     )
 
     @fx.struct
@@ -237,6 +311,8 @@ def launch_fmoe_mxfp4(
         atomic_bf16x2 = fx.make_copy_atom(
             fx.rocdl.BufferAtomicPkAdd(BFloat16), BFloat16
         )
+        if const_expr("store" in KO):
+            atomic_bf16x2 = fx.make_copy_atom(fx.rocdl.BufferCopy32b(), BFloat16)
 
         def vload(atom, src, idx, elem):
             frag = fx.make_rmem_tensor(1, elem)
@@ -267,7 +343,7 @@ def launch_fmoe_mxfp4(
             return fx.get_scalar(fx.crd2idx((t, byte), panel_swz))
 
         def stack_off(kh, gi):
-            return kh * 8192 + gi * 2048
+            return kh * (ROWS * 128) + gi * 2048
 
         # B reads: token lane16, 16-byte chunk 4 mm + kgrp of the 128-byte row.
         b_off = [
@@ -310,8 +386,23 @@ def launch_fmoe_mxfp4(
         hs_w = opaque(off_hs + (wave * 16 + lane16) * 4)  # bytes
         hs_r = opaque(off_hs // 4 + lane)
         xs_r = opaque(OFF_XS // 4 + lane)
-        relay_w = opaque(OFF_RELAY // 2 + lane16 * RELAY_PITCH + wave * 32 + kgrp * 4)
-        relay_r = opaque(OFF_RELAY // 4 + wave * (16 * RELAY_PITCH // 2) + lane)
+        # One base per relay slot: past the first slot a 128-row relay's
+        # offsets overflow the 16-bit ds offset.
+        relay_w = [
+            opaque(
+                (OFF_RELAY + slot * RELAY) // 2
+                + lane16 * RELAY_PITCH
+                + wave * 32
+                + kgrp * 4
+            )
+            for slot in range_constexpr(2)
+        ]
+        relay_r = [
+            opaque(
+                (OFF_RELAY + slot * RELAY) // 4 + wave * (rpw * RELAY_PITCH // 2) + lane
+            )
+            for slot in range_constexpr(2)
+        ]
 
         atoms = {
             (osa, osb): fx.make_mma_atom(
@@ -359,39 +450,36 @@ def launch_fmoe_mxfp4(
         ]
         y = [
             [fx.make_rmem_tensor(4, Float32) for _ in range_constexpr(n_groups)]
-            for _ in range_constexpr(4)
+            for _ in range_constexpr(n_t)
         ]  # [t][gi]
         b_dn = [
             [fx.make_rmem_tensor(4, Int32) for _ in range_constexpr(n_kb)]
             for _ in range_constexpr(2)
         ]  # [buffer][kb]
-        w_g = [
-            [fx.make_rmem_tensor(4, Int32) for _ in range_constexpr(4)]
-            for _ in range_constexpr(n_j)
-        ]  # [j][m]
-        w_u = [
-            [fx.make_rmem_tensor(4, Int32) for _ in range_constexpr(4)]
-            for _ in range_constexpr(n_j)
-        ]
-        s_g = [
-            [fx.make_rmem_tensor(1, Int32) for _ in range_constexpr(2)]
-            for _ in range_constexpr(n_pairs)
-        ]  # [pair][256-K chunk]
-        s_u = [
-            [fx.make_rmem_tensor(1, Int32) for _ in range_constexpr(2)]
-            for _ in range_constexpr(n_pairs)
-        ]
+        # The gate/up weight ring: one phase (kh, projection) of a step a
+        # buffer, its two 128-K MFMAs per tile and one scale dword per pair.
+        w_r = [
+            [
+                [fx.make_rmem_tensor(4, Int32) for _ in range_constexpr(2)]
+                for _ in range_constexpr(n_j)
+            ]
+            for _ in range_constexpr(ring)
+        ]  # [buffer][j][mm]
+        s_r = [
+            [fx.make_rmem_tensor(1, Int32) for _ in range_constexpr(n_pairs)]
+            for _ in range_constexpr(ring)
+        ]  # [buffer][pair]
         w_d = [
             [
                 [fx.make_rmem_tensor(4, Int32) for _ in range_constexpr(n_kb)]
-                for _ in range_constexpr(4)
+                for _ in range_constexpr(n_t)
             ]
             for _ in range_constexpr(dn_depth)
         ]  # [buffer][t][kb]
         s_d = [
             [
                 [fx.make_rmem_tensor(1, Int32) for _ in range_constexpr(n_kb // 2)]
-                for _ in range_constexpr(2)
+                for _ in range_constexpr(n_t // 2)
             ]
             for _ in range_constexpr(dn_depth)
         ]  # [buffer][pair][chunk]
@@ -461,30 +549,39 @@ def launch_fmoe_mxfp4(
                 arg_ds + e64 * (D * I // 32), T.i32, 4, fx.Int64(D * I // 32)
             )
 
-            # Wave w gathers token group w: rows 16 w + 8 b + (l >> 3).
+            # Wave w gathers rows rpw w + 8 b + (l >> 3).
             dma_src = []
-            for b in range_constexpr(2):
+            for b in range_constexpr(rpw // 8):
                 tok = (
                     vload(
-                        load_i32, ids_src, row0 + wave * 16 + b * 8 + lane // 8, Int32
+                        load_i32, ids_src, row0 + wave * rpw + b * 8 + lane // 8, Int32
                     )
                     & 0xFFFFFF
                 )
-                dma_src.append(tok * (D // 2) + dma_byte[b])
+                dma_src.append(tok * (D // 2) + dma_byte[b % 2])
             # Routing weights of the B lanes, group gi.
             rw_b = [
                 vload(load_f32, rw_src, row0 + gi * 16 + lane16, Float32)
                 for gi in range_constexpr(n_groups)
             ]
-            # Wave w's token-scale block: 32-row group w // 2, chunk w % 2 of
-            # the step (i32 units, wave-uniform).
-            xs_wave = ((row0 // 32 + wave // 2) * sn8_x + wave % 2) * 64
+            # Wave w's token-scale blocks bi = n_xsb w + i of the step: 32-row
+            # group bi // 2, chunk bi % 2 (i32 units, wave-uniform).
+            xs_wave = [
+                (
+                    (row0 // 32 + (n_xsb * wave + i) // 2) * sn8_x
+                    + (n_xsb * wave + i) % 2
+                )
+                * 64
+                for i in range_constexpr(n_xsb)
+            ]
 
             def issue_tokens(s, buf):
+                if const_expr("gu_dma" in KO):
+                    return
                 for kh in range_constexpr(2):
-                    for b in range_constexpr(2):
+                    for b in range_constexpr(rpw // 8):
                         lds_off = (
-                            buf * PANEL + stack_off(kh, 0) + wave * 2048 + b * 1024
+                            buf * PANEL + stack_off(kh, 0) + wave * rpw * 128 + b * 1024
                         )
                         dst = fx.make_view(
                             fx.add_offset(lds_i8, rocdl.readfirstlane(T.i32, lds_off)),
@@ -495,18 +592,22 @@ def launch_fmoe_mxfp4(
                             fx.slice(x_src, (None, dma_src[b])),
                             dst,
                         )
-                xs_dst = fx.make_view(
-                    fx.add_offset(
-                        lds_i32,
-                        rocdl.readfirstlane(T.i32, OFF_XS // 4 + (buf * 4 + wave) * 64),
-                    ),
-                    fx.make_layout(1, 1),
-                )
-                fx.copy(
-                    dma4.set_value("soffset", xs_wave + s * 128),
-                    fx.slice(xs_src, (None, lane)),
-                    xs_dst,
-                )
+                for i in range_constexpr(n_xsb):
+                    xs_dst = fx.make_view(
+                        fx.add_offset(
+                            lds_i32,
+                            rocdl.readfirstlane(
+                                T.i32,
+                                OFF_XS // 4 + (buf * n_groups + n_xsb * wave + i) * 64,
+                            ),
+                        ),
+                        fx.make_layout(1, 1),
+                    )
+                    fx.copy(
+                        dma4.set_value("soffset", xs_wave[i] + s * 128),
+                        fx.slice(xs_src, (None, lane)),
+                        xs_dst,
+                    )
 
             # Weight operand of lane l: 16-row tile rt, 128-K block kb at
             # rt * 16 * K/2 + kb * 1024 + 16 l (bytes). All but the lane term is
@@ -521,41 +622,40 @@ def launch_fmoe_mxfp4(
                 atom = load_i32.set_value("soffset", (rg * sn8 + c) * 64)
                 fx.copy(atom, fx.slice(src, (None, lane)), frag)
 
-            def matrix_loads(w, sc, s, up, cs):
-                """A step's weights and scales of gate or up, in MFMA order."""
+            def phase_loads(s, ph, cs):
+                """The weights and scales of phase ``ph`` (kh ph // 2, gate or
+                up by ph % 2) of step ``s``, into ring buffer ph % ring, in
+                MFMA order."""
+                kh, up = ph // 2, ph % 2
+                w, sc = w_r[ph % ring], s_r[ph % ring]
                 rt0 = cs * (cols // 16) + (I // 16 if up else 0) + 2 * wave
                 out = []
-                for m in range_constexpr(4):
-                    if const_expr(m % 2 == 0):
-                        for p in range_constexpr(n_pairs):
-                            out.append(
-                                lambda p=p, m=m: load_scale(
-                                    gs_w,
-                                    rt0 // 2 + 4 * p,
-                                    sn8_x,
-                                    s * 2 + m // 2,
-                                    sc[p][m // 2],
-                                )
-                            )
+                if const_expr("gu_w" in KO):
+                    return out
+                for p in range_constexpr(n_pairs):
+                    out.append(
+                        lambda p=p: load_scale(
+                            gs_w, rt0 // 2 + 4 * p, sn8_x, s * 2 + kh, sc[p]
+                        )
+                    )
+                for mm in range_constexpr(2):
                     for j in range_constexpr(n_j):
                         rt = rt0 + 8 * (j // 2) + j % 2
                         out.append(
-                            lambda j=j, m=m, rt=rt: load_weight(
-                                gu_w, rt, D // 2, s * 4 + m, w[j][m]
+                            lambda j=j, mm=mm, rt=rt: load_weight(
+                                gu_w, rt, D // 2, s * 4 + 2 * kh + mm, w[j][mm]
                             )
                         )
                 return out
 
-            def load_matrix(w, sc, s, up, cs):
-                for f in matrix_loads(w, sc, s, up, cs):
-                    f()
-
             def down_loads(turn, cs, buf):
                 rt0 = turn * (TURN_N // 16) + 2 * wave
                 out = []
+                if const_expr("dn_w" in KO):
+                    return out
                 for kb in range_constexpr(n_kb):
                     if const_expr(kb % 2 == 0):
-                        for p in range_constexpr(2):
+                        for p in range_constexpr(n_t // 2):
                             out.append(
                                 lambda p=p, kb=kb: load_scale(
                                     ds_w,
@@ -565,7 +665,7 @@ def launch_fmoe_mxfp4(
                                     s_d[buf][p][kb // 2],
                                 )
                             )
-                    for t in range_constexpr(4):
+                    for t in range_constexpr(n_t):
                         rt = rt0 + 8 * (t // 2) + t % 2
                         out.append(
                             lambda t=t, kb=kb, rt=rt: load_weight(
@@ -578,48 +678,56 @@ def launch_fmoe_mxfp4(
                 for f in down_loads(turn, cs, buf):
                     f()
 
-            # The token B operands of a step, (m, group) in MFMA order. Each
-            # is read from the panel one group ahead and lives for its n_j
-            # MFMAs only; the gate and up sweeps each read the panel once.
-            b_order = [
-                (m, gi) for m in range_constexpr(4) for gi in range_constexpr(n_groups)
-            ]
+            # The token B operands of a phase, (m, group) in MFMA order: kh's
+            # two MFMAs. Each is read from the panel one group ahead and lives
+            # for its n_j MFMAs only; the gate and up phases each read it.
+            def b_order(kh):
+                return [
+                    (2 * kh + mm, gi)
+                    for mm in range_constexpr(2)
+                    for gi in range_constexpr(n_groups)
+                ]
 
-            def read_tok(buf, q):
-                m, gi = b_order[q]
+            def read_tok(buf, m, gi):
                 frag = fx.make_rmem_tensor(4, Int32)
                 frag.store(
                     read_frag((buf * PANEL + stack_off(m // 2, gi)) // 4 + b_off[m % 2])
                 )
                 return frag
 
-            def sweep(w, sc, acc, xs, side, buf, b0, b_next):
-                """One projection's MFMAs over the step: ``b0`` is its first B,
-                already read; returns ``b_next()``, read during its last group."""
+            def phase(ph, xs, side, buf, b0, b_next):
+                """Phase ``ph``'s MFMAs: ``b0`` is its first B, already read;
+                returns ``b_next()``, read during its last group."""
+                kh, up = ph // 2, ph % 2
+                acc = acc_u if const_expr(up) else acc_g
+                w, sc = w_r[ph % ring], s_r[ph % ring]
+                order = b_order(kh)
                 frags = {0: b0}
 
                 def ahead(q):
                     def f():
-                        if const_expr(q + 1 < len(b_order)):
-                            frags[q + 1] = read_tok(buf, q + 1)
+                        if const_expr(q + 1 < len(order)):
+                            frags[q + 1] = read_tok(buf, *order[q + 1])
                         else:
                             frags["next"] = b_next()
 
                     return f
 
                 def job(q, j):
-                    m, gi = b_order[q]
+                    m, gi = order[q]
 
                     def f():
+                        if const_expr("gu_mfma" in KO):
+                            return
                         mfma(
                             acc[j][gi],
-                            w[j][m],
+                            w[j][m % 2],
                             frags[q],
                             acc[j][gi],
                             (m % 2) * 2 + j % 2,
                             (m % 2) * 2 + gi % 2,
-                            sc[j // 2][m // 2].load()[0],
-                            xs[gi // 2][m // 2],
+                            sc[j // 2].load()[0],
+                            xs[gi // 2][kh],
                         )
 
                     return f
@@ -627,52 +735,56 @@ def launch_fmoe_mxfp4(
                 mfma_run(
                     [
                         job(q, j)
-                        for q in range_constexpr(len(b_order))
+                        for q in range_constexpr(len(order))
                         for j in range_constexpr(n_j)
                     ],
                     side,
-                    {q * n_j: ahead(q) for q in range_constexpr(len(b_order))},
+                    {q * n_j: ahead(q) for q in range_constexpr(len(order))},
                 )
                 return frags["next"]
 
-            # Loads issued after a step's DMA, which its wait leaves in flight.
-            n_gate_loads = 4 * n_j + 2 * n_pairs
+            # Loads one phase issues (step_plan has the schedule).
+            n_phase_loads = 0 if const_expr("gu_w" in KO) else 2 * n_j + n_pairs
 
             def gate_up_prologue(cs):
-                # Gate weights run a step ahead and land during the up MFMAs;
-                # the up weights land during the gate MFMAs. The DMA goes
-                # first: the step's wait then covers it alone.
                 issue_tokens(0, 0)
                 rocdl.sched_barrier(0)
-                load_matrix(w_g, s_g, 0, False, cs)
+                for ph in range_constexpr(ring - 1):
+                    for f in phase_loads(0, ph, cs):
+                        f()
 
             def gate_up_step(s, last, cs):
                 buf = s % 2
                 # vmcnt is in order: waiting for the step's DMA means waiting
-                # until only the gate loads issued after it are in flight.
-                rocdl.s_waitcnt(vmcnt=n_gate_loads)
+                # until only the loads issued after it are in flight.
+                rocdl.s_waitcnt(vmcnt=(ring - 1) * n_phase_loads)
                 gpu.barrier()
-                b0 = read_tok(buf, 0)
-                side_g = matrix_loads(w_u, s_u, s, True, cs)
-                side_u = []
-                if const_expr(not last):
-                    side_g.append(lambda: issue_tokens(s + 1, 1 - buf))
-                    side_u = matrix_loads(w_g, s_g, s + 1, False, cs)
                 xs = [
                     [
                         fx.ptr_load(
-                            fx.add_offset(lds_i32, xs_r + (buf * 4 + rg * 2 + c) * 64)
+                            fx.add_offset(
+                                lds_i32, xs_r + (buf * n_groups + rg * 2 + c) * 64
+                            )
                         )
                         for c in range_constexpr(2)
                     ]
-                    for rg in range_constexpr(2)
+                    for rg in range_constexpr(n_groups // 2)
                 ]
-                rocdl.sched_barrier(0)
-                b0 = sweep(
-                    w_g, s_g, acc_g, xs, side_g, buf, b0, lambda: read_tok(buf, 0)
-                )
-                rocdl.sched_barrier(0)
-                sweep(w_u, s_u, acc_u, xs, side_u, buf, b0, lambda: None)
+                b0 = read_tok(buf, 0, 0)
+                plan = step_plan(ring, last)
+                for ph in range_constexpr(4):
+                    side = [
+                        f
+                        for ds, tp, dma in plan[ph]
+                        for f in ([lambda: issue_tokens(s + 1, 1 - buf)] if dma else [])
+                        + phase_loads(s + ds, tp, cs)
+                    ]
+                    b_next = [
+                        lambda kh=(ph + 1) // 2: read_tok(buf, 2 * kh, 0),
+                        lambda: None,
+                    ][ph // 3]
+                    rocdl.sched_barrier(0)
+                    b0 = phase(ph, xs, side, buf, b0, b_next)
 
             gate_up_prologue(nb * slices)
             for sl in range_constexpr(slices):
@@ -775,26 +887,29 @@ def launch_fmoe_mxfp4(
                 ]
                 for kq in range_constexpr(n_kq)
             ]
-            # The wave's 16 relay rows: its token ids, wave-uniform.
-            out_tok = [
-                sload(ids_src, row0 + wave * 16 + i) & 0xFFFFFF
-                for i in range_constexpr(16)
-            ]
+            # The wave's rpw relay rows: lane l holds the token of row l % rpw,
+            # read out wave-uniform per row.
+            out_tok_v = (
+                vload(load_i32, ids_src, row0 + wave * rpw + lane % rpw, Int32)
+                & 0xFFFFFF
+            )
+
+            def out_tok(r):
+                return Int32(rocdl.readlane(T.i32, out_tok_v.ir_value(), r))
 
             def merge(turn, slot, part, n_part):
                 """Adds part ``part`` of ``n_part`` of the wave's relay rows into O:
-                two dwords a row a lane, each atomic one contiguous 256-byte run."""
-                sel = list(range(32))[part * 32 // n_part : (part + 1) * 32 // n_part]
+                n_dw dwords a row a lane, each atomic one contiguous 256-byte run."""
+                n_item = rpw * n_dw
+                sel = list(range(n_item))[
+                    part * n_item // n_part : (part + 1) * n_item // n_part
+                ]
                 pairs = [
                     fx.ptr_load(
                         fx.add_offset(
                             lds_i32,
-                            relay_r
-                            + (
-                                slot * RELAY // 4
-                                + i // 2 * (RELAY_PITCH // 2)
-                                + i % 2 * 64
-                            ),
+                            relay_r[slot]
+                            + (i // n_dw * (RELAY_PITCH // 2) + i % n_dw * 64),
                         )
                     )
                     for i in sel
@@ -803,26 +918,38 @@ def launch_fmoe_mxfp4(
                 # voffset, the only part the range check sees.
                 atom = atomic_bf16x2.set_value("soffset", turn * TURN_N)
                 for i, pair in zip(sel, pairs):
-                    col = (i % 2) * 128 + lane * 2
+                    if const_expr("atomic" in KO):
+                        continue
+                    col = (i % n_dw) * 128 + lane * 2
                     frag = fx.make_rmem_tensor(2, BFloat16)
                     frag.store(
                         Vec.from_elements([Int32(pair)], dtype=Int32).bitcast(BFloat16)
                     )
-                    fx.copy(
-                        atom, frag, fx.slice(o_dst, (None, out_tok[i // 2] * D + col))
-                    )
+                    tok = out_tok(i // n_dw)
+                    if const_expr("hot" in KO):
+                        tok = tok & 127
+                    if const_expr(AUX >= 0):
+                        vd = Vec.from_elements([Int32(pair)], dtype=Int32).bitcast(
+                            BFloat16
+                        )
+                        rocdl.raw_ptr_buffer_atomic_fadd(
+                            vd,
+                            rocdl.get_buffer_rsrc(fx.get_iter(o_dst)),
+                            (tok * D + col) * 2,
+                            Int32(turn * TURN_N * 2),
+                            aux=AUX,
+                        )
+                    else:
+                        fx.copy(atom, frag, fx.slice(o_dst, (None, tok * D + col)))
 
             def epilogue(slot, gi):
                 """Group gi's results, times the routing weight, into the relay."""
-                for t in range_constexpr(4):
+                for t in range_constexpr(n_t):
                     v = y[t][gi].load() * Vec.filled(4, rw_b[gi], Float32)
                     frag = fx.make_rmem_tensor(4, BFloat16)
                     frag.store(v.to(BFloat16))
-                    idx = relay_w + (
-                        slot * RELAY // 2
-                        + gi * 16 * RELAY_PITCH
-                        + 128 * (t // 2)
-                        + 16 * (t % 2)
+                    idx = relay_w[slot] + (
+                        gi * 16 * RELAY_PITCH + 128 * (t // 2) + 16 * (t % 2)
                     )
                     fx.copy(
                         write8,
@@ -863,6 +990,8 @@ def launch_fmoe_mxfp4(
                         k = sl * n_kb + kb  # 128-K block of the down GEMM
 
                         def f():
+                            if const_expr("dn_mfma" in KO):
+                                return
                             mfma(
                                 y[t][gi],
                                 w[t][kb],
@@ -888,7 +1017,7 @@ def launch_fmoe_mxfp4(
                             [
                                 job(gi, kb, t, b)
                                 for kb in range_constexpr(n_kb)
-                                for t in range_constexpr(4)
+                                for t in range_constexpr(n_t)
                             ],
                             side[
                                 n_side * gi // n_groups : n_side * (gi + 1) // n_groups
@@ -897,7 +1026,7 @@ def launch_fmoe_mxfp4(
                         if const_expr(sl + 1 == slices and gi > 0):
                             epilogue(slot, gi - 1)
                         if const_expr(prev is not None):
-                            merge(prev, 1 - slot, sl * 4 + gi, 4 * slices)
+                            merge(prev, 1 - slot, sl * n_groups + gi, n_groups * slices)
                     if const_expr(sl + 1 == slices):
                         epilogue(slot, n_groups - 1)
                 gpu.barrier()

@@ -11,7 +11,12 @@ import flydsl.compiler as flyc
 import torch
 from torch import Tensor
 
-from .kernels.fmoe_mxfp4_gfx950 import ROWS, check_config, launch_fmoe_mxfp4
+from .kernels.fmoe_mxfp4_gfx950 import (
+    ROW_TILES,
+    check_config,
+    launch_fmoe_mxfp4,
+    lds_bytes,
+)
 from .kernels.kernels_common import set_slp_vectorize_once_used
 from .kernels.tensor_shim import _compile_and_run, ptr_arg
 
@@ -19,7 +24,8 @@ set_slp_vectorize_once_used(launch_fmoe_mxfp4, False)
 
 COLS = 256
 
-# Compiled launchers by their Constexprs (D, I, cols, slices, grid, admit, dn_depth).
+# Compiled launchers by their Constexprs
+# (D, I, cols, slices, grid, admit, dn_depth, rows, turn_n, ring).
 _COMPILED: dict[tuple, flyc.CompiledFunction] = {}
 _SEM: dict[torch.device, Tensor] = {}
 
@@ -32,11 +38,26 @@ def _semaphore(device: torch.device) -> Tensor:
     return sem
 
 
-def fmoe_mxfp4_slices(inter_dim: int) -> int:
+def fmoe_mxfp4_slices(inter_dim: int, rows: int = 64, turn_n: int = 256) -> int:
     """Column slices one tile runs: all of them up to eight (one routed
-    partial per expert and token), else the largest divisor that fits."""
+    partial per expert and token), else the largest divisor that fits LDS."""
     n = inter_dim // COLS
-    return next(s for s in range(min(n, 8), 0, -1) if n % s == 0)
+    return next(
+        s
+        for s in range(min(n, 8), 0, -1)
+        if n % s == 0 and lds_bytes(COLS, s, rows, turn_n) <= 160 * 1024
+    )
+
+
+def fmoe_mxfp4_config(inter_dim: int, rows: int = 64):
+    """Default (slices, turn_n, ring) for a row tile: wide down turns while
+    the relay fits, and at 128 rows a two-phase weight ring (the accumulators
+    take half the register file)."""
+    ring = 4 if rows == 64 else 2
+    for turn_n in (256, 128):
+        slices = fmoe_mxfp4_slices(inter_dim, rows, turn_n)
+        if slices * COLS == inter_dim or turn_n == 128:
+            return slices, turn_n, ring
 
 
 def fmoe_grid(device: torch.device, inter_dim: int, slices: int) -> int:
@@ -62,16 +83,21 @@ def fmoe_mxfp4_g1u1_flydsl(
     slices: int | None = None,
     admit: int = 0,
     dn_depth: int = 2,
+    rows: int = 64,
+    turn_n: int | None = None,
+    ring: int | None = None,
 ) -> Tensor:
     """``out[t] += sum_k w_k * down(silu(gate(x_t)) * up(x_t))`` for sorted
-    64-row blocks; ``out`` must be zeroed by the caller.
+    ``rows``-row blocks; ``out`` must be zeroed by the caller.
 
     ``x_q`` ``[T, D/2]`` fp4x2 and ``x_scale`` ``[pad32(S), pad8(D/32)]`` e8m0
     are ``fused_dynamic_mxfp4_quant_moe_sort`` over the ``moe_sorting`` (block
-    64) outputs; ``w1`` ``[E, 2I, D/2]`` and ``w2`` ``[E, D, I/2]`` fp4x2
+    ``rows``) outputs; ``w1`` ``[E, 2I, D/2]`` and ``w2`` ``[E, D, I/2]`` fp4x2
     preshuffled (16, 16), ``w1_scale`` / ``w2_scale`` ``e8m0_shuffle``d.
     ``admit``: down-phase workgroups at once in grid / 16 (0: default).
     ``dn_depth``: down weight buffers (units in flight + 1).
+    ``turn_n``: down output columns per turn; ``ring``: gate/up weight phases
+    buffered (both default per ``fmoe_mxfp4_config``).
     """
     tokens = x_q.shape[0]
     model_dim = x_q.shape[1] * 2
@@ -79,11 +105,27 @@ def fmoe_mxfp4_g1u1_flydsl(
     inter_dim = w2.shape[2] * 2
     assert w1.shape[1] == 2 * inter_dim and w1.shape[2] * 2 == model_dim
     assert x_scale.shape[1] == model_dim // 32  # D % 1024 == 0: no pad8
+    d_slices, d_turn, d_ring = fmoe_mxfp4_config(inter_dim, rows)
+    turn_n = turn_n or d_turn
+    ring = ring or d_ring
     if slices is None:
-        slices = fmoe_mxfp4_slices(inter_dim)
-    check_config(model_dim, inter_dim, COLS, slices, dn_depth)
+        slices = (
+            d_slices if turn_n == d_turn else fmoe_mxfp4_slices(inter_dim, rows, turn_n)
+        )
+    check_config(model_dim, inter_dim, COLS, slices, dn_depth, rows, turn_n, ring)
     grid = fmoe_grid(x_q.device, inter_dim, slices)
-    constexprs = (model_dim, inter_dim, COLS, slices, grid, admit, dn_depth)
+    constexprs = (
+        model_dim,
+        inter_dim,
+        COLS,
+        slices,
+        grid,
+        admit,
+        dn_depth,
+        rows,
+        turn_n,
+        ring,
+    )
     tensors = (
         out,
         x_q,
@@ -110,4 +152,10 @@ def fmoe_mxfp4_g1u1_flydsl(
     return out
 
 
-__all__ = ["ROWS", "fmoe_grid", "fmoe_mxfp4_g1u1_flydsl", "fmoe_mxfp4_slices"]
+__all__ = [
+    "ROW_TILES",
+    "fmoe_grid",
+    "fmoe_mxfp4_config",
+    "fmoe_mxfp4_g1u1_flydsl",
+    "fmoe_mxfp4_slices",
+]

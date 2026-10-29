@@ -102,6 +102,11 @@ def aiter_kernels(c):
     return calls
 
 
+def sq_rows(sq):
+    """The sorting block of a sort_quant result."""
+    return sq[0].shape[0] // sq[2].shape[0]
+
+
 def sort_quant(c, block_m=64):
     """Our front end: moe_sorting (zeroes the output), then the X quant with the
     sorted scale shuffle, as fused_moe runs it."""
@@ -127,6 +132,7 @@ def run_kernel(c, sq, slices=None, admit=0, **kw):
 
     sti, sw, sei, nvi, out, xq, xs = sq
     out.zero_()
+    kw.setdefault("rows", sq_rows(sq))
     return fmoe_mxfp4_g1u1_flydsl(
         out,
         xq,
@@ -149,7 +155,7 @@ def run_flydsl(c, slices=None, admit=0, **kw):
     """End to end: sort, quant + scale sort, fused kernel."""
     from aiter.ops.flydsl.fmoe_mxfp4 import fmoe_mxfp4_g1u1_flydsl
 
-    sti, sw, sei, nvi, out, xq, xs = sort_quant(c)
+    sti, sw, sei, nvi, out, xq, xs = sort_quant(c, kw.get("rows", 64))
     return fmoe_mxfp4_g1u1_flydsl(
         out,
         xq,
@@ -231,7 +237,11 @@ def main():
     p.add_argument("--slices", type=int, help="column slices per tile")
     p.add_argument("--admit", type=int, default=0, help="down admission, grid/16")
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--tile-rows", type=int, default=64, choices=[64, 128])
+    p.add_argument("--turn-n", type=int, choices=[128, 256])
+    p.add_argument("--ring", type=int, choices=[2, 4])
     a = p.parse_args()
+    kw = {"rows": a.tile_rows, "turn_n": a.turn_n, "ring": a.ring}
     rows = {"custom": tuple(a.shape)} if a.shape else {r: ROWS[r] for r in a.rows}
     for name, shape in rows.items():
         c = make_case(*shape, seed=a.seed)
@@ -248,17 +258,17 @@ def main():
                 f"[baseline] {name} {shape}: fused_moe end-to-end {med(t[0]):.1f} us ({parts} us)"
             )
             continue
-        o_fly = run_flydsl(c, a.slices, a.admit).clone()
+        o_fly = run_flydsl(c, a.slices, a.admit, **kw).clone()
         if ref is not None:
             report(f"{name} flydsl vs ref", o_fly, ref)
         report(f"{name} flydsl vs aiter", o_fly, o_ai)
         if a.mode == "bench":
-            sq = sort_quant(c)
+            sq = sort_quant(c, a.tile_rows)
             calls = aiter_kernels(c)
             fns = [
                 lambda c=c: run_aiter(c),
-                lambda c=c: run_flydsl(c, a.slices, a.admit),
-                lambda c=c, sq=sq: run_kernel(c, sq, a.slices, a.admit),
+                lambda c=c: run_flydsl(c, a.slices, a.admit, **kw),
+                lambda c=c, sq=sq: run_kernel(c, sq, a.slices, a.admit, **kw),
             ] + [f for _, f in calls]
             t = time_pair(fns, rounds=a.rounds)
             ratios = sorted(f / s for f, s in zip(t[1], t[0]))
