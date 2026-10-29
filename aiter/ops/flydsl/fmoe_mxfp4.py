@@ -26,7 +26,7 @@ set_slp_vectorize_once_used(launch_fmoe_mxfp4, False)
 COLS = 256
 
 # Compiled launchers by their Constexprs
-# (D, I, cols, slices, grid, admit, dn_depth, rows, turn_n, ring, stored, occ).
+# (D, I, cols, slices, grid, admit, dn_depth, rows, turn_n, ring, stored, occ, ws).
 _COMPILED: dict[tuple, flyc.CompiledFunction] = {}
 _SEM: dict[torch.device, Tensor] = {}
 
@@ -35,7 +35,10 @@ def _semaphore(device: torch.device) -> Tensor:
     """The down-phase admission counter; every launch leaves it at zero."""
     sem = _SEM.get(device)
     if sem is None:
-        sem = _SEM[device] = torch.zeros(16, dtype=torch.int32, device=device)
+        # Past the counter: KO=trace's per-tile clocks (16 tiles x 4 a WG).
+        sem = _SEM[device] = torch.zeros(
+            16 + 4096 * 64, dtype=torch.int32, device=device
+        )
     return sem
 
 
@@ -91,6 +94,7 @@ def fmoe_mxfp4_g1u1_flydsl(
     stored: int = 0,
     topk: int | None = None,
     occ: int = 1,
+    ws: int = 0,
 ) -> Tensor:
     """``out[t] += sum_k w_k * down(silu(gate(x_t)) * up(x_t))`` for sorted
     ``rows``-row blocks; ``out`` must be zeroed by the caller.
@@ -109,6 +113,8 @@ def fmoe_mxfp4_g1u1_flydsl(
     L2 atomic units (one bf16 pair per clock and channel) to HBM bandwidth.
     With ``stored == topk`` the reduce writes ``out``, which then needs no
     zeroing. ``occ``: workgroups per CU (2 needs ring 2 and half the LDS).
+    ``ws``: four output waves merge the relay, so stores and atomics stay out
+    of the compute waves' vmcnt (256 VGPRs a wave: ring 2).
     """
     tokens = x_q.shape[0]
     model_dim = x_q.shape[1] * 2
@@ -118,7 +124,7 @@ def fmoe_mxfp4_g1u1_flydsl(
     assert x_scale.shape[1] == model_dim // 32  # D % 1024 == 0: no pad8
     d_slices, d_turn, d_ring = fmoe_mxfp4_config(inter_dim, rows)
     turn_n = turn_n or d_turn
-    ring = ring or d_ring
+    ring = ring or (2 if ws else d_ring)
     if slices is None:
         slices = (
             d_slices if turn_n == d_turn else fmoe_mxfp4_slices(inter_dim, rows, turn_n)
@@ -147,6 +153,7 @@ def fmoe_mxfp4_g1u1_flydsl(
         ring,
         stored,
         occ,
+        ws,
     )
     tensors = (
         out,

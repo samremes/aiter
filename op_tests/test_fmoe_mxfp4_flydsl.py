@@ -246,6 +246,7 @@ def main():
         "--stored", type=int, default=0, help="slots stored to partials, then reduced"
     )
     p.add_argument("--occ", type=int, default=1, choices=[1, 2], help="WGs per CU")
+    p.add_argument("--ws", type=int, default=0, choices=[0, 1], help="output waves")
     a = p.parse_args()
     kw = {
         "rows": a.tile_rows,
@@ -253,6 +254,7 @@ def main():
         "ring": a.ring,
         "stored": a.stored,
         "occ": a.occ,
+        "ws": a.ws,
     }
     rows = {"custom": tuple(a.shape)} if a.shape else {r: ROWS[r] for r in a.rows}
     for name, shape in rows.items():

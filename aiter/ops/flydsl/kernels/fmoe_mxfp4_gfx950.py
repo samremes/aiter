@@ -115,18 +115,20 @@ def h_kq(cols, slices):
     return (slices * cols + 511) // 512
 
 
-def lds_map(rows, turn_n, cols, slices):
+def lds_map(rows, turn_n, cols, slices, ws=0):
     """LDS offsets, bytes. The down relay overlays the gate/up token panels,
     which are dead by then; at offset 0 every relay access folds its constant
-    part into the 16-bit ds offset. The token scales, h panels and h scales
-    sit above both."""
+    part into the 16-bit ds offset. Under ``ws`` the output waves drain the
+    last turn during the next tile's first step, so the relay sits above the
+    panels. The token scales, h panels and h scales sit above both."""
     panel = rows * 256  # one token panel: (kh 2, group rows/16, token 16, 128 B)
     pitch = turn_n + 8  # bf16 per relay row; the pad staggers banks
     relay = rows * pitch * 2
+    off_relay = 2 * panel if ws else 0
     # The token scales of a step, (buffer 2, block rows/16, 256 B), DMA'd with
     # the panels. Outside the relay: a wave's next-tile DMA may overtake
     # another's last merge.
-    off_xs = max(2 * relay, 2 * panel)
+    off_xs = max(off_relay + 2 * relay, 2 * panel)
     off_stage = off_xs + 2 * (rows // 16) * 256  # one h panel per column slice
     h_panel = cols // 256 * rows * 128  # (group rows/16, token 16, 128 B) per 256 K
     off_hs = off_stage + slices * h_panel
@@ -136,6 +138,7 @@ def lds_map(rows, turn_n, cols, slices):
         "panel": panel,
         "pitch": pitch,
         "relay": relay,
+        "off_relay": off_relay,
         "off_xs": off_xs,
         "off_stage": off_stage,
         "h_panel": h_panel,
@@ -225,14 +228,17 @@ def launch_fmoe_mxfp4(
     ring: Constexpr[int],
     stored: Constexpr[int],
     occ: Constexpr[int],
+    ws: Constexpr[int],
 ):
     check_config(D, I, cols, slices, dn_depth, ROWS, TURN_N, ring)
-    lm = lds_map(ROWS, TURN_N, cols, slices)
+    lm = lds_map(ROWS, TURN_N, cols, slices, ws)
     assert occ in (1, 2) and lm["end"] * occ <= LDS_BYTES, "workgroups a CU"
+    assert ws in (0, 1) and not (ws and occ > 1), "output waves at one WG a CU"
+    threads = THREADS * (1 + ws)  # ws: four output waves after the compute ones
     PANEL = lm["panel"]
     RELAY_PITCH = lm["pitch"]
     RELAY = lm["relay"]
-    OFF_RELAY = 0
+    OFF_RELAY = lm["off_relay"]
     OFF_XS = lm["off_xs"]
     OFF_STAGE = lm["off_stage"]
     h_panel = lm["h_panel"]  # bytes of one slice's h panel
@@ -267,6 +273,7 @@ def launch_fmoe_mxfp4(
         f"fmoe_mxfp4_g1u1_silu_{ROWS}x{cols}x{slices}_t{TURN_N}_r{ring}_d{D}_i{I}"
         + (f"_p{stored}" if stored else "")
         + (f"_o{occ}" if occ > 1 else "")
+        + ("_ws" if ws else "")
         + (f"_ko{'_'.join(sorted(KO))}_aux{AUX}" if KO or AUX >= 0 else "")
     )
 
@@ -274,7 +281,7 @@ def launch_fmoe_mxfp4(
     class Arena:
         data: fx.Array[Int8, ARENA, 16]
 
-    @flyc.kernel(name=kernel_name, known_block_size=[THREADS, 1, 1])
+    @flyc.kernel(name=kernel_name, known_block_size=[threads, 1, 1])
     def kernel_fmoe(
         arg_o: fx.Int64,
         arg_x: fx.Int64,
@@ -298,6 +305,9 @@ def launch_fmoe_mxfp4(
         lane = tid % WAVE
         lane16 = lane % 16
         kgrp = lane // 16
+        # The wave whose relay rows this wave merges: under ws, output wave
+        # 4 + w merges compute wave w's rows.
+        mw = wave % 4 if const_expr(ws) else wave
 
         def _buffer(base, elem, align, nbytes):
             ptr_ty = fx.PointerType.get(
@@ -426,7 +436,7 @@ def launch_fmoe_mxfp4(
         ]
         relay_r = [
             opaque(
-                (OFF_RELAY + slot * RELAY) // 4 + wave * (rpw * RELAY_PITCH // 2) + lane
+                (OFF_RELAY + slot * RELAY) // 4 + mw * (rpw * RELAY_PITCH // 2) + lane
             )
             for slot in range_constexpr(2)
         ]
@@ -437,7 +447,7 @@ def launch_fmoe_mxfp4(
         relay_r4 = [
             opaque(
                 (OFF_RELAY + slot * RELAY) // 4
-                + wave * (rpw * RELAY_PITCH // 2)
+                + mw * (rpw * RELAY_PITCH // 2)
                 + lane_row * (RELAY_PITCH // 2)
                 + lane % lpr * 4
             )
@@ -551,6 +561,22 @@ def launch_fmoe_mxfp4(
         # Down admission: a device-wide count of workgroups in their down phase.
         sem = llvm.inttoptr(ir.Type.parse("!llvm.ptr<1>"), arg_sem.ir_value())
 
+        def barrier():
+            """``gpu.barrier`` that is never merged into an adjacent one (the
+            canonicalizer drops back-to-back barriers): under ``ws`` the output
+            waves count the compute waves' barriers one for one."""
+            llvm.inline_asm(None, [], "", "", has_side_effects=True)
+            gpu.barrier()
+
+        def trace(it, k):
+            """KO=trace: the clock at point k of tile it, at sem[16 + ...]."""
+            if const_expr("trace" in KO):
+                at = arg_sem + fx.Int64((bid * 16 + it) * 4 + k + 16) * 4
+                llvm.store(
+                    now().ir_value(),
+                    llvm.inttoptr(ir.Type.parse("!llvm.ptr<1>"), at.ir_value()),
+                )
+
         def sem_add(v):
             llvm.atomicrmw(
                 llvm.AtomicBinOp.add,
@@ -572,11 +598,193 @@ def launch_fmoe_mxfp4(
                 )
             )
 
-        for it in range(n_tiles):
-            w_idx = (it < full).select(it * grid + lin, full * grid + tail)
-            eb = w_idx // ps_deno
-            nb = w_idx % ps_deno
-            row0 = eb * ROWS
+        def make_merge(row0):
+            """The merge of a tile's relay turns into O (or P), for relay
+            rows ``rpw mw ..``: by the compute waves, or by the output waves
+            under ``ws``."""
+            # The wave's rpw relay rows: lane l holds the token of row l % rpw,
+            # read out wave-uniform per row.
+            out_id_v = vload(load_i32, ids_src, row0 + mw * rpw + lane % rpw, Int32)
+            out_tok_v = out_id_v & 0xFFFFFF
+
+            def out_tok(r):
+                return Int32(rocdl.readlane(T.i32, out_tok_v.ir_value(), r))
+
+            def out_slot(r):
+                return Int32(rocdl.readlane(T.i32, out_id_v.ir_value(), r)) >> 24
+
+            def merge(turn, slot, part, n_part):
+                """Adds part ``part`` of ``n_part`` of the wave's relay rows into O:
+                n_dw dwords a row a lane, each atomic one contiguous 256-byte run."""
+                if const_expr(wide):
+                    n_q = rpw // rpi
+                    qs = list(range(n_q))[
+                        part * n_q // n_part : (part + 1) * n_q // n_part
+                    ]
+                    if const_expr(len(qs) > 1):
+                        merge_batch(turn, slot, qs)
+                    else:
+                        for q in qs:
+                            merge_wide(turn, slot, q)
+                    return
+                n_item = rpw * n_dw
+                sel = list(range(n_item))[
+                    part * n_item // n_part : (part + 1) * n_item // n_part
+                ]
+                pairs = [
+                    fx.ptr_load(
+                        fx.add_offset(
+                            lds_i32,
+                            relay_r[slot]
+                            + (i // n_dw * (RELAY_PITCH // 2) + i % n_dw * 64),
+                        )
+                    )
+                    for i in sel
+                ]
+                # The turn offset rides in soffset; the token row stays in
+                # voffset, the only part the range check sees.
+                atom = atomic_bf16x2.set_value("soffset", turn * TURN_N)
+                for i, pair in zip(sel, pairs):
+                    if const_expr("atomic" in KO):
+                        continue
+                    col = (i % n_dw) * 128 + lane * 2
+                    frag = fx.make_rmem_tensor(2, BFloat16)
+                    frag.store(
+                        Vec.from_elements([Int32(pair)], dtype=Int32).bitcast(BFloat16)
+                    )
+                    tok = out_tok(i // n_dw)
+                    if const_expr("hot" in KO):
+                        tok = tok & 127
+                    if const_expr(AUX >= 0):
+                        vd = Vec.from_elements([Int32(pair)], dtype=Int32).bitcast(
+                            BFloat16
+                        )
+                        rocdl.raw_ptr_buffer_atomic_fadd(
+                            vd,
+                            rocdl.get_buffer_rsrc(fx.get_iter(o_dst)),
+                            (tok * D + col) * 2,
+                            Int32(turn * TURN_N * 2),
+                            aux=AUX,
+                        )
+                    elif const_expr(stored == 0):
+                        fx.copy(atom, frag, fx.slice(o_dst, (None, tok * D + col)))
+                    else:
+                        out_part(
+                            atom, frag, tok, out_slot(i // n_dw), col, turn, i // n_dw
+                        )
+
+            def merge_batch(turn, slot, qs):
+                """merge_wide over ``qs`` with every relay read issued before
+                the first store when all the rows are stored slots: the stores
+                then leave back to back, not one per LDS round trip."""
+                rows = [q * rpi + j for q in qs for j in range_constexpr(rpi)]
+                all_st = out_slot(rows[0]) < stored
+                for r in rows[1:]:
+                    all_st = all_st & (out_slot(r) < stored)
+                if all_st:
+                    batch_stores(turn, slot, qs)
+                else:
+                    for q in qs:
+                        merge_wide(turn, slot, q)
+
+            def batch_stores(turn, slot, qs):
+                frags = []
+                for q in qs:
+                    frag = fx.make_rmem_tensor(4, Int32)
+                    fx.copy(
+                        read16,
+                        fx.make_view(
+                            fx.add_offset(
+                                lds_i32, relay_r4[slot] + q * rpi * (RELAY_PITCH // 2)
+                            ),
+                            fx.make_layout(4, 1),
+                        ),
+                        frag,
+                    )
+                    frags.append(frag)
+                st = store_x4.set_value("soffset", turn * (TURN_N // 2))
+                for q, frag in zip(qs, frags):
+                    tok = out_tok(q * rpi)
+                    sl_l = out_slot(q * rpi)
+                    for j in range_constexpr(1, rpi):
+                        tok = (lane_row == j).select(out_tok(q * rpi + j), tok)
+                        sl_l = (lane_row == j).select(out_slot(q * rpi + j), sl_l)
+                    p_at = fx.slice(
+                        p_i32,
+                        (None, (tok * stored + sl_l) * (D // 2) + lane % lpr * 4),
+                    )
+                    fx.copy(st, frag, p_at)
+
+            def merge_wide(turn, slot, q):
+                """Relay rows rpi q .. rpi q + rpi - 1 of the wave, one 16-byte
+                store a lane when all of them are stored slots; otherwise the
+                rows go out a dword at a time (stores or atomics)."""
+                rows = [q * rpi + j for j in range_constexpr(rpi)]
+                toks = [out_tok(r) for r in rows]
+                slots = [out_slot(r) for r in rows]
+                tok, sl_l = toks[0], slots[0]
+                all_st = slots[0] < stored
+                for j in range_constexpr(1, rpi):
+                    tok = (lane_row == j).select(toks[j], tok)
+                    sl_l = (lane_row == j).select(slots[j], sl_l)
+                    all_st = all_st & (slots[j] < stored)
+                frag = fx.make_rmem_tensor(4, Int32)
+                fx.copy(
+                    read16,
+                    fx.make_view(
+                        fx.add_offset(
+                            lds_i32, relay_r4[slot] + q * rpi * (RELAY_PITCH // 2)
+                        ),
+                        fx.make_layout(4, 1),
+                    ),
+                    frag,
+                )
+                st = store_x4.set_value("soffset", turn * (TURN_N // 2))
+                p_at = fx.slice(
+                    p_i32, (None, (tok * stored + sl_l) * (D // 2) + lane % lpr * 4)
+                )
+                if all_st:
+                    fx.copy(st, frag, p_at)
+                else:
+                    merge_rows(turn, slot, rows, toks, slots)
+
+            def merge_rows(turn, slot, rows, toks, slots):
+                """Relay rows ``rows`` a dword a lane: stores or atomics."""
+                atom = atomic_bf16x2.set_value("soffset", turn * TURN_N)
+                for j in range_constexpr(len(rows)):
+                    for d in range_constexpr(n_dw):
+                        pair = fx.ptr_load(
+                            fx.add_offset(
+                                lds_i32,
+                                relay_r[slot] + (rows[j] * (RELAY_PITCH // 2) + d * 64),
+                            )
+                        )
+                        f2 = fx.make_rmem_tensor(2, BFloat16)
+                        f2.store(
+                            Vec.from_elements([Int32(pair)], dtype=Int32).bitcast(
+                                BFloat16
+                            )
+                        )
+                        col = d * 128 + lane * 2
+                        out_part(atom, f2, toks[j], slots[j], col, turn, rows[j])
+
+            def out_part(atom, frag, tok, slot, col, turn, r):
+                """Slots below ``stored`` store into their P plane, the rest
+                add into O (a wave-uniform branch)."""
+                st = store_bf16x2.set_value("soffset", slot * D + turn * TURN_N)
+                p_at = fx.slice(p_dst, (None, tok * (stored * D) + col))
+                if const_expr("sorted" in KO):
+                    st = store_bf16x2.set_value("soffset", turn * TURN_N)
+                    p_at = fx.slice(p_dst2, (None, (row0 + mw * rpw + r) * D + col))
+                o_at = fx.slice(o_dst, (None, tok * D + col))
+                if slot < stored:
+                    fx.copy(st, frag, p_at)
+                else:
+                    fx.copy(atom, frag, o_at)
+
+            return merge
+
+        def compute_tile(eb, nb, row0, it):
             expert = sload(eids_src, eb)
             e64 = fx.Int64(expert)
             gu_w = _buffer(arg_gu + e64 * (I * D), T.i32, 16, fx.Int64(I * D))
@@ -919,7 +1127,10 @@ def launch_fmoe_mxfp4(
                             None, [], "s_sleep 2", "", has_side_effects=True
                         )
                     sem_add(1)
-            gpu.barrier()
+            barrier()
+            if const_expr("trace" in KO):  # noqa: SIM102 (trace-time if)
+                if tid == 0:
+                    trace(it, 1)
 
             # The h scales, the down B scale: dword (kq, gi), byte kb % 4.
             hs = [
@@ -931,140 +1142,8 @@ def launch_fmoe_mxfp4(
                 ]
                 for kq in range_constexpr(n_kq)
             ]
-            # The wave's rpw relay rows: lane l holds the token of row l % rpw,
-            # read out wave-uniform per row.
-            out_id_v = vload(load_i32, ids_src, row0 + wave * rpw + lane % rpw, Int32)
-            out_tok_v = out_id_v & 0xFFFFFF
-
-            def out_tok(r):
-                return Int32(rocdl.readlane(T.i32, out_tok_v.ir_value(), r))
-
-            def out_slot(r):
-                return Int32(rocdl.readlane(T.i32, out_id_v.ir_value(), r)) >> 24
-
-            def merge(turn, slot, part, n_part):
-                """Adds part ``part`` of ``n_part`` of the wave's relay rows into O:
-                n_dw dwords a row a lane, each atomic one contiguous 256-byte run."""
-                if const_expr(wide):
-                    n_q = rpw // rpi
-                    qs = list(range(n_q))[
-                        part * n_q // n_part : (part + 1) * n_q // n_part
-                    ]
-                    for q in qs:
-                        merge_wide(turn, slot, q)
-                    return
-                n_item = rpw * n_dw
-                sel = list(range(n_item))[
-                    part * n_item // n_part : (part + 1) * n_item // n_part
-                ]
-                pairs = [
-                    fx.ptr_load(
-                        fx.add_offset(
-                            lds_i32,
-                            relay_r[slot]
-                            + (i // n_dw * (RELAY_PITCH // 2) + i % n_dw * 64),
-                        )
-                    )
-                    for i in sel
-                ]
-                # The turn offset rides in soffset; the token row stays in
-                # voffset, the only part the range check sees.
-                atom = atomic_bf16x2.set_value("soffset", turn * TURN_N)
-                for i, pair in zip(sel, pairs):
-                    if const_expr("atomic" in KO):
-                        continue
-                    col = (i % n_dw) * 128 + lane * 2
-                    frag = fx.make_rmem_tensor(2, BFloat16)
-                    frag.store(
-                        Vec.from_elements([Int32(pair)], dtype=Int32).bitcast(BFloat16)
-                    )
-                    tok = out_tok(i // n_dw)
-                    if const_expr("hot" in KO):
-                        tok = tok & 127
-                    if const_expr(AUX >= 0):
-                        vd = Vec.from_elements([Int32(pair)], dtype=Int32).bitcast(
-                            BFloat16
-                        )
-                        rocdl.raw_ptr_buffer_atomic_fadd(
-                            vd,
-                            rocdl.get_buffer_rsrc(fx.get_iter(o_dst)),
-                            (tok * D + col) * 2,
-                            Int32(turn * TURN_N * 2),
-                            aux=AUX,
-                        )
-                    elif const_expr(stored == 0):
-                        fx.copy(atom, frag, fx.slice(o_dst, (None, tok * D + col)))
-                    else:
-                        out_part(
-                            atom, frag, tok, out_slot(i // n_dw), col, turn, i // n_dw
-                        )
-
-            def merge_wide(turn, slot, q):
-                """Relay rows rpi q .. rpi q + rpi - 1 of the wave, one 16-byte
-                store a lane when all of them are stored slots; otherwise the
-                rows go out a dword at a time (stores or atomics)."""
-                rows = [q * rpi + j for j in range_constexpr(rpi)]
-                toks = [out_tok(r) for r in rows]
-                slots = [out_slot(r) for r in rows]
-                tok, sl_l = toks[0], slots[0]
-                all_st = slots[0] < stored
-                for j in range_constexpr(1, rpi):
-                    tok = (lane_row == j).select(toks[j], tok)
-                    sl_l = (lane_row == j).select(slots[j], sl_l)
-                    all_st = all_st & (slots[j] < stored)
-                frag = fx.make_rmem_tensor(4, Int32)
-                fx.copy(
-                    read16,
-                    fx.make_view(
-                        fx.add_offset(
-                            lds_i32, relay_r4[slot] + q * rpi * (RELAY_PITCH // 2)
-                        ),
-                        fx.make_layout(4, 1),
-                    ),
-                    frag,
-                )
-                st = store_x4.set_value("soffset", turn * (TURN_N // 2))
-                p_at = fx.slice(
-                    p_i32, (None, (tok * stored + sl_l) * (D // 2) + lane % lpr * 4)
-                )
-                if all_st:
-                    fx.copy(st, frag, p_at)
-                else:
-                    merge_rows(turn, slot, rows, toks, slots)
-
-            def merge_rows(turn, slot, rows, toks, slots):
-                """Relay rows ``rows`` a dword a lane: stores or atomics."""
-                atom = atomic_bf16x2.set_value("soffset", turn * TURN_N)
-                for j in range_constexpr(len(rows)):
-                    for d in range_constexpr(n_dw):
-                        pair = fx.ptr_load(
-                            fx.add_offset(
-                                lds_i32,
-                                relay_r[slot] + (rows[j] * (RELAY_PITCH // 2) + d * 64),
-                            )
-                        )
-                        f2 = fx.make_rmem_tensor(2, BFloat16)
-                        f2.store(
-                            Vec.from_elements([Int32(pair)], dtype=Int32).bitcast(
-                                BFloat16
-                            )
-                        )
-                        col = d * 128 + lane * 2
-                        out_part(atom, f2, toks[j], slots[j], col, turn, rows[j])
-
-            def out_part(atom, frag, tok, slot, col, turn, r):
-                """Slots below ``stored`` store into their P plane, the rest
-                add into O (a wave-uniform branch)."""
-                st = store_bf16x2.set_value("soffset", slot * D + turn * TURN_N)
-                p_at = fx.slice(p_dst, (None, tok * (stored * D) + col))
-                if const_expr("sorted" in KO):
-                    st = store_bf16x2.set_value("soffset", turn * TURN_N)
-                    p_at = fx.slice(p_dst2, (None, (row0 + wave * rpw + r) * D + col))
-                o_at = fx.slice(o_dst, (None, tok * D + col))
-                if slot < stored:
-                    fx.copy(st, frag, p_at)
-                else:
-                    fx.copy(atom, frag, o_at)
+            if const_expr(not ws):
+                merge = make_merge(row0)
 
             def epilogue(slot, gi):
                 """Group gi's results, times the routing weight, into the relay."""
@@ -1149,7 +1228,7 @@ def launch_fmoe_mxfp4(
                         )
                         if const_expr(sl + 1 == slices and gi > 0):
                             epilogue(slot, gi - 1)
-                        if const_expr(prev is not None):
+                        if const_expr(prev is not None and not ws):
                             merge(prev, 1 - slot, sl * n_groups + gi, n_groups * slices)
                     if const_expr(sl + 1 == slices):
                         epilogue(slot, n_groups - 1)
@@ -1165,10 +1244,50 @@ def launch_fmoe_mxfp4(
             down_group_turns(fx.Int32(0), True)
             for grp in range(1, n_turns // n_group):
                 down_group_turns(grp * n_group, False)
-            merge(fx.Int32(n_turns - 1), 1, 0, 1)
+            if const_expr(not ws):
+                merge(fx.Int32(n_turns - 1), 1, 0, 1)
             if const_expr(down_limit < grid):  # noqa: SIM102 (trace-time if)
                 if tid == 0:
                     sem_add(-1)
+
+        def output_tile(row0):
+            """The output waves (``ws``): one barrier per compute barrier, and
+            turn t's relay slot merged in turn t + 1 (the last turn under the
+            next tile's first step), so the compute waves' vmcnt never counts
+            a store."""
+            merge = make_merge(row0)
+            for _ in range(slices * n_steps + 2):
+                barrier()
+            barrier()  # down turn 0
+            merge(fx.Int32(0), 0, 0, 1)
+            barrier()
+            for g in range(1, n_turns // 2):
+                merge(g * 2 - 1, 1, 0, 1)
+                barrier()
+                merge(g * 2, 0, 0, 1)
+                barrier()
+            merge(fx.Int32(n_turns - 1), 1, 0, 1)
+
+        for it in range(n_tiles):
+            w_idx = (it < full).select(it * grid + lin, full * grid + tail)
+            eb = w_idx // ps_deno
+            nb = w_idx % ps_deno
+            row0 = eb * ROWS
+            if const_expr("trace" in KO):  # noqa: SIM102 (trace-time if)
+                if tid == 0:
+                    trace(it, 0)
+            if const_expr(ws):
+                if wave < 4:
+                    compute_tile(eb, nb, row0, it)
+                else:
+                    output_tile(row0)
+            else:
+                compute_tile(eb, nb, row0, it)
+            if const_expr("trace" in KO):
+                if tid == 0:
+                    trace(it, 2)
+                if tid == THREADS:
+                    trace(it, 3)
 
     kernel_fmoe(
         fx.Int64(fx.ptrtoint(arg_o)),
@@ -1186,5 +1305,5 @@ def launch_fmoe_mxfp4(
         fx.Int64(fx.ptrtoint(arg_p)),
         i32_tokens,
         i32_experts,
-        value_attrs={"rocdl.waves_per_eu": occ},
-    ).launch(grid=(grid, 1, 1), block=(THREADS, 1, 1), stream=stream)
+        value_attrs={"rocdl.waves_per_eu": occ * (1 + ws)},
+    ).launch(grid=(grid, 1, 1), block=(threads, 1, 1), stream=stream)
