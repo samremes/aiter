@@ -10,6 +10,8 @@ the per-tile release of ``ctrl[0]`` and the column-window schedules
 (``colwin``). A kernel that appends work (a TP combine) calls it and then
 continues; see ``producer_exit`` for what is idle and free afterwards."""
 
+from functools import partial
+
 import flydsl.compiler as flyc
 from flydsl.expr import const_expr
 
@@ -59,14 +61,19 @@ def compute_tile(
 
 
 @flyc.jit
-def run_producer(cfg: FmoeCfg, r, a_last_round=None):
+def run_producer(cfg: FmoeCfg, r, a_last_round=None, b_round_hooks=None):
     """The persistent tile loop and its roles (see the module docstring).
 
     ``a_last_round(n)`` (ws 2, not colwin): what waves 0-3 run in the last
     round, while waves 4-7 run the last tile's down + output, in place of
     idling; it must pass exactly ``n`` barriers (``r.barrier``). The LDS it
     may use then: the token panels and token scales (below ``off_relay`` and
-    ``off_xs .. off_stage``) and h buffer ``n_tiles % 2``."""
+    ``off_xs .. off_stage``) and h buffer ``n_tiles % 2``.
+
+    ``b_round_hooks = (pre, post)`` (ws 2, ``pub`` wg, not colwin): waves 4-7
+    call ``pre(it)`` / ``post(it)`` around the h handoff barrier of every
+    round ``it`` they run a down in (``down_tile``'s ``pre_handoff`` /
+    ``post_handoff``), e.g. a drain and a release of one chosen round."""
     ws, pp, ROWS, n_pp, tp = cfg.ws, cfg.pp, cfg.ROWS, cfg.n_pp, cfg.tp
     tid, wave = r.tid, r.wave
     trace, idle, barrier = r.trace, r.idle, r.barrier
@@ -128,6 +135,19 @@ def run_producer(cfg: FmoeCfg, r, a_last_round=None):
                             hb=(it - 1) % 2,
                             pre_handoff=drain_stores,
                             post_handoff=publish_b,
+                        )
+                    elif const_expr(b_round_hooks is not None):
+                        compute_tile(
+                            cfg,
+                            r,
+                            eb_d,
+                            nb_d,
+                            eb_d * ROWS,
+                            it,
+                            gu=False,
+                            hb=(it - 1) % 2,
+                            pre_handoff=partial(b_round_hooks[0], it),
+                            post_handoff=partial(b_round_hooks[1], it),
                         )
                     else:
                         compute_tile(

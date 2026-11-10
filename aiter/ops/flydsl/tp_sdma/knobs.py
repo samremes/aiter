@@ -46,7 +46,9 @@ CMB_CTAS = ("all", 4, 8, 16, 32)
 # after_barrier: combine starts after the producer's grid-wide done counter.
 # idle_a: in a fused launch, the idle gate/up waves of the last ws=2 round start
 # segment 0 early.
-CMB_START = ("after_barrier", "idle_a")
+# idle_wg (appended by FUSED): idle_a without the last-round gate/up waves,
+# only the WGs that finish a tile early pre-encode (fused-notes.md).
+CMB_START = ("after_barrier", "idle_a", "idle_wg")
 # 1: combine appended to the producer kernel; 2: producer then a standalone combine.
 FUSE = (1, 2)
 # Transport: own SDMA packets written by the kernel, MORI CCO put, Nico's
@@ -119,22 +121,24 @@ _ABBR = {
 
 @dataclass(frozen=True)
 class TpMoeKnobs:
+    """Defaults: the measured-best legal layer config (layer-notes.md)."""
+
     prod: str = "ours"
     p_dtype: str = "bf16"
     out: str = "stored"
     overlap: str = "rowseg"
-    seg_split: str = "d4"
+    seg_split: str = "u2"
     colwin_n: int = 2048
     colwin_mode: str = "two_phase"
     cmb_ctas: object = "all"
     cmb_start: str = "after_barrier"
     fuse: int = 2
-    xport: str = "cu_push"
+    xport: str = "own_pkt"
     issuer: str = "last_arriver"
     signal: str = "flag_copy"
     q_per_peer: int = 1
     prepost: str = "off"
-    epi: str = "separate"
+    epi: str = "inline_seg"
     epi_out: str = "bf16"
     wire: str = "int4"
     pub: str = "wg"
@@ -145,14 +149,28 @@ class TpMoeKnobs:
             if v not in _CHOICES[f.name]:
                 raise ValueError(f"{f.name}={v!r} not in {_CHOICES[f.name]}")
 
-    def validate(self, model_dim: int) -> "TpMoeKnobs":
+    def validate(self, model_dim: int) -> TpMoeKnobs:
         """Reject illegal combinations. Extend this as paths land; never let an
         illegal combination compile."""
         bad = []
-        if self.out == "int16_atomic" and self.overlap not in ("none", "colwin"):
+        # Under fuse=2 the combine starts after the producer kernel, so O32 is
+        # complete and the combine's row segments apply to it as to P.
+        if (
+            self.out == "int16_atomic"
+            and self.fuse == 1
+            and self.overlap not in ("none", "colwin")
+        ):
             bad.append(
                 "int16 atomics finish O_r only at the end of an expert-major walk"
             )
+        if self.prod == "aiter" and self.p_dtype == "fp8_1x32":
+            bad.append(
+                "aiter's fp8 P rows are unweighted with a padded pitch (scales "
+                "inline); the combine reads weighted [T, k, D] fp8 + separate "
+                "S8 (needs a row-pitch and deferred-weight path in ksum_issue)"
+            )
+        if self.prepost != "off":
+            bad.append("prepost is not built into the combine")
         if self.out == "int16_atomic" and self.p_dtype != "bf16":
             bad.append("p_dtype applies to stored partials only")
         if self.prod == "aiter" and (self.out != "stored" or self.fuse != 2):
@@ -161,8 +179,8 @@ class TpMoeKnobs:
             )
         if self.overlap in ("colwin", "both") and self.prod != "ours":
             bad.append("column windows need our producer")
-        if self.cmb_start == "idle_a" and self.fuse != 1:
-            bad.append("idle_a needs the fused single launch")
+        if self.cmb_start in ("idle_a", "idle_wg") and self.fuse != 1:
+            bad.append(f"{self.cmb_start} needs the fused single launch")
         # epi=inline_seg works at any D: the combine's row segments are whole
         # rows and whole codec blocks per owner (combine.row_unit).
         if self.xport in ("cu_push", "cu_direct") and (
@@ -189,9 +207,37 @@ class TpMoeKnobs:
             )
         if self.pub != "wg" and self.prod != "ours":
             bad.append("pub applies to our producer only")
+        bad += self._fused_rules(model_dim)
         if bad:
             raise ValueError(f"illegal knob combination {self}: " + "; ".join(bad))
         return self
+
+    def _fused_rules(self, model_dim: int) -> list:
+        """fuse=1 (``tp_sdma/fused.py``, one persistent producer + combine)."""
+        bad = []
+        if self.fuse != 1:
+            return bad
+        if self.cmb_ctas != "all":
+            bad.append("fuse=1 runs the combine on every producer WG (cmb_ctas=all)")
+        if self.xport == "host_gated":
+            bad.append("fuse=1 does not arm host_gated copies")
+        if self.epi == "none":
+            bad.append("fuse=1 returns the epilogue outputs (epi=none is fuse=2)")
+        if self.pub != "wg":
+            bad.append("fuse=1 needs pub=wg")
+        if self.cmb_start != "after_barrier" and self.overlap in ("colwin", "both"):
+            bad.append(
+                "idle_a pre-encodes row segment 0; with column windows E starts "
+                "per window (ctrl[1 + w]) instead"
+            )
+        if self.overlap in ("colwin", "both"):
+            nwin = -(-int(model_dim) // int(self.colwin_n))
+            nrs = len(SEG_SPLITS[self.seg_split]) if self.overlap == "both" else 1
+            if nwin * nrs > 8:
+                bad.append(
+                    f"{nwin} windows x {nrs} row segments exceed the combine's 8 segments"
+                )
+        return bad
 
     def name_suffix(self) -> str:
         """Kernel-name suffix covering every knob (FlyDSL caches by name)."""

@@ -129,6 +129,16 @@ class CombineCfg:
     # None: 4 for the SDMA kinds (TP8 ds_16k u2: 866 vs 904 us), 0 for the CU
     # kinds (cu_direct u2 at TP4: 1315 static vs 1538 us chunked).
     e_chunk: int | None = None
+    # fuse=1 hooks (defaults keep the standalone kernel unchanged):
+    # ``windows``: column-window widths (overlap colwin/both). Each window is a
+    # flat row-major [Tp, cw] block space; virtual segment s = window
+    # s // nrs, row segment s % nrs, windows in order (see seg_geom).
+    windows: tuple = ()
+    # Wait for the producer of the same launch: "all" (ctrl[0] once, before
+    # E(0)) or "window" (ctrl[1 + w] before the E of window w).
+    prod_wait: str = "none"
+    # idle_a: E(0) skips blocks whose done word holds the call epoch.
+    pre_done: bool = False
 
     def __post_init__(self):
         if self.world not in (2, 4, 8):
@@ -163,6 +173,25 @@ class CombineCfg:
             object.__setattr__(self, "e_chunk", 4 if self.xport in xp.SDMA_KINDS else 0)
         if int(self.e_chunk) < 0:
             raise ValueError(f"e_chunk must be >= 0, got {self.e_chunk}")
+        if self.windows:
+            if sum(self.windows) != self.model_dim or any(
+                w % 256 or w > self.windows[0] for w in self.windows
+            ):
+                raise ValueError(f"windows {self.windows} do not tile {self.model_dim}")
+            if self.xport == "host_gated" or self.epi == "none":
+                raise ValueError(
+                    "column windows need a device transport and an epilogue"
+                )
+            if self.pre_done:
+                raise ValueError("pre_done covers row segment 0 without windows")
+        if self.pre_done and not 0 <= int(self.e_chunk or 0) <= 6:
+            raise ValueError("pre_done packs a chunk's done mask in 6 bits")
+        if self.nseg > MAX_SEGS:
+            raise ValueError(f"{self.nseg} segments exceed {MAX_SEGS}")
+        if self.prod_wait not in ("none", "all", "window"):
+            raise ValueError(f"prod_wait {self.prod_wait!r}")
+        if (self.prod_wait == "window") != bool(self.windows):
+            raise ValueError("prod_wait=window goes with column windows")
         if self.xport == "host_gated" and 2 * self.nseg > xp.HOST_GATED_GATES:
             raise ValueError(
                 f"xport=host_gated has {xp.HOST_GATED_GATES} gates per peer: "
@@ -208,8 +237,18 @@ class CombineCfg:
         )
 
     @property
-    def nseg(self) -> int:
+    def nrs(self) -> int:
+        """Row segments (per column window)."""
         return len(SEG_SPLITS[self.seg_split])
+
+    @property
+    def nwin(self) -> int:
+        return max(1, len(self.windows))
+
+    @property
+    def nseg(self) -> int:
+        """Virtual segments: row segments x column windows."""
+        return self.nrs * self.nwin
 
     @property
     def block_bytes(self) -> int:
@@ -217,7 +256,10 @@ class CombineCfg:
 
     @property
     def row_unit(self) -> int:
-        return row_unit(self.model_dim, self.world)
+        ru = row_unit(self.model_dim, self.world)
+        for w in self.windows:
+            ru = math.lcm(ru, row_unit(w, self.world))
+        return ru
 
     def name(self) -> str:
         """Kernel-name suffix covering every field (FlyDSL caches by name)."""
@@ -231,6 +273,9 @@ class CombineCfg:
             f"_eo{self.epi_out}{'k' if self.mx_keep_bf16 else ''}"
             f"{'_gemma' if self.gemma else ''}_eps{eps}_b{self.budget}{kw}"
             f"_ec{self.e_chunk}{'_trace' if self.trace else ''}"
+            + (f"_win{'x'.join(map(str, self.windows))}" if self.windows else "")
+            + (f"_pw{self.prod_wait}" if self.prod_wait != "none" else "")
+            + ("_pdone" if self.pre_done else "")
         )
 
 
@@ -319,6 +364,7 @@ def combine_setup(
     xq_ptr=0,
     xs_ptr=0,
     trace_ptr=0,
+    done_ptr=0,
 ):
     """Build the namespace every stage helper takes.
 
@@ -376,6 +422,7 @@ def combine_setup(
         fx.Int64(xs_ptr),
     )
     cx.trace_ptr = fx.Int64(trace_ptr)
+    cx.done_ptr = fx.Int64(done_ptr)
     return cx
 
 
@@ -409,6 +456,8 @@ def seg_schedule(cx, s):
         cum.append(cum[-1] + x)
     total = cum[-1]
     s = fx.Int32(s)
+    if cfg.windows:
+        s = s - s // fx.Int32(cfg.nrs) * fx.Int32(cfg.nrs)
     c0 = _pick([fx.Int32(c) for c in cum[:-1]], s)
     c1 = _pick([fx.Int32(c) for c in cum[1:]], s)
     ru = fx.Int32(cfg.row_unit)
@@ -419,6 +468,8 @@ def seg_schedule(cx, s):
 
 def host_seg_geom(cfg: CombineCfg, rows: int):
     """Host mirror of ``seg_geom``: ``(off, own)`` bytes of every segment."""
+    if cfg.windows:
+        raise ValueError("host_seg_geom has no column windows (host_gated only)")
     w = SEG_SPLITS[cfg.seg_split]
     total = sum(w)
     ru = cfg.row_unit
@@ -438,15 +489,37 @@ def host_flag_off(phase: int, s: int, src: int) -> int:
     return ((phase * MAX_SEGS + s) * MAX_TP + src) * 8
 
 
+def win_geom(cx, w):
+    """Column window ``w`` (dynamic): first column, width, first flat block."""
+    cfg = cx.cfg
+    c0s = [sum(cfg.windows[:i]) for i in range(cfg.nwin)]
+    c0 = _pick([fx.Int32(c) for c in c0s], w)
+    cw = _pick([fx.Int32(c) for c in cfg.windows], w)
+    tp_rows = cx.units * fx.Int32(cfg.row_unit)
+    wblk0 = tp_rows * (c0 // fx.Int32(256)) // fx.Int32(BLOCK // 256)
+    return c0, cw, wblk0
+
+
 def seg_geom(cx, s):
+    """Segment ``s``: rows, flat blocks ``[blk0, blk0 + nb)``, owner bytes.
+    With column windows the blocks of window ``w`` follow every block of the
+    windows before it, each window row-major over ``[Tp, cw]``."""
     cfg = cx.cfg
     r0, r1 = seg_schedule(cx, s)
-    blk0 = r0 * fx.Int32(cfg.model_dim // 64) // fx.Int32(BLOCK // 64)
-    nb = (r1 - r0) * fx.Int32(cfg.model_dim // 64) // fx.Int32(BLOCK // 64)
+    s = fx.Int32(s)
+    if cfg.windows:
+        w = s // fx.Int32(cfg.nrs)
+        c0, cw, wblk0 = win_geom(cx, w)
+        blk0 = wblk0 + r0 * (cw // fx.Int32(256)) // fx.Int32(BLOCK // 256)
+        nb = (r1 - r0) * (cw // fx.Int32(256)) // fx.Int32(BLOCK // 256)
+    else:
+        w, c0, cw, wblk0 = fx.Int32(0), fx.Int32(0), fx.Int32(cfg.model_dim), 0
+        blk0 = r0 * fx.Int32(cfg.model_dim // 64) // fx.Int32(BLOCK // 64)
+        nb = (r1 - r0) * fx.Int32(cfg.model_dim // 64) // fx.Int32(BLOCK // 64)
     nbo = nb // fx.Int32(cfg.world)
     BB = fx.Int32(cfg.block_bytes)
     return SimpleNamespace(
-        s=fx.Int32(s),
+        s=s,
         r0=r0,
         r1=r1,
         blk0=blk0,
@@ -454,6 +527,10 @@ def seg_geom(cx, s):
         nbo=nbo,
         off=blk0 * BB,
         own=nbo * BB,
+        w=w,
+        c0=c0,
+        cw=cw,
+        wblk0=wblk0,
     )
 
 
@@ -510,20 +587,18 @@ def wait_inputs(cx, ctr_idx, phase, s, err_code):
 
 
 @flyc.jit
-def wait_producer(cx):
-    """``fuse=1`` entry (untested until wave 2): wait until the producer of
-    this rank published every tile (``ctrl[0] >= ctrl[8] > 0``, plan 9.4),
-    then acquire its stores. Not used by the standalone kernel, whose launch
-    is stream-ordered after the producer."""
+def wait_producer(cx, word=CTRL_PROD_DONE):
+    """``fuse=1``: wait until the producer of this rank published every tile
+    (``ctrl[word] >= ctrl[8] > 0``, plan 9.4; ``word`` 1 + w for column
+    window w), then acquire its stores. Not used by the standalone kernel,
+    whose launch is stream-ordered after the producer."""
     if cx.tid == fx.Int32(0):
         tgt = xp.ld_agent(ctrl_addr(cx, CTRL_PROD_TARGET))
         t0 = xp.now()
         while (tgt == fx.Int32(0)) & ((xp.now() - t0) < fx.Int64(cx.cfg.budget)):
             rocdl.s_sleep(1)
             tgt = xp.ld_agent(ctrl_addr(cx, CTRL_PROD_TARGET))
-        xp.wait_counter(
-            ctrl_addr(cx, CTRL_PROD_DONE), tgt, cx.cfg.budget, cx.err, ERR_CTR
-        )
+        xp.wait_counter(ctrl_addr(cx, word), tgt, cx.cfg.budget, cx.err, ERR_CTR)
     gpu.barrier()
     xp.fence_acq_agent()
 
@@ -556,7 +631,7 @@ def _fp8x8_f32(words):
     return fx.Vector.from_elements(vals, fx.Float32)
 
 
-def ksum_issue(cx, b, live=None):
+def ksum_issue(cx, b, live=None, g=None):
     """Issue the loads of this thread's 8 elements of flat block ``b``.
 
     Returns the raw loaded values (a list), consumed by ``ksum_finish``. Split
@@ -569,11 +644,19 @@ def ksum_issue(cx, b, live=None):
     cfg = cx.cfg
     D = cfg.model_dim
     k = cfg.slots
-    e0 = fx.Int32(b) * fx.Int32(BLOCK)
-    r0b = e0 // fx.Int32(D)
-    e = e0 + cx.tid * fx.Int32(VEC)
-    r = e // fx.Int32(D)
-    c = e - r * fx.Int32(D)
+    if cfg.windows:
+        # Window-local flat index; ``g`` (seg_geom) names the window.
+        e0 = (fx.Int32(b) - g.wblk0) * fx.Int32(BLOCK)
+        r0b = e0 // g.cw
+        e = e0 + cx.tid * fx.Int32(VEC)
+        r = e // g.cw
+        c = g.c0 + e - r * g.cw
+    else:
+        e0 = fx.Int32(b) * fx.Int32(BLOCK)
+        r0b = e0 // fx.Int32(D)
+        e = e0 + cx.tid * fx.Int32(VEC)
+        r = e // fx.Int32(D)
+        c = e - r * fx.Int32(D)
     dr = r - r0b
     if cfg.src in ("P", "P+O"):
         raws = []
@@ -668,33 +751,41 @@ def emit_block(cx, pkt, dsts, buf, valid=None):
 
 
 @flyc.jit
-def ksum_encode(cx, g, b, raws=None, buf=0):
+def ksum_encode(cx, g, b, raws=None, buf=0, valid=None):
     """Encode flat block ``b`` of segment ``g`` into its owner-sliced destination.
 
     Destination: this rank's own slice -> own RS inbox slot; another owner's
     slice -> ``send`` (SDMA / cu_push), or the owner's RS inbox (cu_direct).
-    ``raws``: the block's ``ksum_issue`` loads if already issued.
+    ``raws``: the block's ``ksum_issue`` loads if already issued. A false
+    uniform ``valid`` drops the stores.
     """
     cfg = cx.cfg
-    BB = cfg.block_bytes
     if const_expr(raws is None):
-        raws = ksum_issue(cx, b)
+        raws = ksum_issue(cx, b, None, g)
     v = ksum_finish(cfg, raws)
     pkt = codec.encode(cfg.wire, v)
+    emit_block(cx, pkt, block_dsts(cx, g, b), buf, valid)
+
+
+def block_dsts(cx, g, b):
+    """``[(rsrc, soff, aux)]`` of encoded block ``b`` of segment ``g``: the own
+    RS inbox slot (own slice), else ``send`` (SDMA / cu_push) or the owner's
+    RS inbox (cu_direct)."""
+    cfg = cx.cfg
+    BB = cfg.block_bytes
     rel = fx.Int32(b) - g.blk0
     nbo = (g.nbo == fx.Int32(0)).select(fx.Int32(1), g.nbo)
     p = rel // nbo
     i = rel - p * nbo
     slot = cx.rs_off + g.off + cx.rank * g.own + i * fx.Int32(BB)
-    if const_expr(xp.direct_store(cfg.xport)):
+    if xp.direct_store(cfg.xport):
         base = _peer_inbox(cx, p)
-        emit_block(cx, pkt, [(xp.rsrc(base, cx.ipc_bytes), slot, codec.AUX_NT)], buf)
-    else:
-        own = p == cx.rank
-        base = own.select(cx.me, cx.send)
-        recs = own.select(cx.ipc_bytes, fx.Int64(cx.ib))
-        soff = own.select(slot, fx.Int32(b) * fx.Int32(BB))
-        emit_block(cx, pkt, [(xp.rsrc(base, recs), soff, 0)], buf)
+        return [(xp.rsrc(base, cx.ipc_bytes), slot, codec.AUX_NT)]
+    own = p == cx.rank
+    base = own.select(cx.me, cx.send)
+    recs = own.select(cx.ipc_bytes, fx.Int64(cx.ib))
+    soff = own.select(slot, fx.Int32(b) * fx.Int32(BB))
+    return [(xp.rsrc(base, recs), soff, 0)]
 
 
 @flyc.jit
@@ -723,18 +814,131 @@ def _bcast(cx, v, slot):
     return fx.Int32(fx.ptr_load(p))
 
 
+def _not_pre_done(cx, g, b):
+    """Uniform: block ``b`` was not pre-encoded this call (idle_a: only
+    segment 0, which starts at block 0, has done words)."""
+    rs = xp.rsrc(cx.done_ptr, fx.Int64(g.nb) * fx.Int64(4))
+    v = xp.uni(_ld(rs, fx.Int32(b) * fx.Int32(4), fx.Int32(0), T.i32))
+    return (g.s != fx.Int32(0)) | (v != cx.epoch)
+
+
+def _todo(cx, g, b, b1):
+    """Block ``b`` exists and still needs E (loads are dropped otherwise).
+    pre_done on the static path only (the dynamic path prefetches masks)."""
+    live = fx.Int32(b) < b1
+    if cx.cfg.pre_done and cx.cfg.e_chunk == 0:
+        live = live & _not_pre_done(cx, g, b)
+    return live
+
+
+def _todo_st(cx, g, b):
+    """``valid`` of ksum_encode: None (always) unless pre_done (static)."""
+    if cx.cfg.pre_done and cx.cfg.e_chunk == 0:
+        return _not_pre_done(cx, g, b)
+    return None
+
+
+def _done_words(cx, g, c):
+    """Thread 0: issue the loads of chunk ``c``'s done words (pre_done)."""
+    C = cx.cfg.e_chunk
+    rs = xp.rsrc(cx.done_ptr, fx.Int64(g.nb) * fx.Int64(4))
+    base = (g.blk0 + fx.Int32(c) * fx.Int32(C)) * fx.Int32(4)
+    return [
+        fx.Int32(_ld(rs, base + fx.Int32(4 * j), fx.Int32(0), T.i32)) for j in range(C)
+    ]
+
+
+def _done_mask(cx, words):
+    m = fx.Int32(0)
+    for j in range_constexpr(len(words)):
+        m = m | (fx.Int32(words[j]) == cx.epoch).select(fx.Int32(1 << j), fx.Int32(0))
+    return m
+
+
+@flyc.jit
+def _encode_dynamic_pd(cx, g):
+    """``_encode_dynamic`` for segment 0 under ``pre_done`` (idle_a): blocks
+    whose done word holds the epoch are skipped (no loads, no stores). Thread
+    0 keeps two tickets in flight and loads the done words of the next chunk
+    one chunk ahead, so the skip test never waits on memory; the chunk index
+    and its done mask travel in one LDS broadcast (``c * 64 + mask``)."""
+    C = cx.cfg.e_chunk
+    ctr = fx.Int32(CTRL_CLAIM_E) + g.s
+    b1 = g.blk0 + g.nb
+    c0 = _claim_issue(cx, ctr)
+    m0 = fx.Int32(0)
+    if cx.tid == fx.Int32(0):
+        m0 = _done_mask(cx, _done_words(cx, g, c0))
+    cm = _bcast(cx, c0 * fx.Int32(64) + m0, 0)
+    n1 = _claim_issue(cx, ctr)
+    w1 = [fx.Int32(0)] * C
+    if cx.tid == fx.Int32(0):
+        w1 = _done_words(cx, g, n1)
+    n2 = _claim_issue(cx, ctr)
+    b = g.blk0 + (cm >> fx.Int32(6)) * fx.Int32(C)
+    mask = cm & fx.Int32(63)
+    cst = b
+    cend = b + fx.Int32(C)
+    cend = (cend > b1).select(b1, cend)
+    live = (b < b1) & (((mask >> (b - cst)) & fx.Int32(1)) == 0)
+    raws = ksum_issue(cx, b, live, g)
+    rocdl.s_waitcnt(vmcnt=0)
+    it = fx.Int32(0)
+    par = fx.Int32(1)
+    while b < b1:
+        nb_ = b + fx.Int32(1)
+        cst_ = cst
+        cend_ = cend
+        mask_ = mask
+        n1_ = n1
+        n2_ = n2
+        w1_ = w1
+        par_ = par
+        if nb_ >= cend:
+            v = fx.Int32(0)
+            if cx.tid == fx.Int32(0):
+                v = n1 * fx.Int32(64) + _done_mask(cx, w1)
+            cm_ = _bcast(cx, v, par)
+            nb_ = g.blk0 + (cm_ >> fx.Int32(6)) * fx.Int32(C)
+            mask_ = cm_ & fx.Int32(63)
+            cst_ = nb_
+            cend_ = nb_ + fx.Int32(C)
+            cend_ = (cend_ > b1).select(b1, cend_)
+            n1_ = n2
+            if cx.tid == fx.Int32(0):
+                w1_ = _done_words(cx, g, n2)
+            n2_ = _claim_issue(cx, ctr)
+            par_ = par ^ fx.Int32(1)
+        live_n = (nb_ < b1) & (((mask_ >> (nb_ - cst_)) & fx.Int32(1)) == 0)
+        nxt = ksum_issue(cx, nb_, live_n, g)
+        ksum_encode(cx, g, b, raws, it & fx.Int32(1), live)
+        b = nb_
+        cst = cst_
+        cend = cend_
+        mask = mask_
+        n1 = n1_
+        n2 = n2_
+        w1 = w1_
+        par = par_
+        raws = nxt
+        live = live_n
+        it = it + fx.Int32(1)
+
+
 @flyc.jit
 def _encode_static(cx, g):
     b0 = g.blk0 + cx.cid
     b1 = g.blk0 + g.nb
-    raws = ksum_issue(cx, b0, b0 < b1)
+    raws = ksum_issue(cx, b0, _todo(cx, g, b0, b1), g)
     # Without this drain LLVM merges the preheader's pending loads with the
     # back edge's pending stores and waits vmcnt(0) at the loop head, so every
     # block would wait for its predecessor's (remote) stores.
     rocdl.s_waitcnt(vmcnt=0)
     for b in range(b0, b1, cx.ncmb):
-        nxt = ksum_issue(cx, b + cx.ncmb, (b + cx.ncmb) < b1)
-        ksum_encode(cx, g, b, raws, ((b - b0) // cx.ncmb) & fx.Int32(1))
+        nxt = ksum_issue(cx, b + cx.ncmb, _todo(cx, g, b + cx.ncmb, b1), g)
+        ksum_encode(
+            cx, g, b, raws, ((b - b0) // cx.ncmb) & fx.Int32(1), _todo_st(cx, g, b)
+        )
         raws = nxt
 
 
@@ -756,7 +960,7 @@ def _encode_dynamic(cx, g):
     b = g.blk0 + c0 * fx.Int32(C)
     cend = b + fx.Int32(C)
     cend = (cend > b1).select(b1, cend)
-    raws = ksum_issue(cx, b, b < b1)
+    raws = ksum_issue(cx, b, _todo(cx, g, b, b1), g)
     rocdl.s_waitcnt(vmcnt=0)
     it = fx.Int32(0)
     par = fx.Int32(1)
@@ -772,8 +976,8 @@ def _encode_dynamic(cx, g):
             cend_ = (cend_ > b1).select(b1, cend_)
             nx_ = _claim_issue(cx, ctr)
             par_ = par ^ fx.Int32(1)
-        nxt = ksum_issue(cx, nb_, nb_ < b1)
-        ksum_encode(cx, g, b, raws, it & fx.Int32(1))
+        nxt = ksum_issue(cx, nb_, _todo(cx, g, nb_, b1), g)
+        ksum_encode(cx, g, b, raws, it & fx.Int32(1), _todo_st(cx, g, b))
         b = nb_
         cend = cend_
         nx = nx_
@@ -787,7 +991,14 @@ def stage_encode(cx, s):
     """E(s): ksum_encode over the segment's blocks (grid-stride, or claimed
     chunks with ``e_chunk``), publish, the last arriver issues the RS puts."""
     g = seg_geom(cx, s)
-    if const_expr(cx.cfg.e_chunk > 0):
+    if const_expr(cx.cfg.prod_wait == "window"):
+        wait_producer(cx, fx.Int32(CTRL_PROD_DONE + 1) + g.w)
+    if const_expr(cx.cfg.e_chunk > 0 and cx.cfg.pre_done):
+        if g.s == fx.Int32(0):
+            _encode_dynamic_pd(cx, g)
+        else:
+            _encode_dynamic(cx, g)
+    elif const_expr(cx.cfg.e_chunk > 0):
         _encode_dynamic(cx, g)
     else:
         _encode_static(cx, g)
@@ -1001,6 +1212,22 @@ def _store_mxfp4(cx, ep, r, col, valid, yb):
     _st(arith.trunci(T.i8, as_ir_value(e8m0)), ep.xs, _masked(soff, valid), fx.Int32(0))
 
 
+def _x_pos(cx, r, col, e):
+    """Block and in-block 8-element chunk of gathered X at (row r, col col);
+    ``e = r * D + col``. Column windows: window-major blocks (seg_geom)."""
+    cfg = cx.cfg
+    if not cfg.windows:
+        return e >> fx.Int32(11), (e >> fx.Int32(3)) & fx.Int32(255)
+    cwn = cfg.windows[0]
+    w = col // fx.Int32(cwn)
+    c0 = w * fx.Int32(cwn)
+    cw = (w == fx.Int32(cfg.nwin - 1)).select(fx.Int32(cfg.windows[-1]), fx.Int32(cwn))
+    tp_rows = cx.units * fx.Int32(cfg.row_unit)
+    wblk0 = tp_rows * fx.Int32(cwn // 256) * w // fx.Int32(BLOCK // 256)
+    el = r * cw + col - c0
+    return wblk0 + (el >> fx.Int32(11)), (el >> fx.Int32(3)) & fx.Int32(255)
+
+
 @flyc.jit
 def epilogue_row(cx, ep, r, buf):
     """Row ``r``: x = gathered + residual (fp32), residual_out = bf16(x) in place,
@@ -1023,8 +1250,7 @@ def epilogue_row(cx, ep, r, buf):
             e_safe = e
         else:
             e_safe = valid.select(e, r * fx.Int32(D))
-        blk = e_safe >> fx.Int32(11)
-        tb = (e_safe >> fx.Int32(3)) & fx.Int32(255)
+        blk, tb = _x_pos(cx, r, e_safe - r * fx.Int32(D), e_safe)
         pkt = codec.load(cfg.wire, cx.me_rs, cx.ag_off, tb, 0, blk * BB)
         res = _bf16x8_f32(
             _ld(ep.res, _masked(e * fx.Int32(2), valid), fx.Int32(0), T.vec(4, T.i32))
@@ -1038,7 +1264,12 @@ def epilogue_row(cx, ep, r, buf):
             fx.Int32(0),
         )
         xf = xb.to(fx.Float32)
-        ss = ss + (xf * xf).reduce(ReductionOp.ADD)
+        sq = (xf * xf).reduce(ReductionOp.ADD)
+        if const_expr(not ep.full):
+            # Lanes past D read the row's first chunk (e_safe): keep them out
+            # of the sum of squares (D 7168: 128 lanes, rstd was ~6% low).
+            sq = valid.select(sq, fx.Float32(0.0))
+        ss = ss + sq
         xbs.append(xb)
         valids.append(valid)
     for off in range_constexpr(6):
@@ -1079,11 +1310,23 @@ def epilogue_rows(cx, ep, r0, r1):
 
 @flyc.jit
 def stage_epilogue(cx, ep, s):
-    """G(s) for epi=inline_seg."""
+    """G(s) for epi=inline_seg. Column windows: rows need every window, so
+    G runs at the segments of the last window and waits for the AG of the
+    same row segment of every window."""
     g = seg_geom(cx, s)
-    wait_inputs(cx, fx.Int32(CTRL_RED) + g.s, PH_AG, g.s, ERR_AG)
-    trace_mark(cx, fx.Int32(TRACE_G_WAITED) + g.s)
-    epilogue_rows(cx, ep, g.r0, g.r1)
+    if const_expr(cx.cfg.windows):
+        nrs = cx.cfg.nrs
+        if g.w == fx.Int32(cx.cfg.nwin - 1):
+            j = g.s - g.w * fx.Int32(nrs)
+            for w in range_constexpr(cx.cfg.nwin):
+                sw = j + fx.Int32(w * nrs)
+                wait_inputs(cx, fx.Int32(CTRL_RED) + sw, PH_AG, sw, ERR_AG)
+            trace_mark(cx, fx.Int32(TRACE_G_WAITED) + g.s)
+            epilogue_rows(cx, ep, g.r0, g.r1)
+    else:
+        wait_inputs(cx, fx.Int32(CTRL_RED) + g.s, PH_AG, g.s, ERR_AG)
+        trace_mark(cx, fx.Int32(TRACE_G_WAITED) + g.s)
+        epilogue_rows(cx, ep, g.r0, g.r1)
 
 
 @flyc.jit
@@ -1102,7 +1345,7 @@ TRACE_SLOTS = 64
 # step j; TRACE_R_WAITED + s once R(s) has its inputs; TRACE_G_WAITED + s once
 # the AG of s arrived; TRACE_RS_ISSUE / TRACE_AG_ISSUE + s in the last arriver
 # before its puts; 60 before the separate epilogue, 61 / 62 before / after
-# finish.
+# finish; 63 once the fused producer is complete (prod_wait=all).
 TRACE_R_WAITED = 32
 TRACE_G_WAITED = 44
 # The last arriver of E(s) / R(s), before it issues the puts.
@@ -1159,6 +1402,9 @@ def run_combine(cx):
         ep = epilogue_setup(cx)
     n_steps = _n_steps(cfg)
     trace_mark(cx, 0)
+    if const_expr(cfg.prod_wait == "all"):
+        wait_producer(cx)
+        trace_mark(cx, 63)
     for j in range(fx.Int32(0), fx.Int32(n_steps), fx.Int32(1)):
         if j < fx.Int32(NS):
             stage_encode(cx, j)
