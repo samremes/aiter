@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import math
+from typing import NamedTuple
 
 import flydsl.compiler as flyc
 import torch
@@ -13,7 +14,10 @@ from torch import Tensor
 
 from .kernels.fmoe_mxfp4_gfx950 import (
     ROW_TILES,
+    WT_BASE,
+    WT_WORDS,
     check_config,
+    h_kq,
     launch_fmoe_mxfp4,
     lds_bytes,
 )
@@ -25,8 +29,9 @@ set_slp_vectorize_once_used(launch_fmoe_mxfp4, False)
 
 COLS = 256
 
-# Compiled launchers by their Constexprs
-# (D, I, cols, slices, grid, admit, dn_depth, rows, turn_n, ring, stored, occ, ws).
+# Compiled launchers by their Constexprs (D, I, cols, slices, grid, admit,
+# dn_depth, rows, turn_n, ring, stored, occ, ws, out, topk, tp, overlap,
+# colwin_n, colwin_mode, pub).
 _COMPILED: dict[tuple, flyc.CompiledFunction] = {}
 _SEM: dict[torch.device, Tensor] = {}
 
@@ -35,9 +40,10 @@ def _semaphore(device: torch.device) -> Tensor:
     """The down-phase admission counter; every launch leaves it at zero."""
     sem = _SEM.get(device)
     if sem is None:
-        # Past the counter: KO=trace's per-tile clocks (16 tiles x 4 a WG).
+        # Past the counter: KO=trace's per-tile clocks (16 tiles x 4 a WG),
+        # then KO=wtrace's WT_WORDS clocks a WG (WT_BASE..).
         sem = _SEM[device] = torch.zeros(
-            16 + 4096 * 64, dtype=torch.int32, device=device
+            WT_BASE + 1024 * WT_WORDS, dtype=torch.int32, device=device
         )
     return sem
 
@@ -73,6 +79,30 @@ def fmoe_grid(device: torch.device, inter_dim: int, slices: int, occ: int = 1) -
     return cus * occ // step * step
 
 
+class TpOutput(NamedTuple):
+    """What the TP output mode produced (section 9.4 of the plan), all on the
+    launch's stream; ``ctrl`` words are released as tiles finish.
+
+    - ``p``: bf16 ``[T, stored, D]`` partials (``p_dtype`` bf16, stored > 0);
+    - ``o``: bf16 ``[T, D]`` (hybrid ``stored < topk``: the atomic slots;
+      the caller zeroed it);
+    - ``p8`` / ``s8``: ``[T, topk, D]`` float8_e4m3fn and ``[T, topk, D/32]``
+      uint8 e8m0 (``p_dtype`` fp8_1x32): value = fp8 * 2^(e - 127);
+    - ``o32``: ``[T, D/2]`` int32 packed int16 pairs (``out`` int16_atomic,
+      a view of the zeroed ``out``), decode with ``decode_int16``;
+    - ``ctrl``: int32 control words (ctrl[0] tiles done, ctrl[1 + w] tiles
+      done for column window w, ctrl[8] the tile target, ctrl[15] int16
+      contributions past the headroom).
+    """
+
+    p: Tensor | None
+    o: Tensor | None
+    p8: Tensor | None
+    s8: Tensor | None
+    o32: Tensor | None
+    ctrl: Tensor
+
+
 def fmoe_mxfp4_g1u1_flydsl(
     out: Tensor,
     x_q: Tensor,
@@ -95,7 +125,17 @@ def fmoe_mxfp4_g1u1_flydsl(
     topk: int | None = None,
     occ: int = 1,
     ws: int = 0,
-) -> Tensor:
+    tp: bool = False,
+    p_dtype: str = "bf16",
+    out_mode: str = "stored",
+    col_scales: Tensor | None = None,
+    ctrl: Tensor | None = None,
+    overlap: str = "none",
+    colwin_n: int = 2048,
+    colwin_mode: str = "two_phase",
+    pub: str = "wg",
+    reduce: bool = True,
+) -> Tensor | TpOutput:
     """``out[t] += sum_k w_k * down(silu(gate(x_t)) * up(x_t))`` for sorted
     ``rows``-row blocks; ``out`` must be zeroed by the caller.
 
@@ -117,6 +157,25 @@ def fmoe_mxfp4_g1u1_flydsl(
     merge the relay, so stores and atomics stay out of the compute waves'
     vmcnt. 2: ping-pong; waves 0-3 run gate/up of tile i while waves 4-7 run
     down and the output of tile i - 1, so the output spreads over the tile.
+
+    ``tp``: the TP output mode (ws 0 or 2). No reduce runs: the kernel leaves
+    P (and O for the hybrid) for a combine, releases ``ctrl[0]`` per finished
+    tile and writes the tile target to ``ctrl[8]``; returns ``TpOutput``.
+    ``ctrl`` (int32, >= 16 words) is zeroed here unless given (then the caller
+    zeroes it). In this mode only:
+    ``p_dtype`` "fp8_1x32" stores every slot (``stored == topk``) as fp8 with
+    an e8m0 scale per 32 columns; ``out_mode`` "int16_atomic" adds every slot
+    as packed int16 pairs, ``round(x / col_scales[col])``, into ``out`` viewed
+    as int32 ``[T, D/2]`` (zeroed by the caller); ``ctrl[15]`` counts
+    contributions past ``32767 // topk`` (zero: no lane can have wrapped).
+    ``overlap`` "colwin" (ws 2): h goes to an HBM workspace and down runs
+    window-outer over ``colwin_n`` columns, releasing ``ctrl[1 + w]`` per
+    tile-window; ``colwin_mode`` "two_phase" (all gate/up first) or
+    "pp_first" (window 0 under the ping-pong).
+    ``pub``: "wg" releases ctrl[0] (and ctrl[1 + w]) once a workgroup, by its
+    tile count, when its last tile (of the window) is out; "tile" once a
+    tile (finer, ~+9% kernel time at DeepSeek 16k stored 8).
+    ``reduce`` False skips the standalone reduce (benchmarks of the kernel).
     """
     tokens = x_q.shape[0]
     model_dim = x_q.shape[1] * 2
@@ -131,16 +190,63 @@ def fmoe_mxfp4_g1u1_flydsl(
         slices = (
             d_slices if turn_n == d_turn else fmoe_mxfp4_slices(inter_dim, rows, turn_n)
         )
-    check_config(model_dim, inter_dim, COLS, slices, dn_depth, rows, turn_n, ring, ws)
+    assert p_dtype in ("bf16", "fp8_1x32") and out_mode in ("stored", "int16_atomic")
+    kind = (
+        "int16_atomic"
+        if out_mode == "int16_atomic"
+        else "fp8_1x32" if p_dtype == "fp8_1x32" else "bf16"
+    )
+    if tp:
+        assert ws in (0, 2), "the TP output mode publishes per tile under ws 0 or 2"
+        assert topk is not None
+    tp_k = topk if tp else 0
+    check_config(
+        model_dim,
+        inter_dim,
+        COLS,
+        slices,
+        dn_depth,
+        rows,
+        turn_n,
+        ring,
+        ws,
+        kind,
+        stored,
+        tp_k,
+        overlap,
+        colwin_n if overlap == "colwin" else 0,
+        colwin_mode,
+        int(tp),
+        pub,
+    )
+    dev = x_q.device
+    p8 = s8 = o32 = None
+    aux = hws = _semaphore(dev)
     if stored:
         assert topk is not None and 0 < stored <= topk, "stored needs topk"
         # A stored row must be one tile's whole sum: no column split.
         assert slices * COLS == inter_dim, "stored needs slices * 256 == inter_dim"
-        partial = _partial(
-            out.device, max(tokens * stored, sorted_ids.numel()) * model_dim
-        )
+        partial = _partial(dev, max(tokens * stored, sorted_ids.numel()) * model_dim)
     else:
         partial = out
+    if kind == "fp8_1x32":
+        p8 = partial.view(torch.uint8)[: tokens * topk * model_dim]
+        p8 = p8.view(torch.float8_e4m3fn).view(tokens, topk, model_dim)
+        s8 = aux = _scratch("s8", dev, tokens * topk * model_dim // 32, torch.uint8)
+        s8 = s8.view(tokens, topk, model_dim // 32)
+    elif kind == "int16_atomic":
+        assert col_scales is not None and col_scales.numel() == model_dim
+        aux = col_scales.float().contiguous()
+        o32 = out.view(torch.int32).view(tokens, model_dim // 2)
+    if overlap == "colwin":
+        n_items = -(-sorted_ids.numel() // rows)
+        h_tile = slices * (COLS // 256) * rows * 128 + h_kq(COLS, slices) * rows * 16
+        hws = _scratch("hws", dev, n_items * h_tile, torch.uint8)
+    if tp and ctrl is None:
+        ctrl = _scratch("ctrl", dev, 64, torch.int32)
+        ctrl.zero_()
+    if not tp:
+        ctrl = _semaphore(dev)
     grid = fmoe_grid(x_q.device, inter_dim, slices, occ)
     constexprs = (
         model_dim,
@@ -156,6 +262,13 @@ def fmoe_mxfp4_g1u1_flydsl(
         stored,
         occ,
         ws,
+        kind,
+        tp_k,
+        int(tp),
+        overlap,
+        colwin_n if overlap == "colwin" else 0,
+        colwin_mode,
+        pub,
     )
     tensors = (
         out,
@@ -169,11 +282,18 @@ def fmoe_mxfp4_g1u1_flydsl(
         x_scale,
         w1_scale,
         w2_scale,
-        _semaphore(x_q.device),
+        _semaphore(dev),
         partial,
     )
-    stream = torch.cuda.current_stream(x_q.device)
-    args = (*map(ptr_arg, tensors), tokens, experts, stream, *constexprs)
+    stream = torch.cuda.current_stream(dev)
+    args = (
+        *map(ptr_arg, tensors),
+        tokens,
+        experts,
+        *map(ptr_arg, (ctrl, aux, hws)),
+        stream,
+        *constexprs,
+    )
     compiled = _COMPILED.get(constexprs)
     if compiled is not None:
         compiled(*args)
@@ -181,9 +301,50 @@ def fmoe_mxfp4_g1u1_flydsl(
         compiled = _compile_and_run(launch_fmoe_mxfp4, *args)
         if compiled is not None:
             _COMPILED[constexprs] = compiled
-    if stored:
+    if tp:
+        p = None
+        if kind == "bf16" and stored:
+            p = partial[: tokens * stored * model_dim].view(tokens, stored, model_dim)
+        o = out if kind == "bf16" and stored < topk else None
+        return TpOutput(p, o, p8, s8, o32, ctrl)
+    if stored and reduce:
         fmoe_reduce(partial, out, tokens, stored, accumulate=stored < topk)
     return out
+
+
+def colwin_windows(model_dim: int, colwin_n: int) -> int:
+    """Column windows (ctrl[1 + w] counters) of ``overlap`` colwin."""
+    return -(-model_dim // colwin_n)
+
+
+def decode_fp8_partials(p8: Tensor, s8: Tensor) -> Tensor:
+    """f32 ``[T, k, D]`` of fp8 partials with e8m0 scales per 32 columns."""
+    T_, k, D = p8.shape
+    v = p8.float().view(T_, k, D // 32, 32)
+    sc = torch.exp2(s8.float() - 127.0).unsqueeze(-1)
+    return (v * sc).view(T_, k, D)
+
+
+def decode_int16(o32: Tensor, col_scales: Tensor) -> Tensor:
+    """f32 ``[T, D]`` of packed int16 pair sums: lo = sext16(u), hi = (u - lo) >> 16."""
+    u = o32.to(torch.int64)
+    lo = ((u & 0xFFFF) ^ 0x8000) - 0x8000
+    hi = (u - lo) >> 16
+    hi = ((hi & 0xFFFF) ^ 0x8000) - 0x8000
+    q = torch.stack((lo, hi), dim=-1).view(o32.shape[0], -1).float()
+    return q * col_scales.float().view(1, -1)
+
+
+def calibrate_int16_scales(
+    p: Tensor, topk: int, headroom: float = 2.0, floor: float = 1e-30
+) -> Tensor:
+    """Per-column f32 scales for ``out_mode`` int16_atomic from a sample of
+    every contribution (``p`` ``[T, k, D]``: a TP run with ``stored == topk``
+    bf16): ``headroom * topk * max|contribution| / 32767``, so no sum of
+    ``topk`` contributions leaves int16 and no contribution trips the
+    ``ctrl[15]`` overflow count (it counts |q| > 32767 // topk)."""
+    amax = p.float().abs().amax(dim=(0, 1))
+    return (amax * (headroom * topk / 32767.0)).clamp_min(floor).contiguous()
 
 
 def fmoe_reduce(
@@ -214,6 +375,15 @@ def fmoe_reduce(
 
 _EMPTY_I32: dict[torch.device, Tensor] = {}
 _PARTIAL: dict[torch.device, Tensor] = {}
+_SCRATCH: dict[tuple, Tensor] = {}
+
+
+def _scratch(name: str, device: torch.device, numel: int, dtype) -> Tensor:
+    """A named scratch buffer, grown on demand (never zeroed here)."""
+    buf = _SCRATCH.get((name, device))
+    if buf is None or buf.numel() < numel or buf.dtype != dtype:
+        buf = _SCRATCH[(name, device)] = torch.empty(numel, dtype=dtype, device=device)
+    return buf[:numel]
 
 
 def _partial(device: torch.device, numel: int) -> Tensor:
@@ -227,6 +397,11 @@ def _partial(device: torch.device, numel: int) -> Tensor:
 
 __all__ = [
     "ROW_TILES",
+    "TpOutput",
+    "calibrate_int16_scales",
+    "colwin_windows",
+    "decode_fp8_partials",
+    "decode_int16",
     "fmoe_grid",
     "fmoe_mxfp4_config",
     "fmoe_mxfp4_g1u1_flydsl",

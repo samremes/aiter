@@ -51,7 +51,9 @@ CMB_START = ("after_barrier", "idle_a")
 FUSE = (1, 2)
 # Transport: own SDMA packets written by the kernel, MORI CCO put, Nico's
 # host-pre-queued signal-gated copies (eager only), or CU stores (control).
-XPORT = ("own_pkt", "cco_put", "host_gated", "cu_push")
+# cu_direct (appended by COMBINE): the producing waves store the payload straight
+# into the peer inboxes (QuickReduce style) and the put only publishes the flag.
+XPORT = ("own_pkt", "cco_put", "host_gated", "cu_push", "cu_direct")
 # Who issues the per-peer puts: one lane per peer of the last arriving WG, or one wave.
 ISSUER = ("last_arriver", "one_wave")
 # Completion: an SDMA atomic packet on a peer flag word, or a 4 B flag copy behind the data.
@@ -64,6 +66,11 @@ EPI = ("inline_seg", "separate", "none")
 EPI_OUT = ("bf16", "mxfp4")
 # Wire format of RS and AG.
 WIRE = ("int4", "bf16")
+# Producer publish granularity of ctrl[0] / ctrl[1 + w] (our producer): one
+# release a workgroup by its tile count when its last tile (of a window) is
+# out, or one release a tile (a drain + L2 writeback each: +9% kernel time at
+# ds_16k stored 8, measured 2026-11-10).
+PUB = ("wg", "tile")
 
 _CHOICES = {
     "prod": PROD,
@@ -84,6 +91,7 @@ _CHOICES = {
     "epi": EPI,
     "epi_out": EPI_OUT,
     "wire": WIRE,
+    "pub": PUB,
 }
 
 _ABBR = {
@@ -105,6 +113,7 @@ _ABBR = {
     "epi": "ep",
     "epi_out": "eo",
     "wire": "wi",
+    "pub": "pb",
 }
 
 
@@ -128,6 +137,7 @@ class TpMoeKnobs:
     epi: str = "separate"
     epi_out: str = "bf16"
     wire: str = "int4"
+    pub: str = "wg"
 
     def __post_init__(self):
         for f in fields(self):
@@ -140,23 +150,43 @@ class TpMoeKnobs:
         illegal combination compile."""
         bad = []
         if self.out == "int16_atomic" and self.overlap not in ("none", "colwin"):
-            bad.append("int16 atomics finish O_r only at the end of an expert-major walk")
+            bad.append(
+                "int16 atomics finish O_r only at the end of an expert-major walk"
+            )
         if self.out == "int16_atomic" and self.p_dtype != "bf16":
             bad.append("p_dtype applies to stored partials only")
         if self.prod == "aiter" and (self.out != "stored" or self.fuse != 2):
-            bad.append("the aiter producer stores bf16/fp8 P and runs as its own launch")
+            bad.append(
+                "the aiter producer stores bf16/fp8 P and runs as its own launch"
+            )
         if self.overlap in ("colwin", "both") and self.prod != "ours":
             bad.append("column windows need our producer")
         if self.cmb_start == "idle_a" and self.fuse != 1:
             bad.append("idle_a needs the fused single launch")
         if self.epi == "inline_seg" and model_dim % 2048:
             bad.append("inline_seg needs whole rows per codec atom (D % 2048 == 0)")
-        if self.xport == "cu_push" and (self.q_per_peer != 1 or self.prepost != "off"):
+        if self.xport in ("cu_push", "cu_direct") and (
+            self.q_per_peer != 1 or self.prepost != "off"
+        ):
             bad.append("queue knobs apply to SDMA transports only")
-        if self.signal == "atomic_pkt" and self.xport in ("host_gated", "cu_push"):
+        if self.signal == "atomic_pkt" and self.xport in (
+            "host_gated",
+            "cu_push",
+            "cu_direct",
+        ):
             bad.append("atomic_pkt needs a device-written SDMA queue")
         if self.prepost != "off" and self.xport not in ("own_pkt", "cco_put"):
             bad.append("prepost needs a device-written SDMA queue")
+        if self.xport == "cco_put":
+            bad.append(
+                "cco_put is not built: it needs MORI's cco host runtime and device "
+                "bitcode, which are not installed; own_pkt writes the same packets "
+                "(xport-notes.md)"
+            )
+        if self.xport == "host_gated" and self.q_per_peer != 1:
+            bad.append("host_gated copies run on ROCr's engines; q_per_peer does not apply")
+        if self.pub != "wg" and self.prod != "ours":
+            bad.append("pub applies to our producer only")
         if bad:
             raise ValueError(f"illegal knob combination {self}: " + "; ".join(bad))
         return self
