@@ -46,7 +46,10 @@ def get_combine_launch(cfg: CombineCfg, grid: int):
     key = (cfg, int(grid))
     fn = _KERNELS.get(key)
     if fn is None:
-        fn = make_combine_kernel(cfg, int(grid))
+        # cmb_ctas=all: WGS_PER_CU WGs of 4 waves share a CU, so cap the
+        # registers at that occupancy (every WG must be resident).
+        wpe = WGS_PER_CU if cfg.cmb_ctas == "all" else 0
+        fn = make_combine_kernel(cfg, int(grid), waves_per_eu=wpe)
         _KERNELS[key] = fn
     return fn
 

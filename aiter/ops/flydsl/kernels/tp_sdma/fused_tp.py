@@ -61,6 +61,9 @@ STATE_SLOT = 4
 # pre-encoded by the last-round gate/up waves, [51] by early WGs, [52] A-path
 # intervals with PRE complete, [53] early-WG blocks claimed (ready or not).
 CTRL_DBG = 50
+# Debug trace slot (``CombineCfg.trace``): the WG's start clock (slot 0 of the
+# combine trace is then this WG's producer end).
+TRACE_WG_START = 58
 
 
 def _dbg(cx, word):
@@ -333,9 +336,9 @@ def make_fused_kernel(
     @fx.struct
     class Arena:
         data: fx.Array[Int8, ARENA, 16]
-        red: fx.Array[fx.Float32, 2 * cmb.WAVES, 16]
+        red: fx.Array[fx.Float32, 2 * cmb.WAVES * cmb.EPI_ROWS_MAX, 16]
         flag: fx.Array[Int32, 8, 16]
-        stage: fx.Array[Int32, 2 * codec.BLOCK_I32, 16]
+        stage: fx.Array[Int32, 2 * codec.BLOCK_I32 * ccfg.halves, 16]
 
     def _ptrs(a):
         p = o = s8 = sc = 0
@@ -348,6 +351,46 @@ def make_fused_kernel(
         if src == "O32":
             sc = a.aux
         return p, o, s8, sc
+
+    @flyc.jit
+    def _encode_b(r, k):
+        """halves 2: waves 4-7 run the E stages with waves 0-3, then end."""
+        cmb.run_encode_only(_cmb_cx(r, k))
+
+    def _cmb_cx(r, k):
+        lds = SimpleNamespace(red=r.lds.red, flag=r.lds.flag, stage=r.lds.stage)
+        p, o, s8, sc = _ptrs(r.a)
+        cx = cmb.combine_setup(
+            ccfg,
+            tid=r.tid,
+            cid=r.bid,
+            ncmb=fx.Int32(GRID),
+            rank=k.rank,
+            rows=r.a.tokens,
+            inbox_bytes=k.inbox_bytes,
+            lds=lds,
+            peer_tab=k.peer_tab,
+            send_ptr=k.send,
+            ctrl_ptr=r.a.ctrl,
+            err_ptr=k.err,
+            epoch_ptr=k.epoch,
+            xh=k.xh,
+            p_ptr=p,
+            o_ptr=o,
+            s8_ptr=s8,
+            sc_ptr=sc,
+            res_ptr=k.res,
+            res_out_ptr=k.res_out,
+            w_ptr=k.w,
+            out_ptr=k.out,
+            xq_ptr=k.xq,
+            xs_ptr=k.xs_out,
+            trace_ptr=k.trace,
+            done_ptr=k.pre_ws + fx.Int64(r.a.tokens) * fx.Int64(4),
+        )
+        cx.grid = GRID
+        cx.counts = counts
+        return cx
 
     @flyc.jit
     def _combine(r, k):
@@ -471,9 +514,31 @@ def make_fused_kernel(
             pre_n=pre_n,
         )
         r = setup(fcfg, a, Arena)
+        _trace_start(r, k)
         _producer(r, k)
-        if r.wave < 4:
+        if const_expr(ccfg.halves == 2):
+            if r.wave < 4:
+                _combine(r, k)
+            else:
+                _encode_b(r, k)
+        elif r.wave < 4:
             _combine(r, k)
+
+    @flyc.jit
+    def _trace_start(r, k):
+        """Debug (``ccfg.trace``): WG start clock in trace slot TRACE_WG_START."""
+        if const_expr(ccfg.trace):  # noqa: SIM102 (trace-time, then runtime)
+            if r.tid == fx.Int32(0):
+                addr = k.trace + fx.Int64(
+                    (r.bid * fx.Int32(cmb.TRACE_SLOTS) + fx.Int32(TRACE_WG_START))
+                    * fx.Int32(8)
+                )
+                fx.generic_store(
+                    fx.inttoptr(
+                        fx.PointerType.get(T.i64, fx.AddressSpace.Global, 8), addr
+                    ),
+                    xp.now(),
+                )
 
     def _pre_ns(r, k, epoch):
         return SimpleNamespace(

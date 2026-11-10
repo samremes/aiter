@@ -31,7 +31,7 @@ COLS = 256
 
 # Compiled launchers by their Constexprs (D, I, cols, slices, grid, admit,
 # dn_depth, rows, turn_n, ring, stored, occ, ws, out, topk, tp, overlap,
-# colwin_n, colwin_mode, pub).
+# colwin_n, colwin_mode, pub, prio, tail).
 _COMPILED: dict[tuple, flyc.CompiledFunction] = {}
 _SEM: dict[torch.device, Tensor] = {}
 
@@ -135,6 +135,8 @@ def fmoe_mxfp4_g1u1_flydsl(
     colwin_mode: str = "two_phase",
     pub: str = "wg",
     reduce: bool = True,
+    prio: str = "none",
+    tail: str = "none",
 ) -> Tensor | TpOutput:
     """``out[t] += sum_k w_k * down(silu(gate(x_t)) * up(x_t))`` for sorted
     ``rows``-row blocks; ``out`` must be zeroed by the caller.
@@ -176,6 +178,10 @@ def fmoe_mxfp4_g1u1_flydsl(
     tile count, when its last tile (of the window) is out; "tile" once a
     tile (finer, ~+9% kernel time at DeepSeek 16k stored 8).
     ``reduce`` False skips the standalone reduce (benchmarks of the kernel).
+    ``prio`` (ws 2): s_setprio 1 for the down/output waves, ``PRIOS``.
+    ``tail`` (ws 2, no colwin): "split2" runs a last round that fills at most
+    half the grid as half-tiles on two workgroups each (``TAILS``); the TP
+    release target ``ctrl[8]`` then counts the halves.
     """
     tokens = x_q.shape[0]
     model_dim = x_q.shape[1] * 2
@@ -218,6 +224,8 @@ def fmoe_mxfp4_g1u1_flydsl(
         colwin_mode,
         int(tp),
         pub,
+        prio,
+        tail,
     )
     dev = x_q.device
     p8 = s8 = o32 = None
@@ -269,6 +277,8 @@ def fmoe_mxfp4_g1u1_flydsl(
         colwin_n if overlap == "colwin" else 0,
         colwin_mode,
         pub,
+        prio,
+        tail,
     )
     tensors = (
         out,

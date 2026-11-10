@@ -365,6 +365,8 @@ def produce_ours(call: TpMoeCall, knobs: TpMoeKnobs, stored: int | None = None):
         colwin_n=knobs.colwin_n,
         colwin_mode=knobs.colwin_mode,
         pub=knobs.pub,
+        prio=knobs.prio,
+        tail=knobs.tail,
     )
     if res.o32 is not None:
         kw = {"p": None, "o": res.o32, "sc": call.col_scales.float().contiguous()}
@@ -516,7 +518,7 @@ _TUNED: dict = {}
 
 
 def _knob_value(name: str, text: str):
-    if name in ("colwin_n", "fuse", "q_per_peer"):
+    if name in ("colwin_n", "fuse", "q_per_peer", "epi_rows", "e_unroll", "cmb_waves"):
         return int(text)
     if name == "cmb_ctas":
         return text if text == "all" else int(text)
@@ -567,7 +569,11 @@ def pick_config(
         kn = TpMoeKnobs()
         return (replace(kn, epi_out=epi_out) if epi_out else kn), None
     r = best[1]
-    kn = TpMoeKnobs(**{f: _knob_value(f, r[f]) for f in _KNOB_FIELDS if f in r})
+    # A knob column a row leaves empty (added after the row was tuned) takes
+    # its default.
+    kn = TpMoeKnobs(
+        **{f: _knob_value(f, r[f]) for f in _KNOB_FIELDS if r.get(f, "") != ""}
+    )
     if epi_out:
         kn = replace(kn, epi_out=epi_out)
     st = r.get("stored", "")

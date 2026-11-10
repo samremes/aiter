@@ -101,6 +101,28 @@ V_COLWIN = [
     {"overlap": "colwin", "colwin_n": 2048, "out": "int16_atomic"},
     {"overlap": "colwin", "colwin_n": 4096, "p_dtype": "fp8_1x32", "epi_out": "mxfp4"},
 ]
+# FUSED-PERF levers (fused-perf-notes.md).
+V_PERF = [
+    {"epi_rows": 2},
+    {"epi_rows": 4, "epi_out": "mxfp4"},
+    {"epi_rows": 4, "p_dtype": "fp8_1x32", "seg_split": "d3", "gemma": True},
+    {"epi_rows": 4, "cmb_start": "idle_wg", "overlap": "none"},
+    {"e_unroll": 3, "p_dtype": "fp8_1x32", "epi_rows": 2},
+    {"e_unroll": 2, "cmb_start": "idle_wg", "overlap": "none", "p_dtype": "fp8_1x32"},
+    {"e_unroll": 4, "seg_split": "d3", "epi_out": "mxfp4"},
+    {"e_unroll": 3, "prio": "b", "tail": "split2", "p_dtype": "fp8_1x32"},
+    {"prio": "bmma", "tail": "split2", "cmb_start": "idle_wg", "overlap": "none"},
+    {"prio": "bmma_merge", "tail": "split2", "e_unroll": 2, "epi_rows": 4},
+    {"cmb_waves": 8, "e_unroll": 3, "prio": "b", "p_dtype": "fp8_1x32"},
+    {"cmb_waves": 8, "e_unroll": 2, "overlap": "none", "epi_out": "mxfp4"},
+    {"cmb_waves": 8, "e_unroll": 4, "tail": "split2", "prio": "bmma", "gemma": True},
+]
+# CLIMB tuned fused configs (climb-notes.md).
+V_CLIMB = [
+    {"p_dtype": "fp8_1x32", "prio": "b", "e_unroll": 2, "cmb_waves": 8},
+    {"prio": "bmma", "tail": "split2", "e_unroll": 3},
+    {"prio": "b", "e_unroll": 3, "epi_out": "mxfp4"},
+]
 SETS = {
     # (shape, T) x variants
     "dev": [("s4k", 517, V_MAIN)],
@@ -115,6 +137,9 @@ SETS = {
         ("q38", 16384, [V_MAIN[0], V_IDLE[1], V_COLWIN[2]]),
     ],
     "q38_odd": [("q38", 1001, V_MAIN[:2] + V_IDLE[:1] + V_COLWIN[2:3])],
+    "dev_perf": [("s4k", 517, V_PERF), ("ds", 4093, V_PERF[1:3] + V_PERF[7:])],
+    "main_perf": [("ds", 16384, V_PERF), ("q38", 16384, V_PERF[:3])],
+    "climb": [("ds", 16384, V_CLIMB[:2]), ("q38", 16384, V_CLIMB[::2])],
 }
 
 

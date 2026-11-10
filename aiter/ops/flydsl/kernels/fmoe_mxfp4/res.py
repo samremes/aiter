@@ -367,9 +367,22 @@ def setup(cfg: FmoeCfg, a: FmoeArgs, arena):
     r.n_work = n_work
     r.full = n_work // grid
     r.tail = slot % 2 * (grid // 2) + xcd * (grid // 16) + slot // 2
-    r.n_tiles = r.full + (r.tail < n_work - r.full * grid).select(
-        fx.Int32(1), fx.Int32(0)
-    )
+    n_tail = n_work - r.full * grid
+    r.n_tiles = r.full + (r.tail < n_tail).select(fx.Int32(1), fx.Int32(0))
+    # tail split2: tail slots t and t + grid / 2 (one XCD) share tail tile t.
+    r.tail_w = r.tail
+    r.split = fx.Int32(0)
+    r.half = fx.Int32(0)
+    r.n_target = n_work
+    if const_expr(cfg.tail == "split2"):
+        hg = fx.Int32(grid // 2)
+        sp = (n_tail > fx.Int32(0)) & (n_tail <= hg)
+        tw = r.tail % hg
+        r.split = sp.select(fx.Int32(1), fx.Int32(0))
+        r.tail_w = sp.select(tw, r.tail)
+        r.half = (sp & (r.tail >= hg)).select(fx.Int32(1), fx.Int32(0))
+        r.n_tiles = r.full + (r.tail_w < n_tail).select(fx.Int32(1), fx.Int32(0))
+        r.n_target = n_work + sp.select(n_tail, fx.Int32(0))
 
     # Down admission: a device-wide count of workgroups in their down phase.
     sem = global_ptr(a.sem)

@@ -73,6 +73,27 @@ WIRE = ("int4", "bf16")
 # out, or one release a tile (a drain + L2 writeback each: +9% kernel time at
 # ds_16k stored 8, measured 2026-11-10).
 PUB = ("wg", "tile")
+# Rows per epilogue iteration of a combine WG (appended by FUSED-PERF): the
+# loads of every row are issued before one joint RMS barrier, so a WG keeps
+# several rows of AG-inbox / residual loads in flight. The fused kernel runs
+# the combine at one 4-wave WG per CU, where the one-row loop is latency-bound.
+EPI_ROWS = (1, 2, 4)
+# The combine's chunked E loop (the SDMA transports) unrolled by this many
+# blocks: e_unroll - 1 blocks' k-sum loads in flight, no back-edge copies.
+E_UNROLL = (1, 2, 3, 4)
+# Our ws 2 producer's wave priority: s_setprio 1 for the down/output waves
+# around their MFMA runs ("bmma"), also around their merges ("bmma_merge"),
+# or for the whole loop ("b") (appended by CLIMB; see fmoe_mxfp4 PRIOS).
+PRIO = ("none", "bmma", "bmma_merge", "b")
+# Our ws 2 producer's last round: "split2" runs a round that fills at most
+# half the grid as half-tiles (down turns split) on two workgroups each
+# (appended by CLIMB; see fmoe_mxfp4 TAILS).
+TAIL = ("none", "split2")
+# Waves of the fused kernel (fuse=1) that run the combine's E stages: 4 (waves
+# 0-3, the rest end after the producer) or 8 (waves 4-7 join every E stage in
+# lockstep, then end; needs e_unroll >= 2 and at most 2 row segments)
+# (appended by CLIMB).
+CMB_WAVES = (4, 8)
 
 _CHOICES = {
     "prod": PROD,
@@ -94,6 +115,11 @@ _CHOICES = {
     "epi_out": EPI_OUT,
     "wire": WIRE,
     "pub": PUB,
+    "epi_rows": EPI_ROWS,
+    "e_unroll": E_UNROLL,
+    "prio": PRIO,
+    "tail": TAIL,
+    "cmb_waves": CMB_WAVES,
 }
 
 _ABBR = {
@@ -116,6 +142,11 @@ _ABBR = {
     "epi_out": "eo",
     "wire": "wi",
     "pub": "pb",
+    "epi_rows": "er",
+    "e_unroll": "eu",
+    "prio": "pr",
+    "tail": "tl",
+    "cmb_waves": "cw",
 }
 
 
@@ -142,6 +173,11 @@ class TpMoeKnobs:
     epi_out: str = "bf16"
     wire: str = "int4"
     pub: str = "wg"
+    epi_rows: int = 1
+    e_unroll: int = 1
+    prio: str = "none"
+    tail: str = "none"
+    cmb_waves: int = 4
 
     def __post_init__(self):
         for f in fields(self):
@@ -179,6 +215,24 @@ class TpMoeKnobs:
             )
         if self.overlap in ("colwin", "both") and self.prod != "ours":
             bad.append("column windows need our producer")
+        if self.prio != "none" and self.prod != "ours":
+            bad.append("prio is a knob of our producer")
+        if self.tail != "none" and (
+            self.prod != "ours" or self.overlap in ("colwin", "both")
+        ):
+            bad.append("tail split2 is a knob of our producer without colwin")
+        if self.cmb_waves == 8 and (
+            self.fuse != 1
+            or self.cmb_start != "after_barrier"
+            or self.e_unroll < 2
+            or self.xport not in ("own_pkt", "host_gated")
+            or self.overlap in ("colwin", "both")
+            or (self.overlap == "rowseg" and self.seg_split not in ("u1", "u2"))
+        ):
+            bad.append(
+                "cmb_waves=8 needs fuse=1, cmb_start=after_barrier, e_unroll >= 2, "
+                "an SDMA xport and at most 2 row segments"
+            )
         if self.cmb_start in ("idle_a", "idle_wg") and self.fuse != 1:
             bad.append(f"{self.cmb_start} needs the fused single launch")
         # epi=inline_seg works at any D: the combine's row segments are whole
