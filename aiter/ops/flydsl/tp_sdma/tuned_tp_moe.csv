@@ -1,0 +1,15 @@
+experts,topk,model_dim,inter_dim,tp,tokens,lossy,prod,p_dtype,out,overlap,seg_split,colwin_n,colwin_mode,cmb_ctas,cmb_start,fuse,xport,issuer,signal,q_per_peer,prepost,epi,epi_out,wire,pub,stored,layer_us,stock_us
+256,8,7168,256,8,8192,0,aiter,bf16,stored,rowseg,u2,2048,two_phase,all,after_barrier,2,own_pkt,last_arriver,flag_copy,1,off,inline_seg,bf16,int4,wg,,1167.1,1051.9
+256,8,7168,256,8,8192,1,ours,fp8_1x32,stored,rowseg,u2,2048,two_phase,all,after_barrier,2,own_pkt,last_arriver,flag_copy,1,off,inline_seg,bf16,int4,wg,,1004.4,1051.9
+256,8,7168,256,8,16384,0,aiter,bf16,stored,rowseg,u2,2048,two_phase,all,after_barrier,2,own_pkt,last_arriver,flag_copy,1,off,inline_seg,bf16,int4,wg,,2016.0,1974.3
+256,8,7168,256,8,16384,1,ours,fp8_1x32,stored,rowseg,u2,2048,two_phase,all,after_barrier,2,own_pkt,last_arriver,flag_copy,1,off,inline_seg,bf16,int4,wg,,1709.4,1974.3
+256,8,7168,256,8,32768,0,aiter,bf16,stored,rowseg,d3,2048,two_phase,all,after_barrier,2,own_pkt,last_arriver,flag_copy,1,off,inline_seg,bf16,int4,wg,,3381.5,3461.5
+256,8,7168,256,8,32768,1,ours,fp8_1x32,stored,rowseg,d3,2048,two_phase,all,after_barrier,2,own_pkt,last_arriver,flag_copy,1,off,inline_seg,bf16,int4,wg,,3104.0,3461.5
+256,8,7168,512,4,16384,0,aiter,bf16,stored,rowseg,d3,2048,two_phase,all,after_barrier,2,own_pkt,last_arriver,flag_copy,1,off,inline_seg,bf16,int4,wg,,2531.6,2505.8
+256,8,7168,512,4,16384,1,ours,fp8_1x32,stored,rowseg,d3,2048,two_phase,all,after_barrier,2,own_pkt,last_arriver,flag_copy,1,off,inline_seg,bf16,int4,wg,,2326.7,2505.8
+512,10,8192,256,8,8192,0,aiter,bf16,stored,rowseg,u2,2048,two_phase,all,after_barrier,2,own_pkt,last_arriver,flag_copy,1,off,inline_seg,bf16,int4,wg,,1531.0,1490.6
+512,10,8192,256,8,8192,1,ours,fp8_1x32,stored,rowseg,u2,2048,two_phase,all,after_barrier,2,own_pkt,last_arriver,flag_copy,1,off,inline_seg,bf16,int4,wg,,1290.4,1490.6
+512,10,8192,256,8,16384,0,aiter,bf16,stored,rowseg,u2,2048,two_phase,all,after_barrier,2,own_pkt,last_arriver,flag_copy,1,off,inline_seg,bf16,int4,wg,,2573.5,2713.6
+512,10,8192,256,8,16384,1,ours,fp8_1x32,stored,rowseg,u2,2048,two_phase,all,after_barrier,2,own_pkt,last_arriver,flag_copy,1,off,inline_seg,bf16,int4,wg,,2203.6,2713.6
+512,10,8192,512,4,16384,0,ours,bf16,stored,rowseg,d3,2048,two_phase,all,after_barrier,2,own_pkt,last_arriver,flag_copy,1,off,inline_seg,bf16,int4,wg,,3514.8,3845.2
+512,10,8192,512,4,16384,1,ours,fp8_1x32,stored,rowseg,d3,2048,two_phase,all,after_barrier,2,own_pkt,last_arriver,flag_copy,1,off,inline_seg,bf16,int4,wg,,3189.9,3845.2

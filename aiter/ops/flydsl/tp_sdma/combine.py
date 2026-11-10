@@ -51,6 +51,43 @@ def get_combine_launch(cfg: CombineCfg, grid: int):
     return fn
 
 
+_RESIDENT: dict = {}
+
+
+def check_residency(launch, args, cfg: CombineCfg, grid: int, device) -> int:
+    """Fail loudly if the combine grid cannot be co-resident.
+
+    Every combine WG spins on peers and local counters, so a WG that waits for
+    a CU slot deadlocks the call into the flag timeout (``TP_COMBINE_WGS_PER_CU
+    =4`` above the 3/CU VGPR limit did, combine-notes section 5). The compiled
+    kernel's occupancy (``max_blocks_per_cu``, from its VGPR/SGPR/LDS use) must
+    cover ``ceil(grid / CUs)``. Checked once per (kernel, grid, device),
+    before the first dispatch; returns the occupancy.
+    Kernels of other streams that hold CUs are not accounted for.
+    """
+    key = (launch, int(grid), torch.device(device).index)
+    blocks = _RESIDENT.get(key)
+    if blocks is not None:
+        return blocks
+    # Compile (or load from the disk cache) without dispatching, then query
+    # the HIP occupancy of the code object.
+    launch._compile_only(*args)
+    arts = list(launch._mem_cache.values())
+    if len(arts) != 1:
+        raise RuntimeError(f"expected one compiled combine artifact, got {len(arts)}")
+    blocks = int(arts[0].max_blocks_per_cu())
+    cus = int(torch.cuda.get_device_properties(device).multi_processor_count)
+    need = -(-int(grid) // cus)
+    if need > blocks:
+        raise RuntimeError(
+            f"TP combine grid {grid} needs {need} resident WGs per CU on {cus} CUs, "
+            f"but the compiled kernel ({cfg.name()}) fits {blocks}; it would "
+            "deadlock. Lower TP_COMBINE_WGS_PER_CU or cmb_ctas."
+        )
+    _RESIDENT[key] = blocks
+    return blocks
+
+
 def _ptr(t) -> int:
     return 0 if t is None else int(t.data_ptr())
 
@@ -186,11 +223,12 @@ def tp_combine(
     if knobs.xport == "host_gated":
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("xport=host_gated cannot be graph-captured")
+        # Graph replays (or other knobs' calls) on this context advance only
+        # the device epoch; arm the gates for the epoch the kernel will use.
+        ctx.host_epoch = int(ctx.epoch.item())
         _arm_host_gated(ctx, cfg, T, ctx.next_epoch())
     with torch.cuda.device(dev), torch.cuda.stream(stream):
-        ctx.ctrl.zero_()
-        _run_compiled(
-            launch,
+        args = (
             Int32(ctx.rank),
             Int32(T),
             Int32(ctx.inbox_bytes),
@@ -213,6 +251,9 @@ def tp_combine(
             Int64(_ptr(trace)),
             Stream(stream),
         )
+        check_residency(launch, args, cfg, grid, dev)
+        ctx.ctrl.zero_()
+        _run_compiled(launch, *args)
     ctx.host_epoch = ctx.next_epoch()
     if knobs.epi == "none":
         nbytes = -(-T // cfg.row_unit) * cfg.row_unit * D // 2048 * cfg.block_bytes
