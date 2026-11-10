@@ -13,7 +13,7 @@ continues; see ``producer_exit`` for what is idle and free afterwards."""
 from functools import partial
 
 import flydsl.compiler as flyc
-from flydsl.expr import const_expr
+from flydsl.expr import const_expr, rocdl
 
 from .colwin import run_colwin, wtrace
 from .config import CTRL_TARGET, CTRL_TILES, KO, THREADS, FmoeCfg
@@ -34,7 +34,7 @@ from .tile import tile_begin
 def tile_at(cfg: FmoeCfg, r, it):
     """The ``it``-th tile of this workgroup: (row block, column tile, work
     index); past the last full round the tail goes to every other slot."""
-    w_idx = (it < r.full).select(it * cfg.grid + r.lin, r.full * cfg.grid + r.tail)
+    w_idx = (it < r.full).select(it * cfg.grid + r.lin, r.full * cfg.grid + r.tail_w)
     return w_idx // cfg.ps_deno, w_idx % cfg.ps_deno, w_idx
 
 
@@ -56,7 +56,35 @@ def compute_tile(
     t = tile_begin(cfg, r, eb, nb, row0, gu, dn, hb)
     if const_expr(gu):
         gate_up_tile(cfg, r, t)
-    if const_expr(dn):
+    if const_expr(dn and not gu and cfg.tail == "split2"):
+        _down_split(cfg, r, t, it, pre_handoff, post_handoff)
+    elif const_expr(dn):
+        down_tile(cfg, r, t, it, pre_handoff=pre_handoff, post_handoff=post_handoff)
+
+
+@flyc.jit
+def _down_split(cfg: FmoeCfg, r, t, it, pre_handoff, post_handoff):
+    """ws 2 down role under tail split2: the split tail tile (round full + 1)
+    runs half the turns (``r.half`` picks which), then idles the other half's
+    barriers, so both roles still pass ``n_pp`` barriers in the round."""
+    half_n = cfg.n_turns // 2
+    # Methods and fields bound outside the dynamic if (else the AST rewriter
+    # carries r as branch state).
+    idle = r.idle
+    t0 = r.half * half_n
+    if (r.split != 0) & (it == r.full + 1):
+        down_tile(
+            cfg,
+            r,
+            t,
+            it,
+            t0=t0,
+            n_tw=half_n,
+            pre_handoff=pre_handoff,
+            post_handoff=post_handoff,
+        )
+        idle((cfg.n_turns - half_n) * cfg.pp_b)
+    else:
         down_tile(cfg, r, t, it, pre_handoff=pre_handoff, post_handoff=post_handoff)
 
 
@@ -81,7 +109,7 @@ def run_producer(cfg: FmoeCfg, r, a_last_round=None, b_round_hooks=None):
     if const_expr(tp):
         out_views(cfg, r)
         if tid == 0:
-            ctrl_store(r, CTRL_TARGET, r.n_work)
+            ctrl_store(r, CTRL_TARGET, r.n_target)
         if const_expr("wtrace" in KO):  # noqa: SIM102
             if tid == 0:
                 wtrace(cfg, r, 0)
@@ -98,6 +126,9 @@ def run_producer(cfg: FmoeCfg, r, a_last_round=None, b_round_hooks=None):
     if const_expr(cfg.colwin):
         run_colwin(cfg, r)
     elif const_expr(pp):
+        if const_expr(cfg.prio == "b"):  # noqa: SIM102 (trace-time, then runtime)
+            if wave >= 4:
+                rocdl.s_setprio(1)
         # Round r: waves 0-3 run gate/up of tile r into h buffer r % 2,
         # waves 4-7 down and the output of tile r - 1, both passing n_pp
         # barriers.
@@ -190,6 +221,8 @@ def run_producer(cfg: FmoeCfg, r, a_last_round=None, b_round_hooks=None):
                     trace(it, 2)
                 if tid == THREADS:
                     trace(it, 3)
+    if const_expr(cfg.prio == "b" and pp and not cfg.colwin):
+        rocdl.s_setprio(0)
     if const_expr(tp and cfg.out == "int16_atomic"):
         flush_overflow(cfg, r)  # before the release below covers it
     if const_expr(tp and cfg.pub == "wg" and not cfg.colwin):

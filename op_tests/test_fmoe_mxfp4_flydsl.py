@@ -307,6 +307,22 @@ TP_CASES = {
         "colwin_mode": "pp_first",
     },
     "colwin_hybrid": {"ws": 2, "stored": "k-3", "overlap": "colwin", "colwin_n": 4096},
+    # Producer schedule knobs: wave priority and the split tail round.
+    "p_bf16_ws2_prio_bmma": {"ws": 2, "stored": "k", "prio": "bmma"},
+    "p_bf16_ws2_prio_bmmam_tail": {
+        "ws": 2,
+        "stored": "k",
+        "prio": "bmma_merge",
+        "tail": "split2",
+    },
+    "p_fp8_ws2_prio_b_tail": {
+        "ws": 2,
+        "stored": "k",
+        "p_dtype": "fp8_1x32",
+        "prio": "b",
+        "tail": "split2",
+    },
+    "int16_ws2_tail": {"ws": 2, "out_mode": "int16_atomic", "tail": "split2"},
     # pub tile: one ctrl release a tile (the default releases once a WG).
     "p_bf16_ws2_pubtile": {"ws": 2, "stored": "k", "pub": "tile"},
     "int16_ws0_pubtile": {"ws": 0, "out_mode": "int16_atomic", "pub": "tile"},
@@ -360,10 +376,16 @@ def int16_scales(c, sq, kw):
 
 def check_ctrl(name, res, kw, sq):
     """ctrl[0] == ctrl[8] == the tile count, every window too; no int16 overflow."""
-    from aiter.ops.flydsl.fmoe_mxfp4 import colwin_windows
+    from aiter.ops.flydsl.fmoe_mxfp4 import colwin_windows, fmoe_grid
 
     rows = kw.get("rows", 64)
     n_work = (int(sq[3][0].item()) + rows - 1) // rows
+    if kw.get("tail") == "split2":
+        # A last round of at most half the grid counts each tile twice
+        # (stored rows: one column tile, so the grid of I = 256, 1 slice).
+        grid = fmoe_grid(sq[0].device, 256, 1)
+        n_tail = n_work % grid
+        n_work += n_tail if n_tail <= grid // 2 else 0
     ctrl = res.ctrl.cpu().tolist()
     ok = ctrl[0] == ctrl[8] == n_work
     n_win = 0

@@ -365,6 +365,8 @@ def produce_ours(call: TpMoeCall, knobs: TpMoeKnobs, stored: int | None = None):
         colwin_n=knobs.colwin_n,
         colwin_mode=knobs.colwin_mode,
         pub=knobs.pub,
+        prio=knobs.prio,
+        tail=knobs.tail,
     )
     if res.o32 is not None:
         kw = {"p": None, "o": res.o32, "sc": call.col_scales.float().contiguous()}

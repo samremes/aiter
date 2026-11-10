@@ -81,6 +81,14 @@ EPI_ROWS = (1, 2, 4)
 # The combine's chunked E loop (the SDMA transports) unrolled by this many
 # blocks: e_unroll - 1 blocks' k-sum loads in flight, no back-edge copies.
 E_UNROLL = (1, 2, 3, 4)
+# Our ws 2 producer's wave priority: s_setprio 1 for the down/output waves
+# around their MFMA runs ("bmma"), also around their merges ("bmma_merge"),
+# or for the whole loop ("b") (appended by CLIMB; see fmoe_mxfp4 PRIOS).
+PRIO = ("none", "bmma", "bmma_merge", "b")
+# Our ws 2 producer's last round: "split2" runs a round that fills at most
+# half the grid as half-tiles (down turns split) on two workgroups each
+# (appended by CLIMB; see fmoe_mxfp4 TAILS).
+TAIL = ("none", "split2")
 
 _CHOICES = {
     "prod": PROD,
@@ -104,6 +112,8 @@ _CHOICES = {
     "pub": PUB,
     "epi_rows": EPI_ROWS,
     "e_unroll": E_UNROLL,
+    "prio": PRIO,
+    "tail": TAIL,
 }
 
 _ABBR = {
@@ -128,6 +138,8 @@ _ABBR = {
     "pub": "pb",
     "epi_rows": "er",
     "e_unroll": "eu",
+    "prio": "pr",
+    "tail": "tl",
 }
 
 
@@ -156,6 +168,8 @@ class TpMoeKnobs:
     pub: str = "wg"
     epi_rows: int = 1
     e_unroll: int = 1
+    prio: str = "none"
+    tail: str = "none"
 
     def __post_init__(self):
         for f in fields(self):
@@ -193,6 +207,12 @@ class TpMoeKnobs:
             )
         if self.overlap in ("colwin", "both") and self.prod != "ours":
             bad.append("column windows need our producer")
+        if self.prio != "none" and self.prod != "ours":
+            bad.append("prio is a knob of our producer")
+        if self.tail != "none" and (
+            self.prod != "ours" or self.overlap in ("colwin", "both")
+        ):
+            bad.append("tail split2 is a knob of our producer without colwin")
         if self.cmb_start in ("idle_a", "idle_wg") and self.fuse != 1:
             bad.append(f"{self.cmb_start} needs the fused single launch")
         # epi=inline_seg works at any D: the combine's row segments are whole

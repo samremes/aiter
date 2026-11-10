@@ -128,6 +128,8 @@ def fused_configs(
         knobs.colwin_n if colwin else 0,
         knobs.colwin_mode,
         knobs.pub,
+        getattr(knobs, "prio", "none"),
+        getattr(knobs, "tail", "none"),
     )
     seg = knobs.seg_split if knobs.overlap in ("rowseg", "both") else "u1"
     if colwin:

@@ -9,7 +9,7 @@ the merge of each turn (``output.make_merge``) under the next turn's MFMAs."""
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir.dialects import llvm
-from flydsl.expr import const_expr, range_constexpr
+from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr.typing import BFloat16, Float32
 from flydsl.expr.typing import Vector as Vec
 
@@ -51,6 +51,9 @@ def down_tile(
     down_loads, load_down = t.down_loads, t.load_down
 
     sem_load, sem_add, trace = r.sem_load, r.sem_add, r.trace
+    # prio (ws 2): the down waves' priority around their MFMA runs / merges.
+    prio_mma = pp and cfg.prio in ("bmma", "bmma_merge")
+    prio_merge = pp and cfg.prio == "bmma_merge"
 
     def turn_at(k):
         """Turn ``t0 + k`` (k a Python int)."""
@@ -166,6 +169,8 @@ def down_tile(
                 if const_expr(gi + 1 < n_groups):
                     read_dn(gi + 1, b_dn[(gi + 1) % 2])
                 b = b_dn[gi % 2]
+                if const_expr(prio_mma):
+                    rocdl.s_setprio(1)
                 r.mfma_run(
                     [
                         job(gi, kb, tt, b)
@@ -174,10 +179,16 @@ def down_tile(
                     ],
                     side[n_side * gi // n_groups : n_side * (gi + 1) // n_groups],
                 )
+                if const_expr(prio_mma):
+                    rocdl.s_setprio(0)
                 if const_expr(sl + 1 == slices and gi > 0):
                     epilogue(turn, slot, gi - 1)
                 if const_expr(prev is not None and ws != 1):
+                    if const_expr(prio_merge):
+                        rocdl.s_setprio(1)
                     merge(prev, 1 - slot, sl * n_groups + gi, n_groups * slices)
+                    if const_expr(prio_merge):
+                        rocdl.s_setprio(0)
             if const_expr(sl + 1 == slices):
                 epilogue(turn, slot, n_groups - 1)
             elif const_expr(pp and (sl + 1) % (slices // pp_b) == 0):

@@ -39,6 +39,18 @@ COLWIN_MODES = ("pp_first", "two_phase")
 # a window, under colwin) is out, adding its tile count; "tile" one release a
 # tile (a drain and an L2 writeback each, +9% at DeepSeek 16k with stored 8).
 PUBS = ("wg", "tile")
+# ws 2 wave priority (s_setprio 1 for the down/output waves 4-7, which share
+# every SIMD with a gate/up wave): "none"; "bmma" around each down MFMA run
+# (with its weight loads); "bmma_merge" also around each merge (the P
+# stores); "b" for the whole loop. Which pays depends on the shape and output
+# dtype (climb-notes.md, 2026-11-10).
+PRIOS = ("none", "bmma", "bmma_merge", "b")
+# ws 2 tail round: "none"; "split2" when the last round fills at most half the
+# grid, each of its tiles runs on two workgroups of one XCD (tail slots t and
+# t + grid / 2): both run its gate/up, each the down + output of half the
+# turns, so the last round's down takes half as long. The release target
+# ctrl[8] counts the split halves as tiles (n_work + tail tiles).
+TAILS = ("none", "split2")
 # ctrl[] words (int32, zeroed per call by the caller); the contract is
 # docs/quilt-fmoe-cursor/10-tp8-sdma-fused-moe-plan.md section 9.4.
 CTRL_TILES = 0  # producer tiles done (agent-scope release add)
@@ -162,6 +174,8 @@ def check_config(
     colwin_mode="two_phase",
     tp=0,
     pub="wg",
+    prio="none",
+    tail="none",
 ):
     if rows not in ROW_TILES or turn_n not in TURNS or ring not in RINGS:
         raise ValueError(f"rows {rows}, turn {turn_n}, ring {ring}: unsupported")
@@ -196,6 +210,16 @@ def check_config(
         raise ValueError(f"out {out}: a stored row is a tile's whole sum")
     if pub not in PUBS:
         raise ValueError(f"pub {pub!r} not in {PUBS}")
+    if prio not in PRIOS:
+        raise ValueError(f"prio {prio!r} not in {PRIOS}")
+    if prio != "none" and ws != 2:
+        raise ValueError("prio raises the ws 2 down waves: it needs ws 2")
+    if tail not in TAILS:
+        raise ValueError(f"tail {tail!r} not in {TAILS}")
+    if tail != "none" and (ws != 2 or overlap != "none"):
+        raise ValueError("tail split2 runs on the ws 2 ping-pong without colwin")
+    if tail != "none" and (model_dim // turn_n) % (2 * down_group(slices, dn_depth)):
+        raise ValueError(f"tail split2: {model_dim // turn_n} turns do not halve")
     if overlap not in OVERLAPS or colwin_mode not in COLWIN_MODES:
         raise ValueError(f"overlap {overlap!r} / colwin_mode {colwin_mode!r}")
     if overlap == "colwin":
@@ -238,6 +262,8 @@ class FmoeCfg:
     colwin_n: int = 0
     colwin_mode: str = "two_phase"
     pub: str = "wg"
+    prio: str = "none"
+    tail: str = "none"
 
     def __post_init__(self):
         check_config(
@@ -258,6 +284,8 @@ class FmoeCfg:
             self.colwin_mode,
             self.tp,
             self.pub,
+            self.prio,
+            self.tail,
         )
         assert self.occ in (1, 2) and self.lm["end"] * self.occ <= LDS_BYTES
         assert self.ws in (0, 1, 2) and not (self.ws and self.occ > 1), "8 waves"
@@ -414,6 +442,10 @@ class FmoeCfg:
         ) + (
             f"_saux{SAUX}" if SAUX else ""
         )
+        if self.prio != "none":
+            name += f"_pr{self.prio.replace('_', '')}"
+        if self.tail != "none":
+            name += f"_tl{self.tail}"
         if self.tp:
             # Every TP knob value is in the name: FlyDSL caches by name.
             name += f"_tp_k{self.topk}_{self.out.replace('_', '')}_pub{self.pub}"
