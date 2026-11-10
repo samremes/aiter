@@ -78,6 +78,9 @@ PUB = ("wg", "tile")
 # several rows of AG-inbox / residual loads in flight. The fused kernel runs
 # the combine at one 4-wave WG per CU, where the one-row loop is latency-bound.
 EPI_ROWS = (1, 2, 4)
+# The combine's chunked E loop (the SDMA transports) unrolled by this many
+# blocks: e_unroll - 1 blocks' k-sum loads in flight, no back-edge copies.
+E_UNROLL = (1, 2, 3, 4)
 
 _CHOICES = {
     "prod": PROD,
@@ -100,6 +103,7 @@ _CHOICES = {
     "wire": WIRE,
     "pub": PUB,
     "epi_rows": EPI_ROWS,
+    "e_unroll": E_UNROLL,
 }
 
 _ABBR = {
@@ -123,6 +127,7 @@ _ABBR = {
     "wire": "wi",
     "pub": "pb",
     "epi_rows": "er",
+    "e_unroll": "eu",
 }
 
 
@@ -150,6 +155,7 @@ class TpMoeKnobs:
     wire: str = "int4"
     pub: str = "wg"
     epi_rows: int = 1
+    e_unroll: int = 1
 
     def __post_init__(self):
         for f in fields(self):

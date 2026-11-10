@@ -91,6 +91,7 @@ MXFP4_GROUP = 32
 RED_BATCH = 4
 # Most rows per epilogue iteration (CombineCfg.epi_rows); sizes the LDS partials.
 EPI_ROWS_MAX = 4
+E_UNROLLS = (1, 2, 3, 4)
 
 
 def row_unit(model_dim: int, world: int) -> int:
@@ -143,6 +144,10 @@ class CombineCfg:
     pre_done: bool = False
     # Rows per epilogue iteration: every row's loads before one joint barrier.
     epi_rows: int = 1
+    # Chunked E loop unrolled by this many blocks, each with its own register
+    # set: e_unroll - 1 blocks' loads in flight ahead of the one encoded, and
+    # no loop-carried copies (see _encode_dynamic_unrolled). 1: the plain loop.
+    e_unroll: int = 1
 
     def __post_init__(self):
         if self.world not in (2, 4, 8):
@@ -192,6 +197,8 @@ class CombineCfg:
             raise ValueError("pre_done packs a chunk's done mask in 6 bits")
         if self.epi_rows not in (1, 2, 4) or self.epi_rows > EPI_ROWS_MAX:
             raise ValueError(f"epi_rows must be 1, 2 or 4, got {self.epi_rows}")
+        if self.e_unroll not in E_UNROLLS:
+            raise ValueError(f"e_unroll must be in {E_UNROLLS}, got {self.e_unroll}")
         if self.nseg > MAX_SEGS:
             raise ValueError(f"{self.nseg} segments exceed {MAX_SEGS}")
         if self.prod_wait not in ("none", "all", "window"):
@@ -228,6 +235,7 @@ class CombineCfg:
                 ),
             )
         kw.setdefault("epi_rows", int(getattr(knobs, "epi_rows", 1)))
+        kw.setdefault("e_unroll", int(getattr(knobs, "e_unroll", 1)))
         return cls(
             world=int(world),
             model_dim=int(model_dim),
@@ -284,6 +292,7 @@ class CombineCfg:
             + (f"_pw{self.prod_wait}" if self.prod_wait != "none" else "")
             + ("_pdone" if self.pre_done else "")
             + (f"_er{self.epi_rows}" if self.epi_rows != 1 else "")
+            + (f"_eu{self.e_unroll}" if self.e_unroll != 1 else "")
         )
 
 
@@ -995,6 +1004,71 @@ def _encode_dynamic(cx, g):
 
 
 @flyc.jit
+def _next_blk(cx, g, st, ctr, b1):
+    """The block after ``st = (b, cend, nx, par)`` of the chunked claim walk,
+    with its claim state (a new chunk's ticket is broadcast at a chunk end)."""
+    C = cx.cfg.e_chunk
+    b, cend, nx, par = st
+    bn = b + fx.Int32(1)
+    cendn = cend
+    nxn = nx
+    parn = par
+    if bn >= cend:
+        c = _bcast(cx, nx, par)
+        bn = g.blk0 + c * fx.Int32(C)
+        cendn = bn + fx.Int32(C)
+        cendn = (cendn > b1).select(b1, cendn)
+        nxn = _claim_issue(cx, ctr)
+        parn = par ^ fx.Int32(1)
+    return bn, cendn, nxn, parn
+
+
+@flyc.jit
+def _encode_dynamic_unrolled(cx, g):
+    """``_encode_dynamic`` unrolled by ``U = e_unroll`` blocks (U >= 2).
+
+    With one loop-carried set of prefetched loads, the next block's loads are
+    live across the encode of the current one, so the back edge copies them
+    and must wait for them (``s_waitcnt vmcnt`` before the copies): the
+    prefetch then hides only the LDS staging and the flush of one block, and
+    the E loop runs at one memory round trip a block. Here register set
+    ``j % U`` holds the block encoded at sub-step ``j``; ``U - 1`` blocks'
+    loads are in flight while one is encoded, and every set is dead before
+    it is reloaded, so nothing is copied. Blocks past the segment (the
+    lookahead at its end) load and store nothing (``live`` / ``valid``).
+    """
+    U = cx.cfg.e_unroll
+    C = cx.cfg.e_chunk
+    ctr = fx.Int32(CTRL_CLAIM_E) + g.s
+    b1 = g.blk0 + g.nb
+    c0 = _bcast(cx, _claim_issue(cx, ctr), 0)
+    nx = _claim_issue(cx, ctr)
+    b = g.blk0 + c0 * fx.Int32(C)
+    cend = b + fx.Int32(C)
+    cend = (cend > b1).select(b1, cend)
+    st = (b, cend, nx, fx.Int32(1))
+    blks = [b]
+    sets = [ksum_issue(cx, b, b < b1, g)]
+    for _ in range_constexpr(U - 2):
+        st = _next_blk(cx, g, st, ctr, b1)
+        blks.append(st[0])
+        sets.append(ksum_issue(cx, st[0], st[0] < b1, g))
+    rocdl.s_waitcnt(vmcnt=0)
+    fb, fcend, fnx, fpar = st
+    it = fx.Int32(0)
+    while blks[0] < b1:
+        for j in range_constexpr(U):
+            st = _next_blk(cx, g, (fb, fcend, fnx, fpar), ctr, b1)
+            fb, fcend, fnx, fpar = st
+            new = ksum_issue(cx, fb, fb < b1, g)
+            cur = blks[0]
+            ksum_encode(cx, g, cur, sets[0], (it + fx.Int32(j)) & fx.Int32(1), cur < b1)
+            blks = blks[1:] + [fb]
+            sets = sets[1:] + [new]
+        it = it + fx.Int32(U)
+
+
+@flyc.jit
 def stage_encode(cx, s):
     """E(s): ksum_encode over the segment's blocks (grid-stride, or claimed
     chunks with ``e_chunk``), publish, the last arriver issues the RS puts."""
@@ -1004,8 +1078,12 @@ def stage_encode(cx, s):
     if const_expr(cx.cfg.e_chunk > 0 and cx.cfg.pre_done):
         if g.s == fx.Int32(0):
             _encode_dynamic_pd(cx, g)
+        elif const_expr(cx.cfg.e_unroll > 1):
+            _encode_dynamic_unrolled(cx, g)
         else:
             _encode_dynamic(cx, g)
+    elif const_expr(cx.cfg.e_chunk > 0 and cx.cfg.e_unroll > 1):
+        _encode_dynamic_unrolled(cx, g)
     elif const_expr(cx.cfg.e_chunk > 0):
         _encode_dynamic(cx, g)
     else:

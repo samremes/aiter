@@ -636,6 +636,7 @@ FACTORS = {
     "D": (8192, 7168),
     "gemma": (False, True),
     "epi_rows": (1, 2, 4),
+    "e_unroll": (1, 2, 3, 4),
 }
 
 
@@ -799,6 +800,8 @@ def build_cases(tp, tokens, seed=0, extra=MAIN, xports=None, q_per_peer=1):
         }
         if c.get("epi_rows", 1) != 1:
             knobs["epi_rows"] = c["epi_rows"]
+        if c.get("e_unroll", 1) != 1:
+            knobs["e_unroll"] = c["e_unroll"]
         if src == "P8":
             knobs["p_dtype"] = "fp8_1x32"
         if src == "O32":
