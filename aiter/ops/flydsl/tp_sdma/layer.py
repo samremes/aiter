@@ -569,7 +569,11 @@ def pick_config(
         kn = TpMoeKnobs()
         return (replace(kn, epi_out=epi_out) if epi_out else kn), None
     r = best[1]
-    kn = TpMoeKnobs(**{f: _knob_value(f, r[f]) for f in _KNOB_FIELDS if f in r})
+    # A knob column a row leaves empty (added after the row was tuned) takes
+    # its default.
+    kn = TpMoeKnobs(
+        **{f: _knob_value(f, r[f]) for f in _KNOB_FIELDS if r.get(f, "") != ""}
+    )
     if epi_out:
         kn = replace(kn, epi_out=epi_out)
     st = r.get("stored", "")
