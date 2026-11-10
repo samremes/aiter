@@ -148,6 +148,10 @@ class CombineCfg:
     # set: e_unroll - 1 blocks' loads in flight ahead of the one encoded, and
     # no loop-carried copies (see _encode_dynamic_unrolled). 1: the plain loop.
     e_unroll: int = 1
+    # 4-wave groups of a WG that run E (fused kernel, cmb_waves=8: 2). Group
+    # h encodes the h-th block of every WG-uniform step, so both pass the same
+    # barriers; group 1 (waves 4-7) leaves after the last E (run_encode_only).
+    halves: int = 1
 
     def __post_init__(self):
         if self.world not in (2, 4, 8):
@@ -199,6 +203,19 @@ class CombineCfg:
             raise ValueError(f"epi_rows must be 1, 2 or 4, got {self.epi_rows}")
         if self.e_unroll not in E_UNROLLS:
             raise ValueError(f"e_unroll must be in {E_UNROLLS}, got {self.e_unroll}")
+        if self.halves not in (1, 2):
+            raise ValueError(f"halves must be 1 or 2, got {self.halves}")
+        if self.halves == 2 and (
+            not self.e_chunk
+            or self.e_unroll < 2
+            or self.pre_done
+            or self.windows
+            or self.nseg > 2
+        ):
+            raise ValueError(
+                "halves=2 needs chunked E with e_unroll >= 2, no pre_done, no "
+                "column windows and at most 2 segments (E stages back to back)"
+            )
         if self.nseg > MAX_SEGS:
             raise ValueError(f"{self.nseg} segments exceed {MAX_SEGS}")
         if self.prod_wait not in ("none", "all", "window"):
@@ -293,6 +310,7 @@ class CombineCfg:
             + ("_pdone" if self.pre_done else "")
             + (f"_er{self.epi_rows}" if self.epi_rows != 1 else "")
             + (f"_eu{self.e_unroll}" if self.e_unroll != 1 else "")
+            + (f"_h{self.halves}" if self.halves != 1 else "")
         )
 
 
@@ -393,9 +411,20 @@ def combine_setup(
     """
     W = cfg.world
     cx = SimpleNamespace(cfg=cfg)
-    cx.tid = fx.Int32(tid)
+    # ``tid_full``: thread in the WG; ``tid`` / ``wave``: thread / wave in
+    # this 4-wave group (``half``), which blocks are indexed by; ``lead``: the
+    # one thread of the WG that claims, publishes and waits.
+    cx.tid_full = fx.Int32(tid)
+    if cfg.halves > 1:
+        cx.half = cx.tid_full >> fx.Int32(8)
+        cx.tid = cx.tid_full & fx.Int32(THREADS - 1)
+    else:
+        cx.half = fx.Int32(0)
+        cx.tid = cx.tid_full
+    cx.lead = cx.tid_full == fx.Int32(0)
     cx.lane = cx.tid & fx.Int32(WAVE - 1)
     cx.wave = cx.tid >> fx.Int32(6)
+    cx.gwave = cx.tid_full >> fx.Int32(6)
     cx.cid = fx.Int32(cid)
     cx.ncmb = fx.Int32(ncmb)
     cx.rank = xp.uni(rank)
@@ -405,7 +434,7 @@ def combine_setup(
     cx.ib = xp.uni(inbox_bytes)
     cx.red_ptr = lds.red.ptr
     cx.flag_ptr = lds.flag.ptr
-    cx.stage_ptr = lds.stage.ptr
+    cx.stage_ptr = lds.stage.ptr + cx.half * fx.Int32(2 * codec.BLOCK_I32)
     cx.ctrl = fx.Int64(ctrl_ptr)
     cx.err = fx.Int64(err_ptr)
     cx.xh = fx.Int64(xh)
@@ -567,7 +596,7 @@ def wg_publish(cx, idx):
     # engine reads them. A wbl2 per wave costs ~2x the E-stage time.
     rocdl.s_waitcnt(vmcnt=0)
     gpu.barrier()
-    if cx.tid == fx.Int32(0):
+    if cx.lead:
         old = fx.Int32(
             fx.atomic_add(
                 xp.gptr(ctrl_addr(cx, idx)),
@@ -589,11 +618,11 @@ def wait_inputs(cx, ctr_idx, phase, s, err_code):
     """Wait until every combine WG of this rank finished ``ctr_idx`` and every
     peer's ``phase`` flag of segment ``s`` carries this call's epoch."""
     W = cx.cfg.world
-    if cx.tid == fx.Int32(0):
+    if cx.lead:
         xp.wait_counter(ctrl_addr(cx, ctr_idx), cx.ncmb, cx.cfg.budget, cx.err, ERR_CTR)
-    if (cx.tid < fx.Int32(W)) & (cx.tid != cx.rank):
+    if (cx.tid_full < fx.Int32(W)) & (cx.tid_full != cx.rank):
         xp.wait_flag(
-            cx.me + fx.Int64(flag_off(phase, s, cx.tid)),
+            cx.me + fx.Int64(flag_off(phase, s, cx.tid_full)),
             cx.epoch,
             cx.cfg.budget,
             cx.err,
@@ -609,7 +638,7 @@ def wait_producer(cx, word=CTRL_PROD_DONE):
     (``ctrl[word] >= ctrl[8] > 0``, plan 9.4; ``word`` 1 + w for column
     window w), then acquire its stores. Not used by the standalone kernel,
     whose launch is stream-ordered after the producer."""
-    if cx.tid == fx.Int32(0):
+    if cx.lead:
         tgt = xp.ld_agent(ctrl_addr(cx, CTRL_PROD_TARGET))
         t0 = xp.now()
         while (tgt == fx.Int32(0)) & ((xp.now() - t0) < fx.Int64(cx.cfg.budget)):
@@ -809,7 +838,7 @@ def block_dsts(cx, g, b):
 def _claim_issue(cx, ctr_idx):
     """Thread 0 takes the next chunk ticket of ``ctrl[ctr_idx]`` (others get 0)."""
     v = fx.Int32(0)
-    if cx.tid == fx.Int32(0):
+    if cx.lead:
         v = fx.Int32(
             fx.atomic_add(
                 xp.gptr(ctrl_addr(cx, ctr_idx)),
@@ -825,7 +854,7 @@ def _claim_issue(cx, ctr_idx):
 def _bcast(cx, v, slot):
     """Thread 0's ``v`` to the whole WG through LDS word ``1 + slot`` (slot 0/1)."""
     p = cx.flag_ptr + fx.Int32(1) + fx.Int32(slot)
-    if cx.tid == fx.Int32(0):
+    if cx.lead:
         fx.ptr_store(fx.Int32(v), p)
     gpu.barrier()
     return fx.Int32(fx.ptr_load(p))
@@ -884,12 +913,12 @@ def _encode_dynamic_pd(cx, g):
     b1 = g.blk0 + g.nb
     c0 = _claim_issue(cx, ctr)
     m0 = fx.Int32(0)
-    if cx.tid == fx.Int32(0):
+    if cx.lead:
         m0 = _done_mask(cx, _done_words(cx, g, c0))
     cm = _bcast(cx, c0 * fx.Int32(64) + m0, 0)
     n1 = _claim_issue(cx, ctr)
     w1 = [fx.Int32(0)] * C
-    if cx.tid == fx.Int32(0):
+    if cx.lead:
         w1 = _done_words(cx, g, n1)
     n2 = _claim_issue(cx, ctr)
     b = g.blk0 + (cm >> fx.Int32(6)) * fx.Int32(C)
@@ -913,7 +942,7 @@ def _encode_dynamic_pd(cx, g):
         par_ = par
         if nb_ >= cend:
             v = fx.Int32(0)
-            if cx.tid == fx.Int32(0):
+            if cx.lead:
                 v = n1 * fx.Int32(64) + _done_mask(cx, w1)
             cm_ = _bcast(cx, v, par)
             nb_ = g.blk0 + (cm_ >> fx.Int32(6)) * fx.Int32(C)
@@ -922,7 +951,7 @@ def _encode_dynamic_pd(cx, g):
             cend_ = nb_ + fx.Int32(C)
             cend_ = (cend_ > b1).select(b1, cend_)
             n1_ = n2
-            if cx.tid == fx.Int32(0):
+            if cx.lead:
                 w1_ = _done_words(cx, g, n2)
             n2_ = _claim_issue(cx, ctr)
             par_ = par ^ fx.Int32(1)
@@ -1036,9 +1065,14 @@ def _encode_dynamic_unrolled(cx, g):
     loads are in flight while one is encoded, and every set is dead before
     it is reloaded, so nothing is copied. Blocks past the segment (the
     lookahead at its end) load and store nothing (``live`` / ``valid``).
+
+    ``halves`` 2: a sub-step takes the next two blocks of the WG-uniform claim
+    walk, one per 4-wave group (``cx.half``), so both groups pass the same
+    barriers (the shared LDS-staging barrier of each block).
     """
     U = cx.cfg.e_unroll
     C = cx.cfg.e_chunk
+    H = cx.cfg.halves
     ctr = fx.Int32(CTRL_CLAIM_E) + g.s
     b1 = g.blk0 + g.nb
     c0 = _bcast(cx, _claim_issue(cx, ctr), 0)
@@ -1047,23 +1081,44 @@ def _encode_dynamic_unrolled(cx, g):
     cend = b + fx.Int32(C)
     cend = (cend > b1).select(b1, cend)
     st = (b, cend, nx, fx.Int32(1))
-    blks = [b]
-    sets = [ksum_issue(cx, b, b < b1, g)]
-    for _ in range_constexpr(U - 2):
+
+    def mine(grp):
+        """This group's block of a step's ``H`` blocks."""
+        if const_expr(H == 1):
+            return grp[0]
+        return (cx.half == fx.Int32(0)).select(grp[0], grp[1])
+
+    def step_blocks(st):
+        grp = []
+        for _ in range_constexpr(H):
+            st = _next_blk(cx, g, st, ctr, b1)
+            grp.append(st[0])
+        return st, grp
+
+    grp = [b]
+    for _ in range_constexpr(H - 1):
         st = _next_blk(cx, g, st, ctr, b1)
-        blks.append(st[0])
-        sets.append(ksum_issue(cx, st[0], st[0] < b1, g))
+        grp.append(st[0])
+    grps = [grp]
+    my = mine(grp)
+    sets = [ksum_issue(cx, my, my < b1, g)]
+    for _ in range_constexpr(U - 2):
+        st, grp = step_blocks(st)
+        grps.append(grp)
+        my = mine(grp)
+        sets.append(ksum_issue(cx, my, my < b1, g))
     rocdl.s_waitcnt(vmcnt=0)
     fb, fcend, fnx, fpar = st
     it = fx.Int32(0)
-    while blks[0] < b1:
+    while grps[0][0] < b1:
         for j in range_constexpr(U):
-            st = _next_blk(cx, g, (fb, fcend, fnx, fpar), ctr, b1)
+            st, grp = step_blocks((fb, fcend, fnx, fpar))
             fb, fcend, fnx, fpar = st
-            new = ksum_issue(cx, fb, fb < b1, g)
-            cur = blks[0]
+            my = mine(grp)
+            new = ksum_issue(cx, my, my < b1, g)
+            cur = mine(grps[0])
             ksum_encode(cx, g, cur, sets[0], (it + fx.Int32(j)) & fx.Int32(1), cur < b1)
-            blks = blks[1:] + [fb]
+            grps = grps[1:] + [grp]
             sets = sets[1:] + [new]
         it = it + fx.Int32(U)
 
@@ -1149,12 +1204,12 @@ def issue_puts(cx, phase, g):
     """
     cfg = cx.cfg
     if const_expr(cfg.issuer == "last_arriver" and cfg.xport in xp.SDMA_KINDS):
-        if (cx.wave == fx.Int32(0)) & (cx.lane < fx.Int32(cfg.world - 1)):
+        if (cx.gwave == fx.Int32(0)) & (cx.lane < fx.Int32(cfg.world - 1)):
             _put_lane(cx, phase, g)
     else:
         for i in range_constexpr(cfg.world - 1):
             wave = i % WAVES if cfg.issuer == "last_arriver" else 0
-            if cx.wave == fx.Int32(wave):
+            if cx.gwave == fx.Int32(wave):
                 _put_one(cx, phase, g, i)
 
 
@@ -1492,7 +1547,7 @@ TRACE_AG_ISSUE = 38
 def trace_mark(cx, slot):
     """Debug stamp ``trace[cid * TRACE_SLOTS + slot] = s_memrealtime`` (i64)."""
     if const_expr(cx.cfg.trace):  # noqa: SIM102 (trace-time, then runtime)
-        if cx.tid == fx.Int32(0):
+        if cx.lead:
             addr = cx.trace_ptr + fx.Int64(
                 (cx.cid * fx.Int32(TRACE_SLOTS) + fx.Int32(slot)) * fx.Int32(8)
             )
@@ -1514,7 +1569,7 @@ def finish(cx):
     if const_expr(cx.cfg.xport in xp.CU_KINDS):
         xp.quiet(cx.cfg.xport, cx.xh)
     last = wg_publish(cx, CTRL_DONE) != fx.Int32(0)
-    if last & (cx.tid == fx.Int32(0)):
+    if last & cx.lead:
         xp.st_sys(cx.epoch_ptr, cx.epoch)
 
 
@@ -1560,6 +1615,19 @@ def run_combine(cx):
     trace_mark(cx, 61)
     finish(cx)
     trace_mark(cx, 62)
+
+
+@flyc.jit
+def run_encode_only(cx):
+    """``halves`` 2, the second 4-wave group (fused kernel waves 4-7): the
+    producer wait and every E stage, in lockstep with ``run_combine`` of
+    group 0, then return (the caller's waves end). With ``nseg <= 2`` group 0
+    passes no other barrier between its E stages, so the barriers pair up;
+    after this group ends, ``s_barrier`` counts group 0 alone."""
+    if const_expr(cx.cfg.prod_wait == "all"):
+        wait_producer(cx)
+    for j in range_constexpr(cx.cfg.nseg):
+        stage_encode(cx, fx.Int32(j))
 
 
 # --------------------------------------------------------------------------

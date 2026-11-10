@@ -139,6 +139,7 @@ def fused_configs(
         ckw["prod_wait"] = "all"
     if knobs.cmb_start != "after_barrier" and "s" in _idle_parts():
         ckw["pre_done"] = True
+    ckw.setdefault("halves", getattr(knobs, "cmb_waves", 4) // 4)
     ccfg = CombineCfg.from_knobs(
         dataclasses.replace(knobs, seg_split=seg, fuse=2),
         world=world,
@@ -186,7 +187,7 @@ def get_fused_launch(fcfg, ccfg, start, counts=False, parts="ae"):
     return fn
 
 
-def check_residency(fcfg: FmoeCfg, device) -> None:
+def check_residency(fcfg: FmoeCfg, device, halves: int = 1) -> None:
     """Every WG must be resident (the combine spins on peers and counters):
     one 8-wave WG a CU (waves_per_eu 2 caps the VGPRs at 256) and the LDS of
     the producer arena + the combine's 2.4 KB."""
@@ -194,7 +195,10 @@ def check_residency(fcfg: FmoeCfg, device) -> None:
     if fcfg.grid > cus:
         raise ValueError(f"fused grid {fcfg.grid} exceeds {cus} CUs")
     lds = (
-        fcfg.lm["end"] + 2 * WAVES * EPI_ROWS_MAX * 4 + 8 * 4 + 2 * codec.BLOCK_I32 * 4
+        fcfg.lm["end"]
+        + 2 * WAVES * EPI_ROWS_MAX * 4
+        + 8 * 4
+        + 2 * codec.BLOCK_I32 * 4 * halves
     )
     if lds > LDS_BYTES:
         raise ValueError(f"fused LDS {lds} B exceeds {LDS_BYTES}")
@@ -280,7 +284,7 @@ def tp_moe_fused(call: TpMoeCall, knobs: TpMoeKnobs, ctx, *, trace=None) -> TpMo
         )
     if knobs.xport == "own_pkt" and knobs.q_per_peer != cctx.q_per_peer:
         raise ValueError("q_per_peer differs from the context's")
-    check_residency(fcfg, dev)
+    check_residency(fcfg, dev, ccfg.halves)
     start = knobs.cmb_start
     # Debug: idle_a block counters in ctrl[50..53] (fused_tp.CTRL_DBG).
     counts = os.environ.get("TP_FUSED_COUNTS", "0") == "1"

@@ -89,6 +89,11 @@ PRIO = ("none", "bmma", "bmma_merge", "b")
 # half the grid as half-tiles (down turns split) on two workgroups each
 # (appended by CLIMB; see fmoe_mxfp4 TAILS).
 TAIL = ("none", "split2")
+# Waves of the fused kernel (fuse=1) that run the combine's E stages: 4 (waves
+# 0-3, the rest end after the producer) or 8 (waves 4-7 join every E stage in
+# lockstep, then end; needs e_unroll >= 2 and at most 2 row segments)
+# (appended by CLIMB).
+CMB_WAVES = (4, 8)
 
 _CHOICES = {
     "prod": PROD,
@@ -114,6 +119,7 @@ _CHOICES = {
     "e_unroll": E_UNROLL,
     "prio": PRIO,
     "tail": TAIL,
+    "cmb_waves": CMB_WAVES,
 }
 
 _ABBR = {
@@ -140,6 +146,7 @@ _ABBR = {
     "e_unroll": "eu",
     "prio": "pr",
     "tail": "tl",
+    "cmb_waves": "cw",
 }
 
 
@@ -170,6 +177,7 @@ class TpMoeKnobs:
     e_unroll: int = 1
     prio: str = "none"
     tail: str = "none"
+    cmb_waves: int = 4
 
     def __post_init__(self):
         for f in fields(self):
@@ -213,6 +221,18 @@ class TpMoeKnobs:
             self.prod != "ours" or self.overlap in ("colwin", "both")
         ):
             bad.append("tail split2 is a knob of our producer without colwin")
+        if self.cmb_waves == 8 and (
+            self.fuse != 1
+            or self.cmb_start != "after_barrier"
+            or self.e_unroll < 2
+            or self.xport not in ("own_pkt", "host_gated")
+            or self.overlap in ("colwin", "both")
+            or (self.overlap == "rowseg" and self.seg_split not in ("u1", "u2"))
+        ):
+            bad.append(
+                "cmb_waves=8 needs fuse=1, cmb_start=after_barrier, e_unroll >= 2, "
+                "an SDMA xport and at most 2 row segments"
+            )
         if self.cmb_start in ("idle_a", "idle_wg") and self.fuse != 1:
             bad.append(f"{self.cmb_start} needs the fused single launch")
         # epi=inline_seg works at any D: the combine's row segments are whole

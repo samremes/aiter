@@ -113,6 +113,9 @@ V_PERF = [
     {"e_unroll": 3, "prio": "b", "tail": "split2", "p_dtype": "fp8_1x32"},
     {"prio": "bmma", "tail": "split2", "cmb_start": "idle_wg", "overlap": "none"},
     {"prio": "bmma_merge", "tail": "split2", "e_unroll": 2, "epi_rows": 4},
+    {"cmb_waves": 8, "e_unroll": 3, "prio": "b", "p_dtype": "fp8_1x32"},
+    {"cmb_waves": 8, "e_unroll": 2, "overlap": "none", "epi_out": "mxfp4"},
+    {"cmb_waves": 8, "e_unroll": 4, "tail": "split2", "prio": "bmma", "gemma": True},
 ]
 SETS = {
     # (shape, T) x variants

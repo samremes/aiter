@@ -518,7 +518,7 @@ _TUNED: dict = {}
 
 
 def _knob_value(name: str, text: str):
-    if name in ("colwin_n", "fuse", "q_per_peer", "epi_rows", "e_unroll"):
+    if name in ("colwin_n", "fuse", "q_per_peer", "epi_rows", "e_unroll", "cmb_waves"):
         return int(text)
     if name == "cmb_ctas":
         return text if text == "all" else int(text)
