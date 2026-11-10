@@ -499,6 +499,18 @@ def main_cases(tp, tokens=(16384,)):
                 ({"p_dtype": "fp8_1x32", "epi_out": "mxfp4"}, None),
                 ({"p_dtype": "fp8_1x32", "fuse": 1, "cmb_start": "idle_wg"}, None),
                 ({"seg_split": "d3"}, k - 4),
+                # CLIMB tuned fuse=1 configs (climb-notes.md).
+                (
+                    {
+                        "p_dtype": "fp8_1x32",
+                        "fuse": 1,
+                        "prio": "b",
+                        "e_unroll": 2,
+                        "cmb_waves": 8,
+                    },
+                    None,
+                ),
+                ({"fuse": 1, "prio": "bmma", "tail": "split2", "e_unroll": 3}, None),
             ):
                 out.append({"data": f"{shape}_{T}", "kn": {**base, **kn}, "stored": st})
     cases = []
