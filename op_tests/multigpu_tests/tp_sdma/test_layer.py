@@ -352,6 +352,7 @@ FACTORS = {
     "gemma": (False, True),
     "fuse": (2, 1),
     "cmb_start": ("after_barrier", "idle_wg", "idle_a"),
+    "epi_rows": (1, 2, 4),
 }
 
 
@@ -379,6 +380,7 @@ def case_knobs(c, tp=8):
             "pub",
             "fuse",
             "cmb_start",
+            "epi_rows",
         )
         if f in c
     }

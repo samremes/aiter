@@ -66,17 +66,28 @@ MODES = {
 }
 
 
+def _mode_knobs(spec):
+    """``k=v,k=v`` knob overrides of one mode (``mode:k=v,...``)."""
+    kv = {}
+    for it in filter(None, spec.split(",")):
+        k, v = it.split("=")
+        kv[k] = int(v) if v.isdigit() else v
+    return kv
+
+
 def arms_for(modes, seg, extra):
-    """``mode`` or ``idle_a@<parts>`` (debug: TP_FUSED_IDLE_PARTS per arm)."""
+    """``mode``, ``mode:k=v,...`` (per-mode knobs, e.g. ``rowseg:epi_rows=4``)
+    or ``idle_a@<parts>`` (debug: TP_FUSED_IDLE_PARTS per arm)."""
     arms = []
     for m in modes:
-        base_m, _, parts = m.partition("@")
-        kn = dict(BASE, **MODES[base_m], **extra)
+        m_kn, _, own = m.partition(":")
+        base_m, _, parts = m_kn.partition("@")
+        kn = dict(BASE, **MODES[base_m], **extra, **_mode_knobs(own))
         if parts:
             kn["_parts"] = parts
         if kn["overlap"] in ("rowseg", "both"):
             kn.setdefault("seg_split", seg)
-        if m.startswith("both"):
+        if base_m.startswith("both"):
             # windows x row segments <= 8: u2 (2048-col windows), d3 (4096).
             kn["seg_split"] = "u2" if kn["colwin_n"] == 2048 else "d3"
         for fuse in (1, 2):

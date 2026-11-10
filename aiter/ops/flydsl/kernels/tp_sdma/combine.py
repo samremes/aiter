@@ -89,6 +89,8 @@ SEG_SPLITS = {
 MXFP4_GROUP = 32
 # Owned blocks reduced per loop iteration (owner_reduce).
 RED_BATCH = 4
+# Most rows per epilogue iteration (CombineCfg.epi_rows); sizes the LDS partials.
+EPI_ROWS_MAX = 4
 
 
 def row_unit(model_dim: int, world: int) -> int:
@@ -139,6 +141,8 @@ class CombineCfg:
     prod_wait: str = "none"
     # idle_a: E(0) skips blocks whose done word holds the call epoch.
     pre_done: bool = False
+    # Rows per epilogue iteration: every row's loads before one joint barrier.
+    epi_rows: int = 1
 
     def __post_init__(self):
         if self.world not in (2, 4, 8):
@@ -186,6 +190,8 @@ class CombineCfg:
                 raise ValueError("pre_done covers row segment 0 without windows")
         if self.pre_done and not 0 <= int(self.e_chunk or 0) <= 6:
             raise ValueError("pre_done packs a chunk's done mask in 6 bits")
+        if self.epi_rows not in (1, 2, 4) or self.epi_rows > EPI_ROWS_MAX:
+            raise ValueError(f"epi_rows must be 1, 2 or 4, got {self.epi_rows}")
         if self.nseg > MAX_SEGS:
             raise ValueError(f"{self.nseg} segments exceed {MAX_SEGS}")
         if self.prod_wait not in ("none", "all", "window"):
@@ -221,6 +227,7 @@ class CombineCfg:
                     ("wb", False),
                 ),
             )
+        kw.setdefault("epi_rows", int(getattr(knobs, "epi_rows", 1)))
         return cls(
             world=int(world),
             model_dim=int(model_dim),
@@ -276,6 +283,7 @@ class CombineCfg:
             + (f"_win{'x'.join(map(str, self.windows))}" if self.windows else "")
             + (f"_pw{self.prod_wait}" if self.prod_wait != "none" else "")
             + ("_pdone" if self.pre_done else "")
+            + (f"_er{self.epi_rows}" if self.epi_rows != 1 else "")
         )
 
 
@@ -327,7 +335,7 @@ def _clamp_records(n):
 
 @fx.struct
 class CombineLds:
-    red: fx.Array[fx.Float32, 2 * WAVES, 16]
+    red: fx.Array[fx.Float32, 2 * WAVES * EPI_ROWS_MAX, 16]
     flag: fx.Array[fx.Int32, 4, 16]
     # Double-buffered INT4 block image for the 16 B flush (codec.stage_int4).
     stage: fx.Array[fx.Int32, 2 * codec.BLOCK_I32, 16]
@@ -1229,83 +1237,132 @@ def _x_pos(cx, r, col, e):
 
 
 @flyc.jit
-def epilogue_row(cx, ep, r, buf):
-    """Row ``r``: x = gathered + residual (fp32), residual_out = bf16(x) in place,
+def epilogue_row(cx, ep, r, buf, live=None):
+    """Rows ``r`` (one row, or a list of ``epi_rows`` rows handled together):
+    x = gathered + residual (fp32), residual_out = bf16(x) in place,
     out = bf16(bf16(x) * rstd * w) (``1 + w`` with gemma), optional MXFP4.
 
-    ``buf`` (0/1) alternates the LDS partials between consecutive rows.
+    Every row's loads are issued before the one joint barrier of the RMS sums,
+    so a WG keeps ``len(r)`` rows of loads in flight. ``live``: per row, a
+    uniform flag; a dead row loads row 0 of the segment's caller (``r`` must
+    be a valid row) and drops its stores. ``buf`` (0/1) alternates the LDS
+    partials between consecutive iterations.
     """
     cfg = cx.cfg
     D = cfg.model_dim
     BB = fx.Int32(cfg.block_bytes)
-    ss = fx.Float32(0.0)
+    rows = r if isinstance(r, (list, tuple)) else [r]
+    nr = len(rows)
+    lives = live if live is not None else [None] * nr
+    # Every load of every row first: on gfx9 vmcnt counts loads and stores
+    # in order, so a residual_out store between two rows' loads would make
+    # each later load wait for that store's round trip.
+    raw = []
+    for q in range_constexpr(nr):
+        rq = rows[q]
+        rr = []
+        for i in range_constexpr(ep.ni):
+            ch = cx.tid + fx.Int32(i * THREADS)
+            valid = ch < fx.Int32(ep.nchunk)
+            if const_expr(lives[q] is not None):
+                valid = valid & lives[q]
+            col = ch * fx.Int32(VEC)
+            e = rq * fx.Int32(D) + col
+            if const_expr(ep.full):
+                e_safe = e
+            else:
+                e_safe = (ch < fx.Int32(ep.nchunk)).select(e, rq * fx.Int32(D))
+            blk, tb = _x_pos(cx, rq, e_safe - rq * fx.Int32(D), e_safe)
+            pkt = codec.load(cfg.wire, cx.me_rs, cx.ag_off, tb, 0, blk * BB)
+            rres = _ld(
+                ep.res,
+                _masked(e * fx.Int32(2), valid),
+                fx.Int32(0),
+                T.vec(4, T.i32),
+            )
+            rr.append((pkt, rres, valid, e, ch))
+        raw.append(rr)
     xbs = []
     valids = []
-    for i in range_constexpr(ep.ni):
-        ch = cx.tid + fx.Int32(i * THREADS)
-        valid = ch < fx.Int32(ep.nchunk)
-        col = ch * fx.Int32(VEC)
-        e = r * fx.Int32(D) + col
-        if const_expr(ep.full):
-            e_safe = e
-        else:
-            e_safe = valid.select(e, r * fx.Int32(D))
-        blk, tb = _x_pos(cx, r, e_safe - r * fx.Int32(D), e_safe)
-        pkt = codec.load(cfg.wire, cx.me_rs, cx.ag_off, tb, 0, blk * BB)
-        res = _bf16x8_f32(
-            _ld(ep.res, _masked(e * fx.Int32(2), valid), fx.Int32(0), T.vec(4, T.i32))
-        )
-        x = codec.decode(cfg.wire, pkt) + res
-        xb = x.to(fx.BFloat16)
-        _st(
-            xb.bitcast(fx.Int32),
-            ep.res_out,
-            _masked(e * fx.Int32(2), valid),
-            fx.Int32(0),
-        )
-        xf = xb.to(fx.Float32)
-        sq = (xf * xf).reduce(ReductionOp.ADD)
-        if const_expr(not ep.full):
-            # Lanes past D read the row's first chunk (e_safe): keep them out
-            # of the sum of squares (D 7168: 128 lanes, rstd was ~6% low).
-            sq = valid.select(sq, fx.Float32(0.0))
-        ss = ss + sq
-        xbs.append(xb)
-        valids.append(valid)
-    for off in range_constexpr(6):
-        ss = ss + ss.shuffle_xor(1 << (5 - off), WAVE)
-    red = cx.red_ptr + fx.Int32(buf) * fx.Int32(WAVES)
-    if cx.lane == fx.Int32(0):
-        fx.ptr_store(ss, red + cx.wave)
-    gpu.barrier()
-    tot = fx.Float32(fx.ptr_load(red))
-    for w in range_constexpr(1, WAVES):
-        tot = tot + fx.Float32(fx.ptr_load(red + fx.Int32(w)))
-    rstd = fmath.rsqrt(tot * fx.Float32(1.0 / D) + fx.Float32(cfg.eps))
-    rv = fx.full(VEC, rstd, fx.Float32)
-    for i in range_constexpr(ep.ni):
-        col = (cx.tid + fx.Int32(i * THREADS)) * fx.Int32(VEC)
-        y = xbs[i].to(fx.Float32) * rv * ep.w[i]
-        yb = y.to(fx.BFloat16)
-        if const_expr(cfg.epi_out == "bf16" or cfg.mx_keep_bf16):
-            e = r * fx.Int32(D) + col
+    sss = []
+    for q in range_constexpr(nr):
+        ss = fx.Float32(0.0)
+        xq = []
+        vq = []
+        for i in range_constexpr(ep.ni):
+            pkt, rres, valid, e, ch = raw[q][i]
+            x = codec.decode(cfg.wire, pkt) + _bf16x8_f32(rres)
+            xb = x.to(fx.BFloat16)
             _st(
-                yb.bitcast(fx.Int32),
-                ep.out,
-                _masked(e * fx.Int32(2), valids[i]),
+                xb.bitcast(fx.Int32),
+                ep.res_out,
+                _masked(e * fx.Int32(2), valid),
                 fx.Int32(0),
             )
-        if const_expr(cfg.epi_out == "mxfp4"):
-            _store_mxfp4(cx, ep, r, col, valids[i], yb)
+            xf = xb.to(fx.Float32)
+            sq = (xf * xf).reduce(ReductionOp.ADD)
+            if const_expr(not ep.full):
+                # Lanes past D read the row's first chunk (e_safe): keep them
+                # out of the sum of squares (D 7168: 128 lanes, rstd was ~6% low).
+                sq = (ch < fx.Int32(ep.nchunk)).select(sq, fx.Float32(0.0))
+            ss = ss + sq
+            xq.append(xb)
+            vq.append(valid)
+        for off in range_constexpr(6):
+            ss = ss + ss.shuffle_xor(1 << (5 - off), WAVE)
+        sss.append(ss)
+        xbs.append(xq)
+        valids.append(vq)
+    red = cx.red_ptr + fx.Int32(buf) * fx.Int32(WAVES * EPI_ROWS_MAX)
+    if cx.lane == fx.Int32(0):
+        for q in range_constexpr(nr):
+            fx.ptr_store(sss[q], red + fx.Int32(q * WAVES) + cx.wave)
+    gpu.barrier()
+    for q in range_constexpr(nr):
+        rq = rows[q]
+        tot = fx.Float32(fx.ptr_load(red + fx.Int32(q * WAVES)))
+        for w in range_constexpr(1, WAVES):
+            tot = tot + fx.Float32(fx.ptr_load(red + fx.Int32(q * WAVES + w)))
+        rstd = fmath.rsqrt(tot * fx.Float32(1.0 / D) + fx.Float32(cfg.eps))
+        rv = fx.full(VEC, rstd, fx.Float32)
+        for i in range_constexpr(ep.ni):
+            col = (cx.tid + fx.Int32(i * THREADS)) * fx.Int32(VEC)
+            y = xbs[q][i].to(fx.Float32) * rv * ep.w[i]
+            yb = y.to(fx.BFloat16)
+            if const_expr(cfg.epi_out == "bf16" or cfg.mx_keep_bf16):
+                e = rq * fx.Int32(D) + col
+                _st(
+                    yb.bitcast(fx.Int32),
+                    ep.out,
+                    _masked(e * fx.Int32(2), valids[q][i]),
+                    fx.Int32(0),
+                )
+            if const_expr(cfg.epi_out == "mxfp4"):
+                _store_mxfp4(cx, ep, rq, col, valids[q][i], yb)
 
 
 @flyc.jit
 def epilogue_rows(cx, ep, r0, r1):
-    """Rows ``[r0, min(r1, rows))`` grid-strided over the combine WGs."""
+    """Rows ``[r0, min(r1, rows))`` grid-strided over the combine WGs, in
+    groups of ``epi_rows`` consecutive rows per WG."""
     r1 = (r1 > cx.rows).select(cx.rows, r1)
-    for r in range(r0 + cx.cid, r1, cx.ncmb):
-        buf = ((r - r0) // cx.ncmb) & fx.Int32(1)
-        epilogue_row(cx, ep, r, buf)
+    n = cx.cfg.epi_rows
+    if const_expr(n == 1):
+        for r in range(r0 + cx.cid, r1, cx.ncmb):
+            buf = ((r - r0) // cx.ncmb) & fx.Int32(1)
+            epilogue_row(cx, ep, r, buf)
+    else:
+        step = cx.ncmb * fx.Int32(n)
+        for r in range(r0 + cx.cid * fx.Int32(n), r1, step):
+            buf = ((r - r0) // step) & fx.Int32(1)
+            rows = []
+            lives = []
+            for q in range_constexpr(n):
+                rq = r + fx.Int32(q)
+                ok = rq < r1
+                rows.append(ok.select(rq, r))
+                lives.append(ok)
+            epilogue_row(cx, ep, rows, buf, lives)
 
 
 @flyc.jit
@@ -1431,8 +1488,12 @@ def run_combine(cx):
 # standalone kernel (fuse=2)
 
 
-def make_combine_kernel(cfg: CombineCfg, grid: int):
+def make_combine_kernel(cfg: CombineCfg, grid: int, waves_per_eu: int = 0):
     """Standalone persistent combine (``fuse=2``): ``grid`` WGs, all resident.
+
+    ``waves_per_eu`` > 0 caps the registers so that many 4-wave WGs fit a CU
+    (``rocdl.waves_per_eu``; e.g. 2 for two WGs per CU: ``epi_rows=4``
+    otherwise takes 272 registers and fits one).
 
     Launch args (``launch(...)``): ``rank, rows, inbox_bytes, p, o, s8, sc,
     residual, residual_out, weight, out, xq, xs, peer_tab, send, ctrl, err,
@@ -1445,6 +1506,7 @@ def make_combine_kernel(cfg: CombineCfg, grid: int):
             f"cmb_ctas={cfg.cmb_ctas} needs grid={cfg.cmb_ctas}, got {grid}"
         )
     GRID = int(grid)
+    VALUE_ATTRS = {"rocdl.waves_per_eu": int(waves_per_eu)} if waves_per_eu > 0 else {}
 
     @flyc.kernel(known_block_size=[THREADS, 1, 1])
     def tp_combine(
@@ -1546,9 +1608,12 @@ def make_combine_kernel(cfg: CombineCfg, grid: int):
             epoch_ptr,
             xh_ptr,
             trace_ptr,
+            value_attrs=VALUE_ATTRS,
         ).launch(grid=(GRID, 1, 1), block=(THREADS, 1, 1), stream=stream)
 
-    name = f"tp_combine_g{GRID}_{cfg.name()}"
+    name = f"tp_combine_g{GRID}_{cfg.name()}" + (
+        f"_wpe{waves_per_eu}" if waves_per_eu > 0 else ""
+    )
     if hasattr(tp_combine, "func"):
         tp_combine.func.__name__ = name
     launch_tp_combine.func.__name__ = f"launch_{name}"

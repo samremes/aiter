@@ -73,6 +73,11 @@ WIRE = ("int4", "bf16")
 # out, or one release a tile (a drain + L2 writeback each: +9% kernel time at
 # ds_16k stored 8, measured 2026-11-10).
 PUB = ("wg", "tile")
+# Rows per epilogue iteration of a combine WG (appended by FUSED-PERF): the
+# loads of every row are issued before one joint RMS barrier, so a WG keeps
+# several rows of AG-inbox / residual loads in flight. The fused kernel runs
+# the combine at one 4-wave WG per CU, where the one-row loop is latency-bound.
+EPI_ROWS = (1, 2, 4)
 
 _CHOICES = {
     "prod": PROD,
@@ -94,6 +99,7 @@ _CHOICES = {
     "epi_out": EPI_OUT,
     "wire": WIRE,
     "pub": PUB,
+    "epi_rows": EPI_ROWS,
 }
 
 _ABBR = {
@@ -116,6 +122,7 @@ _ABBR = {
     "epi_out": "eo",
     "wire": "wi",
     "pub": "pb",
+    "epi_rows": "er",
 }
 
 
@@ -142,6 +149,7 @@ class TpMoeKnobs:
     epi_out: str = "bf16"
     wire: str = "int4"
     pub: str = "wg"
+    epi_rows: int = 1
 
     def __post_init__(self):
         for f in fields(self):

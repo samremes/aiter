@@ -40,7 +40,12 @@ from ..kernels.fmoe_mxfp4.config import LDS_BYTES, FmoeCfg
 from ..kernels.kernels_common import set_slp_vectorize_once_used
 from ..kernels.tensor_shim import _run_compiled
 from ..kernels.tp_sdma import codec
-from ..kernels.tp_sdma.combine import CombineCfg, mxfp4_scale_shape
+from ..kernels.tp_sdma.combine import (
+    EPI_ROWS_MAX,
+    WAVES,
+    CombineCfg,
+    mxfp4_scale_shape,
+)
 from ..kernels.tp_sdma.fused_tp import make_fused_kernel
 from .knobs import TpMoeKnobs
 from .types import TpMoeCall, TpMoeOut
@@ -186,7 +191,9 @@ def check_residency(fcfg: FmoeCfg, device) -> None:
     cus = torch.cuda.get_device_properties(device).multi_processor_count
     if fcfg.grid > cus:
         raise ValueError(f"fused grid {fcfg.grid} exceeds {cus} CUs")
-    lds = fcfg.lm["end"] + 4 * 8 * 4 + 4 * 4 + 2 * codec.BLOCK_I32 * 4
+    lds = (
+        fcfg.lm["end"] + 2 * WAVES * EPI_ROWS_MAX * 4 + 8 * 4 + 2 * codec.BLOCK_I32 * 4
+    )
     if lds > LDS_BYTES:
         raise ValueError(f"fused LDS {lds} B exceeds {LDS_BYTES}")
 

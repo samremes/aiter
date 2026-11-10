@@ -635,6 +635,7 @@ FACTORS = {
     "src": ("P", "P+O", "P8", "O32", "k1"),
     "D": (8192, 7168),
     "gemma": (False, True),
+    "epi_rows": (1, 2, 4),
 }
 
 
@@ -796,6 +797,8 @@ def build_cases(tp, tokens, seed=0, extra=MAIN, xports=None, q_per_peer=1):
             "epi_out": c["epi_out"],
             "wire": c["wire"],
         }
+        if c.get("epi_rows", 1) != 1:
+            knobs["epi_rows"] = c["epi_rows"]
         if src == "P8":
             knobs["p_dtype"] = "fp8_1x32"
         if src == "O32":

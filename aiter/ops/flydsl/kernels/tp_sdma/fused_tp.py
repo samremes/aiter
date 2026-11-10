@@ -61,6 +61,9 @@ STATE_SLOT = 4
 # pre-encoded by the last-round gate/up waves, [51] by early WGs, [52] A-path
 # intervals with PRE complete, [53] early-WG blocks claimed (ready or not).
 CTRL_DBG = 50
+# Debug trace slot (``CombineCfg.trace``): the WG's start clock (slot 0 of the
+# combine trace is then this WG's producer end).
+TRACE_WG_START = 58
 
 
 def _dbg(cx, word):
@@ -333,7 +336,7 @@ def make_fused_kernel(
     @fx.struct
     class Arena:
         data: fx.Array[Int8, ARENA, 16]
-        red: fx.Array[fx.Float32, 2 * cmb.WAVES, 16]
+        red: fx.Array[fx.Float32, 2 * cmb.WAVES * cmb.EPI_ROWS_MAX, 16]
         flag: fx.Array[Int32, 8, 16]
         stage: fx.Array[Int32, 2 * codec.BLOCK_I32, 16]
 
@@ -471,9 +474,26 @@ def make_fused_kernel(
             pre_n=pre_n,
         )
         r = setup(fcfg, a, Arena)
+        _trace_start(r, k)
         _producer(r, k)
         if r.wave < 4:
             _combine(r, k)
+
+    @flyc.jit
+    def _trace_start(r, k):
+        """Debug (``ccfg.trace``): WG start clock in trace slot TRACE_WG_START."""
+        if const_expr(ccfg.trace):  # noqa: SIM102 (trace-time, then runtime)
+            if r.tid == fx.Int32(0):
+                addr = k.trace + fx.Int64(
+                    (r.bid * fx.Int32(cmb.TRACE_SLOTS) + fx.Int32(TRACE_WG_START))
+                    * fx.Int32(8)
+                )
+                fx.generic_store(
+                    fx.inttoptr(
+                        fx.PointerType.get(T.i64, fx.AddressSpace.Global, 8), addr
+                    ),
+                    xp.now(),
+                )
 
     def _pre_ns(r, k, epoch):
         return SimpleNamespace(
