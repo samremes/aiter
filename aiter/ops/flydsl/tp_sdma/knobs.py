@@ -163,8 +163,8 @@ class TpMoeKnobs:
             bad.append("column windows need our producer")
         if self.cmb_start == "idle_a" and self.fuse != 1:
             bad.append("idle_a needs the fused single launch")
-        if self.epi == "inline_seg" and model_dim % 2048:
-            bad.append("inline_seg needs whole rows per codec atom (D % 2048 == 0)")
+        # epi=inline_seg works at any D: the combine's row segments are whole
+        # rows and whole codec blocks per owner (combine.row_unit).
         if self.xport in ("cu_push", "cu_direct") and (
             self.q_per_peer != 1 or self.prepost != "off"
         ):
@@ -184,7 +184,9 @@ class TpMoeKnobs:
                 "(xport-notes.md)"
             )
         if self.xport == "host_gated" and self.q_per_peer != 1:
-            bad.append("host_gated copies run on ROCr's engines; q_per_peer does not apply")
+            bad.append(
+                "host_gated copies run on ROCr's engines; q_per_peer does not apply"
+            )
         if self.pub != "wg" and self.prod != "ours":
             bad.append("pub applies to our producer only")
         if bad:
