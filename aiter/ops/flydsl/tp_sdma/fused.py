@@ -208,15 +208,22 @@ def _ptr(t) -> int:
     return 0 if t is None else int(t.data_ptr())
 
 
-def _front_end(call: TpMoeCall, experts: int):
-    """moe_sorting (block 64; zeroes the [T, D] O buffer) + the X MXFP4 quant
-    with the sorted scale shuffle, as ``fused_moe`` runs them."""
+def _front_end(call: TpMoeCall, experts: int, zero_o: bool):
+    """moe_sorting (block 64) + the X MXFP4 quant with the sorted scale shuffle,
+    as ``fused_moe`` runs them. ``zero_o``: allocate and zero the [T, D] O buffer
+    (only the int16 accumulator and the hybrid's atomic slots read it)."""
     from aiter import dtypes
     from aiter.fused_moe import moe_sorting
     from aiter.ops.quant import fused_dynamic_mxfp4_quant_moe_sort
 
     sti, sw, sei, nvi, o = moe_sorting(
-        call.topk_ids, call.topk_weights, experts, call.model_dim, dtypes.bf16, ROWS
+        call.topk_ids,
+        call.topk_weights,
+        experts,
+        call.model_dim,
+        dtypes.bf16,
+        ROWS,
+        accumulate=zero_o,
     )
     xq, xs = fused_dynamic_mxfp4_quant_moe_sort(
         call.x,
@@ -293,9 +300,11 @@ def tp_moe_fused(call: TpMoeCall, knobs: TpMoeKnobs, ctx, *, trace=None) -> TpMo
         start, parts = "idle_a", parts.replace("a", "")
     launch = get_fused_launch(fcfg, ccfg, start, counts, parts)
 
-    sti, sw, sei, nvi, o, xq, xs = _front_end(call, E)
     kind = fcfg.out
     stored_n = fcfg.stored
+    sti, sw, sei, nvi, o, xq, xs = _front_end(
+        call, E, zero_o=kind == "int16_atomic" or stored_n < k
+    )
     aux = hws = _semaphore(dev)
     partial = o
     if stored_n:

@@ -287,7 +287,7 @@ def int16_scales(m, x, k):
     from aiter.ops.flydsl.tp_sdma.fused import _front_end
 
     call = call_of(m, x, x, x[0], False)
-    sti, sw, sei, nvi, o, xq, xs = _front_end(call, m["E"])
+    sti, sw, sei, nvi, o, xq, xs = _front_end(call, m["E"], zero_o=False)
     res = fmoe_mxfp4_g1u1_flydsl(
         o,
         xq,

@@ -286,7 +286,7 @@ class TpMoeContext:
         self.cmb.close()
 
 
-def _sort_quant_ours(call: TpMoeCall, experts: int):
+def _sort_quant_ours(call: TpMoeCall, experts: int, zero_o: bool):
     from aiter import dtypes
     from aiter.fused_moe import moe_sorting
     from aiter.ops.quant import fused_dynamic_mxfp4_quant_moe_sort
@@ -298,6 +298,7 @@ def _sort_quant_ours(call: TpMoeCall, experts: int):
         call.model_dim,
         dtypes.bf16,
         OURS_ROWS,
+        accumulate=zero_o,
     )
     xq, xs = fused_dynamic_mxfp4_quant_moe_sort(
         call.x,
@@ -335,9 +336,12 @@ def produce_ours(call: TpMoeCall, knobs: TpMoeKnobs, stored: int | None = None):
     )
     if knobs.out == "int16_atomic" and call.col_scales is None:
         raise ValueError("out=int16_atomic needs call.col_scales")
-    sti, sw, sei, nvi, moe_buf, xq, xs = _sort_quant_ours(call, E)
-    # moe_sorting zeroes moe_buf ([T, D] bf16): the hybrid's O and, viewed as
-    # int32 [T, D/2], the int16 accumulator.
+    # moe_buf ([T, D] bf16) is zeroed only when the kernel accumulates into it:
+    # the hybrid's atomic slots and, viewed as int32 [T, D/2], the int16
+    # accumulator. With every slot stored it is never read.
+    sti, sw, sei, nvi, moe_buf, xq, xs = _sort_quant_ours(
+        call, E, zero_o=knobs.out == "int16_atomic" or st < k
+    )
     res = fmoe_mxfp4_g1u1_flydsl(
         moe_buf,
         xq,
