@@ -12,6 +12,12 @@ import flydsl.compiler as flyc
 import torch
 from torch import Tensor
 
+from .kernels.fmoe_mxfp4.config import (
+    P2_CTRL_WORDS,
+    P2_MAX_ITEMS,
+    P2_SCRATCH_OFF,
+    colwin_turns,
+)
 from .kernels.fmoe_mxfp4_gfx950 import (
     ROW_TILES,
     WT_BASE,
@@ -137,6 +143,11 @@ def fmoe_mxfp4_g1u1_flydsl(
     reduce: bool = True,
     prio: str = "none",
     tail: str = "none",
+    colwin_cols: str = "",
+    p2: str = "none",
+    p2_steal: str = "static",
+    p2_aux: int = 0,
+    p2_unroll: int = 3,
 ) -> Tensor | TpOutput:
     """``out[t] += sum_k w_k * down(silu(gate(x_t)) * up(x_t))`` for sorted
     ``rows``-row blocks; ``out`` must be zeroed by the caller.
@@ -182,6 +193,10 @@ def fmoe_mxfp4_g1u1_flydsl(
     ``tail`` (ws 2, no colwin): "split2" runs a last round that fills at most
     half the grid as half-tiles on two workgroups each (``TAILS``); the TP
     release target ``ctrl[8]`` then counts the halves.
+    ``colwin_cols`` ("3584x2560x1024"), ``p2``, ``p2_steal``, ``p2_aux``,
+    ``p2_unroll``: the decoupled Phase-2 knockouts of design doc 11 (KO-1 /
+    KO-2), see ``kernels/fmoe_mxfp4/phase2.py``; ``ctrl`` then needs
+    ``P2_CTRL_WORDS`` words.
     """
     tokens = x_q.shape[0]
     model_dim = x_q.shape[1] * 2
@@ -226,6 +241,11 @@ def fmoe_mxfp4_g1u1_flydsl(
         pub,
         prio,
         tail,
+        colwin_cols,
+        p2,
+        p2_steal,
+        p2_aux,
+        p2_unroll,
     )
     dev = x_q.device
     p8 = s8 = o32 = None
@@ -249,9 +269,18 @@ def fmoe_mxfp4_g1u1_flydsl(
     if overlap == "colwin":
         n_items = -(-sorted_ids.numel() // rows)
         h_tile = slices * (COLS // 256) * rows * 128 + h_kq(COLS, slices) * rows * 16
-        hws = _scratch("hws", dev, n_items * h_tile, torch.uint8)
+        n_hws = n_items * h_tile
+        if p2 != "none":
+            from .kernels.fmoe_mxfp4.phase2 import p2_scratch_bytes
+
+            assert n_hws <= P2_SCRATCH_OFF and n_items <= P2_MAX_ITEMS
+            wins = colwin_turns(model_dim, turn_n, colwin_n, colwin_cols)
+            n_hws = P2_SCRATCH_OFF + p2_scratch_bytes(
+                model_dim, topk, turn_n, wins, tokens
+            )
+        hws = _scratch("hws", dev, n_hws, torch.uint8)
     if tp and ctrl is None:
-        ctrl = _scratch("ctrl", dev, 64, torch.int32)
+        ctrl = _scratch("ctrl", dev, P2_CTRL_WORDS if p2 != "none" else 64, torch.int32)
         ctrl.zero_()
     if not tp:
         ctrl = _semaphore(dev)
@@ -279,6 +308,11 @@ def fmoe_mxfp4_g1u1_flydsl(
         pub,
         prio,
         tail,
+        colwin_cols,
+        p2,
+        p2_steal,
+        p2_aux,
+        p2_unroll,
     )
     tensors = (
         out,
@@ -322,8 +356,10 @@ def fmoe_mxfp4_g1u1_flydsl(
     return out
 
 
-def colwin_windows(model_dim: int, colwin_n: int) -> int:
+def colwin_windows(model_dim: int, colwin_n: int, colwin_cols: str = "") -> int:
     """Column windows (ctrl[1 + w] counters) of ``overlap`` colwin."""
+    if colwin_cols:
+        return len(colwin_cols.split("x"))
     return -(-model_dim // colwin_n)
 
 

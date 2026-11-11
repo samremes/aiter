@@ -34,7 +34,37 @@ SAUX = int(os.environ.get("FMOE_SAUX", "0"))  # partial-store cache-policy bits
 # an e8m0 scale per 32 columns; packed int16 pairs added into a u32 O32.
 OUTS = ("bf16", "fp8_1x32", "int16_atomic")
 OVERLAPS = ("none", "colwin")
-COLWIN_MODES = ("pp_first", "two_phase")
+COLWIN_MODES = ("pp_first", "two_phase", "pp_paced")
+# Phase-2 role modes of the windowed schedules (KO-1/KO-2 of
+# docs/quilt-fmoe-cursor/11-fused-gemm-comm-overlap-design.md section 5):
+# "none" the ws=2 windowed down (waves 0-3 load h); "dec" decoupled roles
+# with 4-wave LDS barriers: waves 4-7 load h and run down of windows 1..,
+# waves 0-3 run the combine's E (top-k sum + INT4 encode into a local
+# scratch) of windows 0..W-2 and then R (reduce + requant) of the same
+# windows; "donly" the down role alone (waves 0-3 idle); "eonly" the E/R role
+# alone (waves 4-7 publish windows 1.. without running down: P of those
+# windows is stale).
+P2_MODES = ("none", "dec", "donly", "eonly")
+# Phase-2 down tile walk: "static" every workgroup its own tiles, window
+# outer; "xcd_dyn" tiles claimed one at a time from per-(window, XCD)
+# atomic cursors over contiguous (expert-major) eighths of the tile range,
+# then from the other XCDs' ranges in ring order; the next tile is claimed and
+# its h prefetched a whole tile ahead (two tiles held a WG). "xcd_dyn1": the
+# next tile is claimed at a tile's start and resolved after its first two
+# turns, where its h prefetch starts (one tile held a WG).
+P2_STEALS = ("static", "xcd_dyn", "xcd_dyn1")
+# The decoupled roles' E/R scratch sits this far into the h workspace.
+P2_SCRATCH_OFF = 1 << 26
+# ctrl[] cursors of xcd_dyn: (window w, XCD x) at P2_CUR + 32 (8 (w - 1) + x);
+# then one h-ready flag a work item (xcd_dyn*: a WG may take a tile whose h
+# another WG wrote in Phase 1).
+P2_CUR = 64
+P2_HRDY = P2_CUR + 32 * 8 * 6  # windows 1..6
+P2_MAX_ITEMS = 4096
+P2_CTRL_WORDS = P2_HRDY + P2_MAX_ITEMS
+# Buffer cache policy sc0 | sc1: system coherent (write-through stores, loads
+# past L2), for data read across XCDs without an L2 writeback / invalidate.
+AUX_SYS = 1 | 16
 # TP publish granularity: "wg" one release a workgroup when its last tile (of
 # a window, under colwin) is out, adding its tile count; "tile" one release a
 # tile (a drain and an L2 writeback each, +9% at DeepSeek 16k with stored 8).
@@ -60,9 +90,12 @@ CTRL_OVF = 15  # int16 contributions past the headroom (possible overflow)
 MAX_WINDOWS = 7  # ctrl[1..7]
 # KO=wtrace clocks a workgroup (100 MHz), at sem[WT_BASE + bid * WT_WORDS + k]:
 # k 0 the start, 1 the end of the gate/up phase (colwin), 2 + w the last
-# publish of window w, 15 the end.
+# publish of window w, 15 the end. Phase-2 roles (``p2``, W <= 7): 9 E of
+# window 0 starts (after its wait), 13 E of window 1 starts, 14 E of window 0
+# ends, 10 the last E ends, 11 the E/R role ends, 12 the down role ends.
 WT_BASE = 16 + 4096 * 64
 WT_WORDS = 16
+WT_E0, WT_E_END, WT_COMM_END, WT_DOWN_END, WT_E1, WT_E0_END = 9, 10, 11, 12, 13, 14
 
 
 def h_kq(cols, slices):
@@ -149,8 +182,16 @@ def step_plan(ring, last):
     return plan
 
 
-def colwin_turns(model_dim, turn_n, colwin_n):
-    """Down turns of each column window (the last one may be shorter)."""
+def parse_cols(colwin_cols):
+    """``colwin_cols`` "3584x2560x1024" -> (3584, 2560, 1024); "" -> ()."""
+    return tuple(int(c) for c in colwin_cols.split("x")) if colwin_cols else ()
+
+
+def colwin_turns(model_dim, turn_n, colwin_n, colwin_cols=""):
+    """Down turns of each column window (the last one may be shorter);
+    ``colwin_cols`` gives every window's columns explicitly."""
+    if colwin_cols:
+        return [c // turn_n for c in parse_cols(colwin_cols)]
     per = colwin_n // turn_n
     n = model_dim // turn_n
     return [min(per, n - w * per) for w in range((n + per - 1) // per)]
@@ -176,6 +217,11 @@ def check_config(
     pub="wg",
     prio="none",
     tail="none",
+    colwin_cols="",
+    p2="none",
+    p2_steal="static",
+    p2_aux=0,
+    p2_unroll=3,
 ):
     if rows not in ROW_TILES or turn_n not in TURNS or ring not in RINGS:
         raise ValueError(f"rows {rows}, turn {turn_n}, ring {ring}: unsupported")
@@ -229,11 +275,43 @@ def check_config(
             raise ValueError("colwin keeps a tile's whole h: slices * 256 == I")
         if colwin_n % turn_n or colwin_n < turn_n:
             raise ValueError(f"colwin_n {colwin_n} is not a multiple of {turn_n}")
-        wins = colwin_turns(model_dim, turn_n, colwin_n)
+        wins = colwin_turns(model_dim, turn_n, colwin_n, colwin_cols)
         if len(wins) > MAX_WINDOWS or any(
             n % down_group(slices, dn_depth) for n in wins
         ):
             raise ValueError(f"colwin_n {colwin_n}: windows {wins} do not fit")
+        if colwin_cols and (
+            sum(parse_cols(colwin_cols)) != model_dim
+            or any(
+                c % turn_n or c > parse_cols(colwin_cols)[0]
+                for c in parse_cols(colwin_cols)
+            )
+        ):
+            raise ValueError(f"colwin_cols {colwin_cols} do not tile {model_dim}")
+        if colwin_mode == "pp_paced" and (
+            wins[0] != model_dim // STEP_K or slices != 1
+        ):
+            # One down turn of window 0 a gate/up step (pp_a = pp_b = 1).
+            raise ValueError(
+                f"pp_paced: window 0 is {wins[0]} turns, the steps {model_dim // STEP_K}"
+            )
+        if colwin_cols and colwin_mode != "pp_first" and colwin_mode != "pp_paced":
+            raise ValueError("colwin_cols: window 0 runs under the ping-pong")
+    if p2 not in P2_MODES or p2_steal not in P2_STEALS:
+        raise ValueError(f"p2 {p2!r} / p2_steal {p2_steal!r}")
+    if p2 != "none":
+        if overlap != "colwin" or colwin_mode not in ("pp_first", "pp_paced"):
+            raise ValueError("p2 roles follow a pp_first / pp_paced window 0")
+        if out != "fp8_1x32" or pub != "wg" or prio == "b":
+            raise ValueError("p2 roles: fp8 partials, pub wg, prio none / bmma")
+        if not 2 <= len(colwin_turns(model_dim, turn_n, colwin_n, colwin_cols)) <= 7:
+            raise ValueError("p2 roles need 2..7 windows")
+        if p2_aux not in (0, 2) or p2_unroll not in (2, 3, 4):
+            raise ValueError(f"p2_aux {p2_aux} / p2_unroll {p2_unroll}")
+    elif p2_steal != "static" or p2_aux or p2_unroll != 3:
+        raise ValueError("p2_steal / p2_aux / p2_unroll go with p2 roles")
+    elif colwin_mode == "pp_paced" or colwin_cols:
+        raise ValueError("pp_paced / colwin_cols run with p2 roles")
 
 
 @dataclass(frozen=True)
@@ -264,6 +342,11 @@ class FmoeCfg:
     pub: str = "wg"
     prio: str = "none"
     tail: str = "none"
+    colwin_cols: str = ""
+    p2: str = "none"
+    p2_steal: str = "static"
+    p2_aux: int = 0
+    p2_unroll: int = 3
 
     def __post_init__(self):
         check_config(
@@ -286,12 +369,17 @@ class FmoeCfg:
             self.pub,
             self.prio,
             self.tail,
+            self.colwin_cols,
+            self.p2,
+            self.p2_steal,
+            self.p2_aux,
+            self.p2_unroll,
         )
         assert self.occ in (1, 2) and self.lm["end"] * self.occ <= LDS_BYTES
         assert self.ws in (0, 1, 2) and not (self.ws and self.occ > 1), "8 waves"
         assert self.grid % 16 == 0 and self.grid % self.ps_deno == 0
         assert not self.pp or self.slices * self.n_steps * self.pp_a == (
-            self.n_turns * self.pp_b
+            (self.windows[0] if self.paced else self.n_turns) * self.pp_b
         )
 
     @property
@@ -342,18 +430,29 @@ class FmoeCfg:
         return self.D // self.TURN_N
 
     @property
+    def paced(self):
+        """colwin pp_paced: one window-0 down turn a gate/up step."""
+        return self.overlap == "colwin" and self.colwin_mode == "pp_paced"
+
+    @property
     def pp_a(self):
         """ws 2: barriers a gate/up step."""
+        if self.paced:
+            return 1
         return pp_rates(self.slices, self.TURN_N)[0] if self.pp else 1
 
     @property
     def pp_b(self):
         """ws 2: barriers a down turn."""
+        if self.paced:
+            return 1
         return pp_rates(self.slices, self.TURN_N)[1] if self.pp else 1
 
     @property
     def n_pp(self):
         """ws 2: barriers a round, both roles (+1: the h handoff)."""
+        if self.paced:
+            return self.n_steps * self.pp_a + 1
         return self.n_turns * self.pp_b + 1
 
     @property
@@ -422,7 +521,7 @@ class FmoeCfg:
         """Down turns per column window (one window of all turns without colwin)."""
         if not self.colwin:
             return [self.n_turns]
-        return colwin_turns(self.D, self.TURN_N, self.colwin_n)
+        return colwin_turns(self.D, self.TURN_N, self.colwin_n, self.colwin_cols)
 
     @property
     def h_tile_bytes(self):
@@ -451,4 +550,11 @@ class FmoeCfg:
             name += f"_tp_k{self.topk}_{self.out.replace('_', '')}_pub{self.pub}"
             if self.colwin:
                 name += f"_cw{self.colwin_n}{self.colwin_mode.replace('_', '')}"
+                if self.colwin_cols:
+                    name += f"_cc{self.colwin_cols}"
+            if self.p2 != "none":
+                name += (
+                    f"_p2{self.p2}_{self.p2_steal.replace('_', '')}"
+                    f"_ax{self.p2_aux}_u{self.p2_unroll}"
+                )
         return name

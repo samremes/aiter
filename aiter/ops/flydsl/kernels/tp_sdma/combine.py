@@ -400,6 +400,7 @@ def combine_setup(
     xs_ptr=0,
     trace_ptr=0,
     done_ptr=0,
+    bar=None,
 ):
     """Build the namespace every stage helper takes.
 
@@ -408,9 +409,15 @@ def combine_setup(
     ``inbox_bytes``: bytes of one inbox parity (from the context). ``lds``: a
     ``CombineLds`` view. Pointers are i64 device addresses (0 if unused).
     Reads the call epoch; every WG must call this before ``finish``.
+    ``bar``: the WG join every stage helper uses (default ``gpu.barrier``);
+    a kernel running the stages on a subset of its waves passes a barrier of
+    those waves only.
     """
     W = cfg.world
     cx = SimpleNamespace(cfg=cfg)
+    cx.bar = gpu.barrier if bar is None else bar
+    # Cache-policy bits of the E stage's partial loads (ksum_issue).
+    cx.p_aux = 0
     # ``tid_full``: thread in the WG; ``tid`` / ``wave``: thread / wave in
     # this 4-wave group (``half``), which blocks are indexed by; ``lead``: the
     # one thread of the WG that claims, publishes and waits.
@@ -595,7 +602,7 @@ def wg_publish(cx, idx):
     # store is in memory: no L2 write-back (buffer_wbl2) is needed before an
     # engine reads them. A wbl2 per wave costs ~2x the E-stage time.
     rocdl.s_waitcnt(vmcnt=0)
-    gpu.barrier()
+    cx.bar()
     if cx.lead:
         old = fx.Int32(
             fx.atomic_add(
@@ -607,7 +614,7 @@ def wg_publish(cx, idx):
         )
         last = (old == cx.ncmb - fx.Int32(1)).select(fx.Int32(1), fx.Int32(0))
         fx.ptr_store(last, cx.flag_ptr)
-    gpu.barrier()
+    cx.bar()
     is_last = fx.Int32(fx.ptr_load(cx.flag_ptr))
     xp.fence_acq_agent()
     return is_last
@@ -628,7 +635,7 @@ def wait_inputs(cx, ctr_idx, phase, s, err_code):
             cx.err,
             err_code,
         )
-    gpu.barrier()
+    cx.bar()
     xp.fence_acq_sys()
 
 
@@ -645,7 +652,7 @@ def wait_producer(cx, word=CTRL_PROD_DONE):
             rocdl.s_sleep(1)
             tgt = xp.ld_agent(ctrl_addr(cx, CTRL_PROD_TARGET))
         xp.wait_counter(ctrl_addr(cx, word), tgt, cx.cfg.budget, cx.err, ERR_CTR)
-    gpu.barrier()
+    cx.bar()
     xp.fence_acq_agent()
 
 
@@ -721,9 +728,12 @@ def ksum_issue(cx, b, live=None, g=None):
         v2 = T.vec(2, T.i32)
         pvo = dr * fx.Int32(k * D) + c
         svo = dr * fx.Int32(k * (D // 32)) + (c >> fx.Int32(5))
-        raws = [fx.Vector(_ld(prs, pvo, fx.Int32(j * D), v2)) for j in range(k)]
+        pa = cx.p_aux
+        raws = [fx.Vector(_ld(prs, pvo, fx.Int32(j * D), v2, aux=pa)) for j in range(k)]
         sbs = [
-            fx.Int32(arith.extui(T.i32, _ld(srs, svo, fx.Int32(j * (D // 32)), T.i8)))
+            fx.Int32(
+                arith.extui(T.i32, _ld(srs, svo, fx.Int32(j * (D // 32)), T.i8, aux=pa))
+            )
             for j in range(k)
         ]
         return raws + sbs
@@ -789,7 +799,7 @@ def emit_block(cx, pkt, dsts, buf, valid=None):
     if cfg.wire == "int4":
         sp = cx.stage_ptr + fx.Int32(buf) * fx.Int32(codec.BLOCK_I32)
         codec.stage_int4(pkt, sp, cx.tid)
-        gpu.barrier()
+        cx.bar()
         codec.flush_int4(sp, dsts, cx.tid, valid)
     else:
         for rs, soff, aux in dsts:
@@ -856,7 +866,7 @@ def _bcast(cx, v, slot):
     p = cx.flag_ptr + fx.Int32(1) + fx.Int32(slot)
     if cx.lead:
         fx.ptr_store(fx.Int32(v), p)
-    gpu.barrier()
+    cx.bar()
     return fx.Int32(fx.ptr_load(p))
 
 
@@ -1450,7 +1460,7 @@ def epilogue_row(cx, ep, r, buf, live=None):
     if cx.lane == fx.Int32(0):
         for q in range_constexpr(nr):
             fx.ptr_store(sss[q], red + fx.Int32(q * WAVES) + cx.wave)
-    gpu.barrier()
+    cx.bar()
     for q in range_constexpr(nr):
         rq = rows[q]
         tot = fx.Float32(fx.ptr_load(red + fx.Int32(q * WAVES)))

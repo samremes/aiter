@@ -334,11 +334,64 @@ TP_CASES = {
         "colwin_mode": "pp_first",
         "pub": "tile",
     },
+    # KO-1 / KO-2 (design doc 11): window 0 paced under the ping-pong, then
+    # decoupled 4-wave roles (down of windows 1.. | E + R of windows 0..W-2
+    # into a scratch); "auto" windows (D/2, D/2 - 1024, 1024).
+    "ko_paced_dec": {
+        "ws": 2,
+        "stored": "k",
+        "p_dtype": "fp8_1x32",
+        "overlap": "colwin",
+        "colwin_mode": "pp_paced",
+        "colwin_cols": "auto",
+        "p2": "dec",
+    },
+    "ko_paced_dec_dyn_aux_bmma": {
+        "ws": 2,
+        "stored": "k",
+        "p_dtype": "fp8_1x32",
+        "overlap": "colwin",
+        "colwin_mode": "pp_paced",
+        "colwin_cols": "auto",
+        "p2": "dec",
+        "p2_steal": "xcd_dyn",
+        "p2_aux": 2,
+        "p2_unroll": 2,
+        "prio": "bmma",
+    },
+    "ko_paced_dec_dyn1": {
+        "ws": 2,
+        "stored": "k",
+        "p_dtype": "fp8_1x32",
+        "overlap": "colwin",
+        "colwin_mode": "pp_paced",
+        "colwin_cols": "auto",
+        "p2": "dec",
+        "p2_steal": "xcd_dyn1",
+    },
+    "ko_first_donly_dyn": {
+        "ws": 2,
+        "stored": "k",
+        "p_dtype": "fp8_1x32",
+        "overlap": "colwin",
+        "colwin_mode": "pp_first",
+        "colwin_cols": "auto",
+        "p2": "donly",
+        "p2_steal": "xcd_dyn",
+    },
 }
 
 
+def auto_cols(model_dim):
+    """KO windows (D/2, D/2 - 1024, 1024): 3584x2560x1024 at D 7168."""
+    h = model_dim // 2
+    return f"{h}x{h - 1024}x1024"
+
+
 def resolve_stored(c, kw):
-    """``stored`` "k" is topk, "k-3" topk - 3."""
+    """``stored`` "k" is topk, "k-3" topk - 3; ``colwin_cols`` "auto"."""
+    if kw.get("colwin_cols") == "auto":
+        kw["colwin_cols"] = auto_cols(c["model_dim"])
     st = kw.get("stored", 0)
     if isinstance(st, str):
         kw["stored"] = c["topk"] - int(st[2:]) if st != "k" else c["topk"]
@@ -390,15 +443,31 @@ def check_ctrl(name, res, kw, sq):
     ok = ctrl[0] == ctrl[8] == n_work
     n_win = 0
     if kw.get("overlap") == "colwin":
-        n_win = colwin_windows(sq[5].shape[1] * 2, kw.get("colwin_n", 2048))
+        n_win = colwin_windows(
+            sq[5].shape[1] * 2, kw.get("colwin_n", 2048), kw.get("colwin_cols", "")
+        )
         ok = ok and all(ctrl[1 + w] == n_work for w in range(n_win))
     if res.o32 is not None:
         ok = ok and ctrl[15] == 0
+    if kw.get("p2", "none") != "none":
+        ok = ok and ctrl[63] == 0  # no E/R wait timed out
     print(
         f"[check] {name} ctrl: tiles {ctrl[0]}/{ctrl[8]} (expect {n_work}), "
         f"windows {ctrl[1:1 + n_win]}, ovf {ctrl[15]} {'ok' if ok else 'FAILED'}"
     )
     return ok
+
+
+def poison_partials():
+    """NaN / junk into the shared partial scratch, so a case cannot pass on
+    partials an earlier case left behind."""
+    from aiter.ops.flydsl import fmoe_mxfp4 as fm
+
+    for buf in fm._PARTIAL.values():
+        buf.fill_(float("nan"))
+    for (name, _), buf in fm._SCRATCH.items():
+        if name == "s8":
+            buf.fill_(0xFE)
 
 
 def run_tp(c, sq, case, **extra):
@@ -408,6 +477,7 @@ def run_tp(c, sq, case, **extra):
     kw.update(extra)
     if kw.get("out_mode") == "int16_atomic" and "col_scales" not in kw:
         kw["col_scales"] = int16_scales(c, sq, kw)
+    poison_partials()
     res = run_kernel(c, sq, **kw)
     return tp_decode(res, kw), res, kw
 

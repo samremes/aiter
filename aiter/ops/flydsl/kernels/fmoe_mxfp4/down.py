@@ -28,13 +28,16 @@ def down_tile(
     n_tw=None,
     pre_handoff=None,
     post_handoff=None,
+    mid_hook=None,
 ):
     """Down and the output of tile ``t`` (``tile_begin``) for the turns
     ``t0 .. t0 + n_tw`` (all by default; ``t0`` may be a runtime Int32 when
     ``n_tw`` is given). Under ws 0 it waits for admission first; under ws 2
     it ends with the barrier matching gate/up's h handoff, with the hooks
     ``pre_handoff`` (after the last merge is issued) and ``post_handoff``
-    (after the barrier) around it. ``it``: the tile's round (KO=trace)."""
+    (after the barrier) around it. ``it``: the tile's round (KO=trace).
+    ``mid_hook`` (partial tiles only): called once after the first group of
+    turns (the phase-2 xcd_dyn1 claim resolution)."""
     slices, ws, pp = cfg.slices, cfg.ws, cfg.pp
     n_t, n_kb, n_kq = cfg.n_t, cfg.n_kb, cfg.n_kq
     n_groups, dn_depth, n_group = cfg.n_groups, cfg.dn_depth, cfg.n_group
@@ -210,6 +213,8 @@ def down_tile(
             merge(fx.Int32(n_turns - 1), 1, 0, 1)
     else:
         down_group_turns(turn_at(0), True)
+        if const_expr(mid_hook is not None):
+            mid_hook()
         for grp in range(1, n_turns // n_group):
             down_group_turns(turn_at(0) + grp * n_group, False)
         if const_expr(ws != 1):

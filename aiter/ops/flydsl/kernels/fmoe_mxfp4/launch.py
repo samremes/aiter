@@ -61,6 +61,11 @@ def launch_fmoe_mxfp4(
     pub: Constexpr[str],
     prio: Constexpr[str] = "none",
     tail: Constexpr[str] = "none",
+    colwin_cols: Constexpr[str] = "",
+    p2: Constexpr[str] = "none",
+    p2_steal: Constexpr[str] = "static",
+    p2_aux: Constexpr[int] = 0,
+    p2_unroll: Constexpr[int] = 3,
 ):
     cfg = FmoeCfg(
         D,
@@ -85,6 +90,11 @@ def launch_fmoe_mxfp4(
         pub,
         prio,
         tail,
+        colwin_cols,
+        p2,
+        p2_steal,
+        p2_aux,
+        p2_unroll,
     )
     threads = cfg.threads
     ARENA = cfg.lm["end"]
