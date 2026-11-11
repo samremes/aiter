@@ -23,7 +23,8 @@ per round, median / p95 / min, paired ratio vs ``stock``). Arms:
   aiter ``fused_moe`` A8W4 -> MORI combine, + add + RMSNorm of the owner's rows.
 
 Sequence-parallel arms (ag_rs, EP) own T / tp rows per rank; their accuracy is
-over all ranks' rows. ``--route skew`` adds a bias to the first E / 8 experts.
+over all ranks' rows. ``--route skew`` adds a bias to the first E / 8 experts;
+``--route perm`` a Zipf-like bias (``--zipf-s``) over randomly permuted experts.
 The accuracy ratio is relRMS(arm out - oracle) / relRMS(stock out - oracle) on
 the timed inputs, for the a4w4 oracle of plan 9.1 (``ratio``) and for an
 oracle with unquantized activations (``ratio_nq``).
@@ -81,15 +82,26 @@ def _env(name, value):
             os.environ[name] = old
 
 
-def make_inputs(shape, T, seed, dev, route):
+def make_inputs(shape, T, seed, dev, route, zipf_s=0.1):
     from aiter.fused_moe import fused_topk
 
     inp = tl.make_inputs(shape, T, seed=seed, device=dev)
-    if route == "skew":
+    if route in ("skew", "perm"):
         E, k, _D = tl.SHAPES[shape]
         gen = torch.Generator(device=dev).manual_seed(4242 + seed)
         score = torch.randn(T, E, generator=gen, device=dev)
-        score[:, : E // 8] += SKEW_BIAS
+        if route == "skew":
+            score[:, : E // 8] += SKEW_BIAS
+        else:
+            # Zipf-like popularity -s * ln(rank + 1) over a random permutation of
+            # the expert ids, so hot experts are scattered across EP ranks.
+            pgen = torch.Generator().manual_seed(7 + seed)
+            perm = torch.randperm(E, generator=pgen).to(dev)
+            bias = torch.empty(E, device=dev)
+            bias[perm] = -zipf_s * torch.log(
+                torch.arange(E, device=dev, dtype=torch.float32) + 1
+            )
+            score += bias
         tw, ids = fused_topk(inp["x"], score.to(torch.bfloat16), k, True)
         inp["topk_weights"], inp["topk_ids"] = tw, ids
     return inp
@@ -270,7 +282,7 @@ def _run_rank(rank, tp, init, cfg):
     t0 = time.time()
     E, k, D = tl.SHAPES[shape]
     wt = tl.make_weights(shape, tp, rank, dev)
-    inp = make_inputs(shape, T, 0, dev, route)
+    inp = make_inputs(shape, T, 0, dev, route, cfg.get("zipf_s", 0.1))
     res, w = inp["residual"], inp["norm_weight"]
     m = T // tp
     own = slice(rank * m, (rank + 1) * m)
@@ -364,10 +376,15 @@ def _run_rank(rank, tp, init, cfg):
                 )
                 closers.append(ctx.close)
                 call = tl.make_call(wt, inp, False, None)
-                fns[a] = lambda kn=kn, ctx=ctx, call=call: tp_moe_layer(
-                    call, kn, ctx, out=out
-                )
-                outs[a] = full_out
+                # fuse=1 returns its own buffers and ignores out=: check the tensor
+                # the layer returns (graph replays rewrite the captured one).
+                held = {}
+
+                def ours_fn(kn=kn, ctx=ctx, call=call, held=held):
+                    held["r"] = tp_moe_layer(call, kn, ctx, out=out)
+
+                fns[a] = ours_fn
+                outs[a] = (lambda held=held: held["r"].out, slice(None))
                 info[a] = {"check": ctx.check_error}
             elif kind == "mm":
                 fns[a], outs[a], info[a] = _mega_tp_arm(
@@ -747,7 +764,13 @@ def main():
     ap.add_argument("--tp", type=int, default=2)
     ap.add_argument("--shape", choices=list(tl.SHAPES), default="ds")
     ap.add_argument("-T", type=int, default=16384)
-    ap.add_argument("--route", choices=("uniform", "skew"), default="uniform")
+    ap.add_argument("--route", choices=("uniform", "skew", "perm"), default="uniform")
+    ap.add_argument(
+        "--zipf-s",
+        type=float,
+        default=0.1,
+        help="perm route: popularity -s*ln(rank+1) over randomly permuted experts",
+    )
     ap.add_argument("--rounds", type=int, default=9)
     ap.add_argument("--iters", type=int, default=5)
     ap.add_argument("--arms", nargs="*", default=["stock", "stock_fp8"])
@@ -762,6 +785,7 @@ def main():
         "iters": args.iters,
         "graph": args.graph,
         "route": args.route,
+        "zipf_s": args.zipf_s,
     }
     t0 = time.time()
     ranks = tl.spawn(args.tp, _run_rank, cfg)
@@ -769,7 +793,8 @@ def main():
     errs = [e for r in ranks for e in r["errors"]]
     mode = "graph" if args.graph else "eager"
     print(f"EP route share per rank: {ranks[0]['share']}")
-    print_rows(f"{args.shape} T{args.T} {args.route}, TP{args.tp}, {mode}", rows)
+    rname = f"perm s={args.zipf_s}" if args.route == "perm" else args.route
+    print_rows(f"{args.shape} T{args.T} {rname}, TP{args.tp}, {mode}", rows)
     for e in errs:
         print("ERROR", e)
     print(f"wall {time.time() - t0:.0f}s")
