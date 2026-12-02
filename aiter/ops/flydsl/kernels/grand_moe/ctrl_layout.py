@@ -184,14 +184,25 @@ def select_bd_windows(
     small_t_fused: bool = False,
     *,
     inter_dim_loc: int | None = None,
+    ep_size: int = 1,
 ) -> tuple[int, int, tuple[int, ...]]:
-    """Select uniform window width BD, window count N_win, and window tuple."""
+    """Select max window width BD, window count N_win, and window tuple."""
     if model_dim not in SUPPORTED_MODEL_DIMS:
         raise ValueError(
             f"Unsupported model_dim={model_dim}; expected one of {SUPPORTED_MODEL_DIMS}"
         )
     if small_t_fused or num_tokens <= 1024:
         return model_dim, 1, (model_dim,)
+    if ep_size >= 4 and (inter_dim_loc is not None and inter_dim_loc >= 640):
+        # Coarser power-of-two windows (2048, 1024, 512) cut HQ re-reads and K-loop prologues
+        rem = model_dim
+        wins: list[int] = []
+        for w in (2048, 1024, 512):
+            while rem >= w:
+                wins.append(w)
+                rem -= w
+        assert rem == 0 and wins
+        return max(wins), len(wins), tuple(wins)
     if model_dim <= 4096 or (inter_dim_loc is not None and inter_dim_loc <= 576):
         bd = 512
     else:

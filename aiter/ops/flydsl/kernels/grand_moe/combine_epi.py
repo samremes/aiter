@@ -45,13 +45,24 @@ class CombineEpiConfig:
     force_sdma: bool = False
     compress_ag_int4: bool = False
     p_streaming_nt: bool = False
+    windows: tuple[int, ...] | None = None
 
     def __post_init__(self) -> None:
         if self.model_dim <= 0 or self.model_dim % 512 != 0:
             raise ValueError(
                 f"model_dim={self.model_dim} must be a positive multiple of 512"
             )
-        if (
+        if self.windows is not None:
+            if (
+                not self.windows
+                or sum(self.windows) != self.model_dim
+                or any(w <= 0 or w % 512 != 0 for w in self.windows)
+                or max(self.windows) != self.bd_win
+            ):
+                raise ValueError(
+                    f"windows={self.windows} invalid for model_dim={self.model_dim}, bd_win={self.bd_win}"
+                )
+        elif (
             self.bd_win <= 0
             or self.bd_win % 512 != 0
             or self.model_dim % self.bd_win != 0
@@ -82,6 +93,8 @@ class CombineEpiConfig:
 
     @property
     def n_win(self) -> int:
+        if self.windows is not None:
+            return len(self.windows)
         return self.model_dim // self.bd_win
 
     @property
@@ -470,18 +483,21 @@ def _issue_partial_8_loads(
     aux: int = isa.AUX_SC1,
 ):
     """Issue MUBUF loads for 8 elements (soff=0, voff=row*stride+col) without waiting."""
+    bd_i32 = fx.Int32(bd_win)
     if p_dtype == "fp8":
-        voff_p = row_idx * fx.Int32(bd_win) + col_in_win + lane * fx.Int32(8)
+        voff_p = row_idx * bd_i32 + col_in_win + lane * fx.Int32(8)
         w0 = isa.buf_load_i32(p_rsrc, voff_p, 0, aux=aux)
         w1 = isa.buf_load_i32(p_rsrc, voff_p + fx.Int32(4), 0, aux=aux)
-        s8_stride = cl.s8_row_stride(bd_win)
+        s8_stride = (
+            ((bd_i32 // fx.Int32(cl.MX_SCALE_GROUP)) + fx.Int32(15))
+            // fx.Int32(16)
+            * fx.Int32(16)
+        )
         sc_byte_idx = (col_in_win >> fx.Int32(5)) + (lane >> fx.Int32(2))
-        voff_s8 = row_idx * fx.Int32(s8_stride) + (
-            sc_byte_idx >> fx.Int32(2)
-        ) * fx.Int32(4)
+        voff_s8 = row_idx * s8_stride + (sc_byte_idx >> fx.Int32(2)) * fx.Int32(4)
         sc_dw = isa.buf_load_i32(s8_rsrc, voff_s8, 0, aux=aux)
         return (w0, w1, sc_dw)
-    voff_p = row_idx * fx.Int32(bd_win * 2) + (
+    voff_p = row_idx * (bd_i32 * fx.Int32(2)) + (
         col_in_win + lane * fx.Int32(8)
     ) * fx.Int32(2)
     return isa.buf_load_v4i32(p_rsrc, voff_p, 0, aux=aux)
@@ -518,17 +534,20 @@ def _issue_partial_16_loads(
     aux: int = isa.AUX_SC1,
 ):
     """Issue MUBUF loads for 16 elements (soff=0, voff=row*stride+col) without waterfall."""
+    bd_i32 = fx.Int32(bd_win)
     if p_dtype == "fp8":
-        voff_p = row_idx * fx.Int32(bd_win) + col_in_512
+        voff_p = row_idx * bd_i32 + col_in_512
         v4 = isa.buf_load_v4i32(p_rsrc, voff_p, 0, aux=aux)
-        s8_stride = cl.s8_row_stride(bd_win)
+        s8_stride = (
+            ((bd_i32 // fx.Int32(cl.MX_SCALE_GROUP)) + fx.Int32(15))
+            // fx.Int32(16)
+            * fx.Int32(16)
+        )
         sc_byte_idx = col_in_512 >> fx.Int32(5)
-        voff_s8 = row_idx * fx.Int32(s8_stride) + (
-            sc_byte_idx >> fx.Int32(2)
-        ) * fx.Int32(4)
+        voff_s8 = row_idx * s8_stride + (sc_byte_idx >> fx.Int32(2)) * fx.Int32(4)
         sc_dw = isa.buf_load_i32(s8_rsrc, voff_s8, 0, aux=aux)
         return (v4, sc_dw)
-    voff_p = row_idx * fx.Int32(bd_win * 2) + col_in_512 * fx.Int32(2)
+    voff_p = row_idx * (bd_i32 * fx.Int32(2)) + col_in_512 * fx.Int32(2)
     v4a = isa.buf_load_v4i32(p_rsrc, voff_p, 0, aux=aux)
     v4b = isa.buf_load_v4i32(p_rsrc, voff_p + fx.Int32(16), 0, aux=aux)
     return (v4a, v4b)
@@ -823,10 +842,12 @@ def _trigger_band_transport(
     relay_bounce_tab_va: fx.Int64,
     relay_poll_tab_va: fx.Int64,
     cfg: CombineEpiConfig,
+    rect_x_i32: fx.Int32 | int | None = None,
 ) -> None:
     """Fire peer transport (or CU-push completion flag) for remote band `peer_rank`."""
     slot = epoch_i32 & fx.Int32(1)
     epoch_u64 = fx.Int64(fx.Uint32(epoch_i32))
+    rect_x_rt = fx.Int32(cfg.rect_x) if rect_x_i32 is None else fx.Int32(rect_x_i32)
     flag_off = (
         fx.Int64(cl.PH_COMB_1HOP) * fx.Int64(cl.MAX_IPC_SUB_IDX) + fx.Int64(win_idx_i32)
     ) * fx.Int64(cl.MAX_WORLD_RANKS * 8) + fx.Int64(rank_i32) * fx.Int64(8)
@@ -913,22 +934,22 @@ def _trigger_band_transport(
                     handles_va,
                     peer_rank,
                     send_band_va,
-                    fx.Int32(cfg.rect_x),
+                    rect_x_rt,
                     dst_inbox_va,
                     fx.Int32(cfg.d_wire_pitch),
-                    fx.Int32(cfg.rect_x),
+                    rect_x_rt,
                     l_rows_unit,
                     peer_flag_va,
                     epoch_u64,
                 )
         else:
-            nbytes_b = t_act_unit * fx.Int32(cfg.rect_x)
+            nbytes_b = t_act_unit * rect_x_rt
             dst_inbox_va = (
                 peer_ipc_va
                 + comb_inbox_slot_off
                 + (fx.Int64(win_idx_i32) * fx.Int64(cfg.world) + fx.Int64(rank_i32))
                 * fx.Int64(l_rows_unit)
-                * fx.Int64(cfg.rect_x)
+                * fx.Int64(rect_x_rt)
             )
             cond_off = fx.Int64(cl.IPC_COND_FLAGS_BASE) + (
                 (fx.Int64(slot) * fx.Int64(8) + fx.Int64(peer_rank)) * fx.Int64(32)
@@ -976,6 +997,7 @@ def emit_ksum_and_send_win_8w(
     valid_rows_per_rank_i32: fx.Int32 | int = -1,
     relay_bounce_tab_va: fx.Int64 | int = 0,
     relay_poll_tab_va: fx.Int64 | int = 0,
+    bd_win_i32: fx.Int32 | int | None = None,
 ) -> None:
     """Wave-independent ksum + wire encode + per-band immediate transport for one window."""
     del err_va
@@ -983,6 +1005,14 @@ def emit_ksum_and_send_win_8w(
     wg_x = fx.Int32(gpu.block_id("x"))
     wave_in_wg = tid // fx.Int32(64)
     lane = tid % fx.Int32(64)
+    bd_rt = fx.Int32(cfg.bd_win) if bd_win_i32 is None else fx.Int32(bd_win_i32)
+    n_unit_cols_rt = bd_rt // fx.Int32(512)
+    rect_x_rt = n_unit_cols_rt * fx.Int32(cfg.wire_unit_bytes)
+    s8_stride_rt = (
+        ((bd_rt // fx.Int32(cl.MX_SCALE_GROUP)) + fx.Int32(15))
+        // fx.Int32(16)
+        * fx.Int32(16)
+    )
 
     slot = epoch_i32 & fx.Int32(1)
     ctrl_slot_va = ctrl_va + fx.Int64(slot) * fx.Int64(cl.CTRL_WORDS_PER_SLOT * 4)
@@ -1025,13 +1055,13 @@ def emit_ksum_and_send_win_8w(
                 cfg.wire_unit_rows
             )
 
-        chunks_for_b = t_act_unit * fx.Int32(cfg.n_unit_cols)
+        chunks_for_b = t_act_unit * n_unit_cols_rt
         if fx.const_expr(cfg.world <= 1 or cfg.force_sdma or cfg.tp2_relays > 0):
             use_cu_push_i32 = fx.Int32(0)
         else:
             max_pkt_bytes = cl.CU_PUSH_MAX_PHASE_BYTES // ((cfg.world - 1) * cfg.n_win)
             use_cu_push_i32 = (
-                (t_act_unit * fx.Int32(cfg.rect_x)) <= fx.Int32(max_pkt_bytes)
+                (t_act_unit * rect_x_rt) <= fx.Int32(max_pkt_bytes)
             ).select(fx.Int32(1), fx.Int32(0))
 
         need_trigger = fx.Int32(0)
@@ -1068,9 +1098,9 @@ def emit_ksum_and_send_win_8w(
                             + fx.Int64(rank_i32)
                         )
                         * fx.Int64(l_rows_unit)
-                        * fx.Int64(cfg.rect_x)
+                        * fx.Int64(rect_x_rt)
                     )
-                    dst_pitch = fx.Int32(cfg.rect_x)
+                    dst_pitch = rect_x_rt
             elif use_cu_push_i32 != fx.Int32(0):
                 peer_ipc_va_k = isa.agent_ld_u64(
                     peer_ipc_tab_va + fx.Int64(b) * fx.Int64(8)
@@ -1094,14 +1124,14 @@ def emit_ksum_and_send_win_8w(
                             + fx.Int64(rank_i32)
                         )
                         * fx.Int64(l_rows_unit)
-                        * fx.Int64(cfg.rect_x)
+                        * fx.Int64(rect_x_rt)
                     )
-                    dst_pitch = fx.Int32(cfg.rect_x)
+                    dst_pitch = rect_x_rt
             else:
                 dst_base_va = send_buf_va + fx.Int64(b) * fx.Int64(
                     l_rows_unit
-                ) * fx.Int64(cfg.rect_x)
-                dst_pitch = fx.Int32(cfg.rect_x)
+                ) * fx.Int64(rect_x_rt)
+                dst_pitch = rect_x_rt
 
             p_rsrc = isa.buf_rsrc(p_in_va, 0x7FFFF000)
             s8_rsrc = (
@@ -1125,8 +1155,8 @@ def emit_ksum_and_send_win_8w(
                 if c_idx >= chunks_for_b:
                     done_loop = fx.Int32(1)
                 else:
-                    unit_row = c_idx // fx.Int32(cfg.n_unit_cols)
-                    unit_col = c_idx % fx.Int32(cfg.n_unit_cols)
+                    unit_row = c_idx // n_unit_cols_rt
+                    unit_col = c_idx % n_unit_cols_rt
                     col_in_win = unit_col * fx.Int32(512)
                     dst_soff = unit_row * fx.Int32(dst_pitch) + unit_col * fx.Int32(
                         cfg.wire_unit_bytes
@@ -1172,7 +1202,7 @@ def emit_ksum_and_send_win_8w(
                                     t01,
                                     col_in_512,
                                     lane_mod32,
-                                    bd_win=cfg.bd_win,
+                                    bd_win=bd_rt,
                                     topk=cfg.topk,
                                     p_dtype=cfg.p_dtype,
                                     p_streaming_nt=cfg.p_streaming_nt,
@@ -1212,7 +1242,7 @@ def emit_ksum_and_send_win_8w(
                                     t23,
                                     col_in_512,
                                     lane_mod32,
-                                    bd_win=cfg.bd_win,
+                                    bd_win=bd_rt,
                                     topk=cfg.topk,
                                     p_dtype=cfg.p_dtype,
                                     p_streaming_nt=cfg.p_streaming_nt,
@@ -1268,7 +1298,7 @@ def emit_ksum_and_send_win_8w(
                                 )
                                 if (re_ - rs) == fx.Int32(1):
                                     if fx.const_expr(cfg.p_dtype == "bf16"):
-                                        voff_cp = rs * fx.Int32(cfg.bd_win * 2) + (
+                                        voff_cp = rs * (bd_rt * fx.Int32(2)) + (
                                             col_in_win + lane * fx.Int32(8)
                                         ) * fx.Int32(2)
                                         v4_cp = isa.buf_load_v4i32(
@@ -1286,7 +1316,7 @@ def emit_ksum_and_send_win_8w(
                                             aux=dst_aux,
                                         )
                                     else:
-                                        ro = rs * fx.Int32(cfg.bd_win)
+                                        ro = rs * bd_rt
                                         voff_cp = ro + col_in_win + lane * fx.Int32(8)
                                         w0_cp = isa.buf_load_i32(
                                             p_rsrc,
@@ -1301,9 +1331,8 @@ def emit_ksum_and_send_win_8w(
                                             aux=isa.AUX_SC1_NT,
                                         )
                                         if lane < fx.Int32(4):
-                                            s8_st = cl.s8_row_stride(cfg.bd_win)
                                             voff_sc = (
-                                                rs * fx.Int32(s8_st)
+                                                rs * s8_stride_rt
                                                 + (col_in_win >> fx.Int32(5))
                                                 + lane * fx.Int32(4)
                                             )
@@ -1350,7 +1379,7 @@ def emit_ksum_and_send_win_8w(
                                         t_tok,
                                         col_in_win,
                                         lane,
-                                        bd_win=cfg.bd_win,
+                                        bd_win=bd_rt,
                                         topk=cfg.topk,
                                         p_dtype=cfg.p_dtype,
                                         p_streaming_nt=cfg.p_streaming_nt,
@@ -1413,15 +1442,13 @@ def emit_ksum_and_send_win_8w(
                         max_pkt_t = cl.CU_PUSH_MAX_PHASE_BYTES // (
                             (cfg.world - 1) * cfg.n_win
                         )
-                        cu_push_t = (t_act_u_t * fx.Int32(cfg.rect_x)) <= fx.Int32(
-                            max_pkt_t
-                        )
+                        cu_push_t = (t_act_u_t * rect_x_rt) <= fx.Int32(max_pkt_t)
                     peer_ipc_va_t = isa.agent_ld_u64(
                         peer_ipc_tab_va + fx.Int64(b_t) * fx.Int64(8)
                     )
                     send_band_va_t = send_buf_va + fx.Int64(b_t) * fx.Int64(
                         l_rows_unit
-                    ) * fx.Int64(cfg.rect_x)
+                    ) * fx.Int64(rect_x_rt)
                     _trigger_band_transport(
                         peer_rank=b_t_i32,
                         rank_i32=rank_i32,
@@ -1440,6 +1467,7 @@ def emit_ksum_and_send_win_8w(
                         relay_bounce_tab_va=fx.Int64(relay_bounce_tab_va),
                         relay_poll_tab_va=fx.Int64(relay_poll_tab_va),
                         cfg=cfg,
+                        rect_x_i32=rect_x_rt,
                     )
 
 

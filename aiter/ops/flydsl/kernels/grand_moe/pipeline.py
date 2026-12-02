@@ -1410,6 +1410,7 @@ def _compile_gemm2_win_wrapper(cfg: g2.Gemm2Config):
         epoch_va: fx.Int64,
         win_idx: fx.Int32,
         col_off: fx.Int32,
+        bd_win_i32: fx.Int32,
         m_partial_rows: fx.Int32,
         t_valid: fx.Int32,
     ):
@@ -1452,6 +1453,7 @@ def _compile_gemm2_win_wrapper(cfg: g2.Gemm2Config):
             use_g2_mgroup_tab=True,
             g2_mgroup_tab_va=g2_mgroup_tab_va,
             total_g2_tiles_va=total_g2_tiles_va,
+            bd_win_i32=bd_win_i32,
         )
 
     @flyc.jit
@@ -1475,6 +1477,7 @@ def _compile_gemm2_win_wrapper(cfg: g2.Gemm2Config):
         epoch_va: fx.Int64,
         win_idx: fx.Int32,
         col_off: fx.Int32,
+        bd_win_i32: fx.Int32,
         m_partial_rows: fx.Int32,
         t_valid: fx.Int32,
         stream: fx.Stream = _DEFAULT_STREAM,
@@ -1499,6 +1502,7 @@ def _compile_gemm2_win_wrapper(cfg: g2.Gemm2Config):
             epoch_va,
             win_idx,
             col_off,
+            bd_win_i32,
             m_partial_rows,
             t_valid,
         ).launch(grid=(cl.NUM_CUS, 1, 1), block=(cl.BLOCK_THREADS, 1, 1), stream=stream)
@@ -1537,6 +1541,7 @@ def _compile_ksum_win_wrapper(
         relay_poll_tab_va: fx.Int64,
         win_idx_i32: fx.Int32,
         col_off_i32: fx.Int32,
+        bd_win_i32: fx.Int32,
         t_global_i32: fx.Int32,
         l_rows_i32: fx.Int32,
         valid_rows_per_rank_i32: fx.Int32,
@@ -1579,6 +1584,7 @@ def _compile_ksum_win_wrapper(
             valid_rows_per_rank_i32=valid_rows_per_rank_i32,
             relay_bounce_tab_va=relay_bounce_tab_va,
             relay_poll_tab_va=relay_poll_tab_va,
+            bd_win_i32=bd_win_i32,
         )
 
     @flyc.jit
@@ -1599,6 +1605,7 @@ def _compile_ksum_win_wrapper(
         relay_poll_tab_va: fx.Int64,
         win_idx_i32: fx.Int32,
         col_off_i32: fx.Int32,
+        bd_win_i32: fx.Int32,
         t_global_i32: fx.Int32,
         l_rows_i32: fx.Int32,
         valid_rows_per_rank_i32: fx.Int32,
@@ -1622,6 +1629,7 @@ def _compile_ksum_win_wrapper(
             relay_poll_tab_va,
             win_idx_i32,
             col_off_i32,
+            bd_win_i32,
             t_global_i32,
             l_rows_i32,
             valid_rows_per_rank_i32,
@@ -1708,6 +1716,24 @@ def _compile_persistent_phase2_wrapper(
         relay_bounce_tab_va = _cptr(17)
         relay_poll_tab_va = _cptr(18)
         l_rows_u = l_rows_i32 // fx.Int32(comb_cfg.wire_unit_rows)
+        win_widths = (
+            comb_cfg.windows
+            if comb_cfg.windows is not None
+            else (comb_cfg.bd_win,) * comb_cfg.n_win
+        )
+
+        def _win_col_off_and_bd(w_idx: fx.Int32) -> tuple[fx.Int32, fx.Int32]:
+            if fx.const_expr(len(set(win_widths)) == 1):
+                return w_idx * fx.Int32(win_widths[0]), fx.Int32(win_widths[0])
+            col_off = fx.Int32(0)
+            bd_w = fx.Int32(win_widths[0])
+            cur_off = 0
+            for wi, w_val in enumerate(win_widths):
+                is_w = w_idx == fx.Int32(wi)
+                col_off = is_w.select(fx.Int32(cur_off), col_off)
+                bd_w = is_w.select(fx.Int32(w_val), bd_w)
+                cur_off += w_val
+            return col_off, bd_w
 
         if slot_in_xcd < fx.Int32(k_gemm2):
             g2.emit_gemm2_persistent_wins_8w(
@@ -1736,6 +1762,7 @@ def _compile_persistent_phase2_wrapper(
                 use_g2_mgroup_tab=True,
                 g2_mgroup_tab_va=_cptr(19),
                 total_g2_tiles_va=_cptr(20),
+                win_widths=win_widths,
             )
             # Final-window producer drain: all 256 WGs participate in ksum+SDMA on w = n_win - 1
             w_fin = fx.Int32(comb_cfg.n_win - 1)
@@ -1750,7 +1777,7 @@ def _compile_persistent_phase2_wrapper(
             is_even_fin = (w_fin & fx.Int32(1)) == fx.Int32(0)
             p_win_fin_va = is_even_fin.select(p_out_0_va, p_out_1_va)
             s8_win_fin_va = is_even_fin.select(s8_out_0_va, s8_out_1_va)
-            col_off_fin = w_fin * fx.Int32(comb_cfg.bd_win)
+            col_off_fin, bd_fin = _win_col_off_and_bd(w_fin)
             send_buf_fin_va = send_buf_va + fx.Int64(w_fin) * fx.Int64(
                 comb_cfg.world
             ) * fx.Int64(l_rows_u) * fx.Int64(comb_cfg.rect_x)
@@ -1779,6 +1806,7 @@ def _compile_persistent_phase2_wrapper(
                 valid_rows_per_rank_i32=valid_rows_per_rank_i32,
                 relay_bounce_tab_va=relay_bounce_tab_va,
                 relay_poll_tab_va=relay_poll_tab_va,
+                bd_win_i32=bd_fin,
             )
             isa.wait_vmcnt_barrier(0)
         else:
@@ -1808,6 +1836,7 @@ def _compile_persistent_phase2_wrapper(
                 use_g2_mgroup_tab=True,
                 g2_mgroup_tab_va=_cptr(19),
                 total_g2_tiles_va=_cptr(20),
+                bd_win_i32=fx.Int32(win_widths[0]),
             )
             w = fx.Int32(0)
             while w < fx.Int32(comb_cfg.n_win):
@@ -1824,7 +1853,7 @@ def _compile_persistent_phase2_wrapper(
                 is_even = (w & fx.Int32(1)) == fx.Int32(0)
                 p_win_va = is_even.select(p_out_0_va, p_out_1_va)
                 s8_win_va = is_even.select(s8_out_0_va, s8_out_1_va)
-                col_off_w = w * fx.Int32(comb_cfg.bd_win)
+                col_off_w, bd_w = _win_col_off_and_bd(w)
                 send_buf_w_va = send_buf_va + fx.Int64(w) * fx.Int64(
                     comb_cfg.world
                 ) * fx.Int64(l_rows_u) * fx.Int64(comb_cfg.rect_x)
@@ -1853,6 +1882,7 @@ def _compile_persistent_phase2_wrapper(
                     valid_rows_per_rank_i32=valid_rows_per_rank_i32,
                     relay_bounce_tab_va=relay_bounce_tab_va,
                     relay_poll_tab_va=relay_poll_tab_va,
+                    bd_win_i32=bd_w,
                 )
                 isa.wait_vmcnt_barrier(0)
                 if tid == fx.Int32(0):
@@ -3248,11 +3278,12 @@ def get_compiled_pipeline(key: PipelineKey) -> dict:
 
     world = key.tp_size * key.ep_size
     e_loc = key.num_experts_total // key.ep_size
-    bd_win, n_win, _ = cl.select_bd_windows(
+    bd_win, n_win, win_widths = cl.select_bd_windows(
         key.model_dim,
         1024 if key.small_t_fused else 2048,
         small_t_fused=key.small_t_fused,
         inter_dim_loc=key.inter_dim_loc,
+        ep_size=key.ep_size,
     )
 
     disp_group_sync = False
@@ -3314,11 +3345,13 @@ def get_compiled_pipeline(key: PipelineKey) -> dict:
         input_sp=key.input_sp,
         compress_ag_int4=key.compress_ag_int4,
         p_streaming_nt=gemm2_cfg.p_streaming_nt,
+        windows=win_widths,
     )
 
     bundle = {
         "bd_win": bd_win,
         "n_win": n_win,
+        "win_widths": win_widths,
         "bm_gemm1": bm_gemm1,
         "block_m_sort": block_m_sort,
         "experts_per_disp_group": experts_per_disp_group,
@@ -4323,6 +4356,7 @@ def run_grand_moe_pipeline(
             relay_poll_tab_va,
             0,
             0,
+            bd_win,
             t_global,
             l_rows,
             valid_rows_per_rank,
@@ -4378,11 +4412,15 @@ def run_grand_moe_pipeline(
                 stream=cur_stream,
             )
         else:
+            win_widths = bundle["win_widths"]
+            cur_col_off = 0
             for w_idx in range(n_win):
                 p_slot = w_idx & 1
                 p_win_va = ctx.p_buf[p_slot].data_ptr()
                 s8_win_va = ctx.s8_buf[p_slot].data_ptr() if p_dtype == "fp8" else 0
-                col_off = w_idx * bd_win
+                bd_w = win_widths[w_idx]
+                col_off = cur_col_off
+                cur_col_off += bd_w
 
                 bundle["gemm2_win"](
                     ctx.hq.data_ptr(),
@@ -4404,6 +4442,7 @@ def run_grand_moe_pipeline(
                     ctx.epoch_buf.data_ptr(),
                     w_idx,
                     col_off,
+                    bd_w,
                     m_partial_rows,
                     t_in_gemm1,
                     stream=cur_stream,
@@ -4432,6 +4471,7 @@ def run_grand_moe_pipeline(
                     relay_poll_tab_va,
                     w_idx,
                     col_off,
+                    bd_w,
                     t_global,
                     l_rows,
                     valid_rows_per_rank,

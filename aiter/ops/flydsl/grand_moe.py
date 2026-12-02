@@ -292,12 +292,13 @@ class GrandMoeContext:
             device=self.device,
         )
 
+        max_p_bd = 2048 if ep_size >= 4 else 1024
         p_slot_bytes = max(
-            m_partial_rows_max * 1024 * 2,
+            m_partial_rows_max * max_p_bd * 2,
             min(max_t_padded, 1024) * topk * model_dim * 2,
         )
         s8_slot_bytes = max(
-            m_partial_rows_max * cl.s8_row_stride(1024),
+            m_partial_rows_max * cl.s8_row_stride(max_p_bd),
             min(max_t_padded, 1024) * topk * cl.s8_row_stride(model_dim),
         )
         self.p_buf = torch.zeros(

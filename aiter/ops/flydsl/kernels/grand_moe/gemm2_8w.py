@@ -980,6 +980,7 @@ def _emit_mode_c2_or_c3(
     use_g2_mgroup_tab: bool = False,
     g2_mgroup_tab_va: fx.Int64 | int = 0,
     total_g2_tiles_va: fx.Int64 | int = 0,
+    bd_win_i32: fx.Int32 | int | None = None,
 ) -> None:
     tid = fx.Int32(gpu.thread_id("x"))
     wave = tid.shrui(fx.Int32(6))
@@ -991,11 +992,12 @@ def _emit_mode_c2_or_c3(
 
     I_loc = cfg.inter_dim_loc
     BD = cfg.bd_win
+    bd_rt = fx.Int32(BD) if bd_win_i32 is None else fx.Int32(bd_win_i32)
     BM_total = cfg.bm_total
     BM_half = max(16, BM_total // 2) if BM_total >= 32 else BM_total
     m_chunks = max(1, BM_half // 16)
     BN_D = 256
-    n_subtiles = BD // BN_D
+    n_subtiles_rt = bd_rt // fx.Int32(BN_D)
     n_t = 4  # 4 x 16-col tiles per wave = 64 cols/wave
 
     h_fp8 = cfg.h_dtype == "fp8"
@@ -1014,7 +1016,11 @@ def _emit_mode_c2_or_c3(
 
     p_aux = isa.AUX_SC1_NT if cfg.p_streaming_nt else isa.AUX_SC1
     p_elem_bytes = 1 if cfg.p_dtype == "fp8" else 2
-    s8_stride = cl.s8_row_stride(BD)
+    s8_stride_rt = (
+        ((bd_rt // fx.Int32(cl.MX_SCALE_GROUP)) + fx.Int32(15))
+        // fx.Int32(16)
+        * fx.Int32(16)
+    )
 
     # LDS layout (K-loop aliases CShuffle relay to stay <= 128 KiB!)
     h_slot_bytes = BM_total * bk_h_bytes
@@ -1202,7 +1208,7 @@ def _emit_mode_c2_or_c3(
             1 if (h_fp8 and m_chunks >= 8) else (2 if m_chunks >= 8 else m_chunks)
         )
         n_sub_rt = fx.Int32(0)
-        while n_sub_rt < fx.Int32(n_subtiles):
+        while n_sub_rt < n_subtiles_rt:
             n_col_abs = col_off_i32 + n_sub_rt * fx.Int32(BN_D)
             y_rmem = [
                 fx.make_rmem_tensor(4, fx.Float32)
@@ -1456,8 +1462,10 @@ def _emit_mode_c2_or_c3(
             off_s8_half = lds_base_i32 + fx.Int32(
                 max(k_loop_bytes, BM_total * relay_pitch) + 64
             )
-            p_num_rec = fx.Int64(m_partial_rows_i32) * fx.Int64(BD * p_elem_bytes)
-            s8_num_rec = fx.Int64(m_partial_rows_i32) * fx.Int64(s8_stride)
+            p_num_rec = fx.Int64(m_partial_rows_i32) * fx.Int64(
+                bd_rt * fx.Int32(p_elem_bytes)
+            )
+            s8_num_rec = fx.Int64(m_partial_rows_i32) * fx.Int64(s8_stride_rt)
             rw_ptr = fx.inttoptr(
                 fx.PointerType.get(T.f32, fx.AddressSpace.Global, 4), sorted_weights_va
             )
@@ -1465,7 +1473,7 @@ def _emit_mode_c2_or_c3(
             s8_rsrc = (
                 isa.buf_rsrc(s8_out_va, s8_num_rec) if cfg.p_dtype == "fp8" else p_rsrc
             )
-            row_bytes = BD * p_elem_bytes
+            row_bytes = bd_rt * fx.Int32(p_elem_bytes)
             n_vecs_per_row = 1 if cfg.p_dtype == "fp8" else 2
             for gi in range_constexpr(m_chunks):
                 r_rw = row0 + half_row_base + fx.Int32(gi * 16) + lane16
@@ -1586,7 +1594,7 @@ def _emit_mode_c2_or_c3(
             # Flush S8 in 16B chunks (every 2 N-subtiles = 16 B, or final subtile)
             if const_expr(cfg.p_dtype == "fp8") and (
                 ((n_sub_rt & fx.Int32(1)) == fx.Int32(1))
-                | (n_sub_rt == fx.Int32(n_subtiles - 1))
+                | (n_sub_rt == (n_subtiles_rt - fx.Int32(1)))
             ):
                 isa.wait_lgkmcnt(0)
                 isa.s_barrier()
@@ -1605,7 +1613,7 @@ def _emit_mode_c2_or_c3(
                         s8_dst_r < m_partial_rows_i32
                     )
                     s8_voff = s8_valid.select(
-                        s8_dst_r * fx.Int32(s8_stride)
+                        s8_dst_r * s8_stride_rt
                         + (n_sub_rt.shrui(fx.Int32(1))) * fx.Int32(16),
                         fx.Int32(cl.DROP_OFF),
                     )
@@ -1738,6 +1746,7 @@ def emit_gemm2_win_8w_body(
     use_g2_mgroup_tab: bool = False,
     g2_mgroup_tab_va: fx.Int64 | int = 0,
     total_g2_tiles_va: fx.Int64 | int = 0,
+    bd_win_i32: fx.Int32 | int | None = None,
 ) -> None:
     """Emit 1x8-wave GEMM2 window body (Mode C1, C2, or C3)."""
     _ = sorted_eids_va
@@ -1805,6 +1814,7 @@ def emit_gemm2_win_8w_body(
                     use_g2_mgroup_tab=use_g2_mgroup_tab,
                     g2_mgroup_tab_va=g2_mgroup_tab_va,
                     total_g2_tiles_va=total_g2_tiles_va,
+                    bd_win_i32=bd_win_i32,
                 )
 
         if const_expr(publish_win_ready):
@@ -1913,6 +1923,7 @@ def emit_gemm2_persistent_wins_8w(
     use_g2_mgroup_tab: bool = False,
     g2_mgroup_tab_va: fx.Int64 | int = 0,
     total_g2_tiles_va: fx.Int64 | int = 0,
+    win_widths: tuple[int, ...] | None = None,
 ) -> None:
     """Persistent Phase-2 GEMM2 window loop for a subset of WGs per XCD (slot_in_xcd < k_gemm2_i32).
 
@@ -1945,7 +1956,18 @@ def emit_gemm2_persistent_wins_8w(
             is_even = (w & fx.Int32(1)) == fx.Int32(0)
             p_win_va = is_even.select(p_out_0_va, p_out_1_va)
             s8_win_va = is_even.select(s8_out_0_va, s8_out_1_va)
-            col_off_w = w * fx.Int32(cfg.bd_win)
+            if const_expr(win_widths is None or len(set(win_widths)) == 1):
+                col_off_w = w * fx.Int32(cfg.bd_win)
+                bd_w = fx.Int32(cfg.bd_win)
+            else:
+                col_off_w = fx.Int32(0)
+                bd_w = fx.Int32(win_widths[0])
+                cur_off = 0
+                for wi, w_val in enumerate(win_widths):
+                    is_w = w == fx.Int32(wi)
+                    col_off_w = is_w.select(fx.Int32(cur_off), col_off_w)
+                    bd_w = is_w.select(fx.Int32(w_val), bd_w)
+                    cur_off += w_val
             emit_gemm2_win_8w_body(
                 lds_base_i32,
                 hq_va,
@@ -1968,6 +1990,7 @@ def emit_gemm2_persistent_wins_8w(
                 t_valid_i32,
                 cfg=cfg,
                 publish_win_ready=True,
+                bd_win_i32=bd_w,
                 use_g2_mgroup_tab=use_g2_mgroup_tab,
                 g2_mgroup_tab_va=g2_mgroup_tab_va,
                 total_g2_tiles_va=total_g2_tiles_va,
