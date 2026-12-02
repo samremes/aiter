@@ -1,0 +1,1824 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+
+"""Grand MoE Work Package C: 1x8-wave (known_block_size=512, agpr=0) GEMM2 engine."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import flydsl.compiler as flyc
+import flydsl.expr as fx
+from flydsl.expr import const_expr, gpu, ptrtoint, range_constexpr
+from flydsl.expr import math as fmath
+from flydsl.expr.typing import T
+
+from aiter.ops.flydsl.kernels.grand_moe import common_isa as isa
+from aiter.ops.flydsl.kernels.grand_moe import ctrl_layout as cl
+
+
+@dataclass(frozen=True)
+class Gemm2Config:
+    model_dim: int  # D
+    inter_dim_loc: int  # I_loc (% 64 == 0)
+    num_experts_loc: int  # E_loc
+    topk: int  # k
+    bd_win: int = 512  # 512 | 1024 | D (in Mode C3)
+    h_dtype: str = "fp4"  # "fp4" | "fp8"
+    w2_dtype: str = "fp4"  # "fp4" | "fp8"
+    p_dtype: str = "fp8"  # "fp8" | "bf16"
+    mode: str = "auto"  # "short_k_w2_stat" | "long_k_pingpong" | "fused_lds_h" | "auto"
+    bm_total: int = 64  # 32 | 64 (short_k/fused) | 128 | 256 (long_k)
+    mfma_shape: str = "16x16x128"  # "16x16x128"
+    compact_partials: bool = False  # False -> tok*k+slot; True -> route_dst_row[s_pos]
+    p_streaming_nt: bool = False  # True -> AUX_SC1_NT, False -> AUX_SC1
+
+
+def resolve_gemm2_mode(cfg: Gemm2Config) -> str:
+    """Resolve 'auto' mode into concrete operating mode."""
+    if cfg.mode != "auto":
+        return cfg.mode
+    max_short_k_i = 384 if cfg.w2_dtype == "fp8" else 576
+    if cfg.inter_dim_loc <= max_short_k_i and cfg.bd_win == 512 and cfg.bm_total == 64:
+        return "short_k_w2_stat"
+    return "long_k_pingpong"
+
+
+def _validate_cfg(cfg: Gemm2Config) -> str:
+    if cfg.inter_dim_loc <= 0 or cfg.inter_dim_loc % 64 != 0:
+        raise ValueError(
+            f"inter_dim_loc={cfg.inter_dim_loc} must be a positive multiple of 64"
+        )
+    if cfg.h_dtype not in ("fp4", "fp8"):
+        raise ValueError(f"Unsupported h_dtype={cfg.h_dtype}")
+    if cfg.w2_dtype not in ("fp4", "fp8"):
+        raise ValueError(f"Unsupported w2_dtype={cfg.w2_dtype}")
+    if cfg.p_dtype not in ("fp8", "bf16"):
+        raise ValueError(f"Unsupported p_dtype={cfg.p_dtype}")
+    if cfg.mfma_shape != "16x16x128":
+        raise ValueError(
+            f"Unsupported mfma_shape={cfg.mfma_shape}; only '16x16x128' is supported"
+        )
+    mode = resolve_gemm2_mode(cfg)
+    if mode not in ("short_k_w2_stat", "long_k_pingpong", "fused_lds_h"):
+        raise ValueError(f"Unsupported mode={cfg.mode}")
+    if mode == "short_k_w2_stat":
+        if cfg.bd_win != 512:
+            raise ValueError(f"short_k_w2_stat requires bd_win=512, got {cfg.bd_win}")
+        if cfg.bm_total != 64:
+            raise ValueError(
+                f"short_k_w2_stat requires bm_total=64, got {cfg.bm_total}"
+            )
+        if cfg.w2_dtype == "fp8" and cfg.inter_dim_loc > 384:
+            raise ValueError(
+                f"short_k_w2_stat with w2_dtype='fp8' requires inter_dim_loc <= 384, got {cfg.inter_dim_loc}"
+            )
+    else:
+        if cfg.bd_win % 256 != 0:
+            raise ValueError(f"bd_win={cfg.bd_win} must be a multiple of 256")
+        if cfg.bm_total not in (32, 64, 128, 256):
+            raise ValueError(
+                f"Unsupported bm_total={cfg.bm_total}; must be >= 32 (32, 64, 128, 256)"
+            )
+    return mode
+
+
+def compute_lds_bytes(cfg: Gemm2Config, *, h_from_lds: bool = False) -> int:
+    """Compute exact LDS byte budget for the given Gemm2Config."""
+    mode = resolve_gemm2_mode(cfg)
+    h_pack = 2 if cfg.h_dtype == "fp4" else 1
+    w_pack = 2 if cfg.w2_dtype == "fp4" else 1
+    if mode == "short_k_w2_stat":
+        n_kb = (cfg.inter_dim_loc + 127) // 128
+        if cfg.mfma_shape == "32x32x64":
+            bk_bytes = 64 // h_pack
+            h_slot = cfg.bm_total * ((cfg.inter_dim_loc + 63) // 64) * bk_bytes
+        else:
+            h_slot = cfg.bm_total * n_kb * (128 // h_pack)
+        relay_pitch = 256 + 16 if cfg.p_dtype == "fp8" else 512 + 16
+        relay_slot = 64 * relay_pitch
+        off_s8 = 2 * relay_slot
+        off_h = off_s8 + (6144 if cfg.p_dtype == "fp8" else 0)
+        off_dst = off_h + 2 * h_slot
+        total = off_dst + 256 + 16
+        return ((total + 255) // 256) * 256
+
+    # Mode C2 / C3: (BM_total, BN_D=256, BK=128)
+    bk = 64 if cfg.mfma_shape == "32x32x64" else 128
+    h_slot = cfg.bm_total * (bk // h_pack)
+    w_slot = 256 * (bk // w_pack)
+    k_loop_lds = (0 if h_from_lds else 2 * h_slot) + 2 * w_slot
+    relay_pitch = 256 + 16 if cfg.p_dtype == "fp8" else 512 + 16
+    epi_lds = cfg.bm_total * relay_pitch
+    s8_bytes = cfg.bm_total * 32 if cfg.p_dtype == "fp8" else 0
+    total = max(k_loop_lds, epi_lds) + 256 + s8_bytes
+    return ((total + 255) // 256) * 256
+
+
+# ---------------------------------------------------------------------------
+# Low-level LDS / Scalar Helpers
+# ---------------------------------------------------------------------------
+def _lds_load_v4i32(lds_addr_i32: fx.Int32) -> fx.Vector:
+    ptr = fx.inttoptr(
+        fx.PointerType.get(T.i32, fx.AddressSpace.Shared, 16),
+        fx.Int32(lds_addr_i32),
+    )
+    return fx.Vector(fx.ptr_load(ptr, result_type=T.vec(4, T.i32)))
+
+
+def _lds_load_i32(lds_addr_i32: fx.Int32) -> fx.Int32:
+    ptr = fx.inttoptr(
+        fx.PointerType.get(T.i32, fx.AddressSpace.Shared, 4),
+        fx.Int32(lds_addr_i32),
+    )
+    return fx.Int32(fx.ptr_load(ptr, result_type=T.i32))
+
+
+def _lds_store_v4i32(lds_addr_i32: fx.Int32, val_v4i32) -> None:
+    ptr = fx.inttoptr(
+        fx.PointerType.get(T.i32, fx.AddressSpace.Shared, 16),
+        fx.Int32(lds_addr_i32),
+    )
+    fx.ptr_store(isa._unwrap(val_v4i32), ptr)
+
+
+def _lds_store_i32(lds_addr_i32: fx.Int32, val_i32: fx.Int32) -> None:
+    ptr = fx.inttoptr(
+        fx.PointerType.get(T.i32, fx.AddressSpace.Shared, 4),
+        fx.Int32(lds_addr_i32),
+    )
+    fx.ptr_store(fx.Int32(val_i32).ir_value(), ptr)
+
+
+def _lds_store_i16(lds_addr_i32: fx.Int32, val_i16: fx.Int16) -> None:
+    ptr = fx.inttoptr(
+        fx.PointerType.get(T.i16, fx.AddressSpace.Shared, 2),
+        fx.Int32(lds_addr_i32),
+    )
+    fx.ptr_store(fx.Int16(val_i16).ir_value(), ptr)
+
+
+def _lds_store_i8(lds_addr_i32: fx.Int32, val_i8: fx.Int8) -> None:
+    ptr = fx.inttoptr(
+        fx.PointerType.get(T.i8, fx.AddressSpace.Shared, 1),
+        fx.Int32(lds_addr_i32),
+    )
+    fx.ptr_store(fx.Int8(val_i8).ir_value(), ptr)
+
+
+def _f32_to_bf16_bits(val_f32: fx.Float32) -> fx.Int32:
+    """Round-to-nearest-even float32 -> uint16 bf16 in low 16 bits of Int32."""
+    bits = fx.Float32(val_f32).bitcast(fx.Int32)
+    lsb = (bits.shrui(fx.Int32(16))) & fx.Int32(1)
+    rounded = bits + fx.Int32(0x7FFF) + lsb
+    return rounded.shrui(fx.Int32(16)) & fx.Int32(0xFFFF)
+
+
+def _cvtfp8_scalar(val_f32: fx.Float32, scale_f32: fx.Float32) -> fx.Int8:
+    """Convert 1 float32 -> 1 fp8_e4m3fn byte using hardware v_cvt_scalef32_pk_fp8_f32."""
+    pk = isa.pack_fp8x4_f32(
+        [val_f32, fx.Float32(0.0), fx.Float32(0.0), fx.Float32(0.0)], scale_f32
+    )
+    return fx.Int8(pk & fx.Int32(0xFF))
+
+
+def _lds_swizzle_b16(row: fx.Int32, col_b: fx.Int32, row_bytes: int) -> fx.Int32:
+    """XOR16 swizzle for bank-conflict-free 16B LDS access."""
+    if row_bytes >= 64:
+        mask = ((row & fx.Int32(3)) ^ ((row >> fx.Int32(2)) & fx.Int32(3))) << fx.Int32(
+            4
+        )
+        return col_b ^ mask
+    mask = (row & fx.Int32(1)) << fx.Int32(4)
+    return col_b ^ mask
+
+
+def _resolve_dst_row(
+    sid_rsrc,
+    route_rsrc,
+    use_route_tbl: bool,
+    s_pos: fx.Int32,
+    t_valid_i32: fx.Int32,
+    topk: int,
+) -> fx.Int32:
+    """Resolve destination row index in P8/P16 buffer (-1 if padded/invalid)."""
+    if const_expr(use_route_tbl):
+        return isa.buf_load_i32(route_rsrc, s_pos * fx.Int32(4), 0, aux=isa.AUX_SC1)
+    sid = isa.buf_load_i32(sid_rsrc, s_pos * fx.Int32(4), 0, aux=isa.AUX_SC1)
+    tok = sid & fx.Int32(0xFFFFFF)
+    slot = sid.shrui(fx.Int32(24))
+    valid = fx.Uint32(tok) < fx.Uint32(t_valid_i32)
+    return valid.select(tok * fx.Int32(topk) + slot, fx.Int32(-1))
+
+
+@flyc.jit
+def _claim_next_active_expert(
+    ctrl_slot_va: fx.Int64,
+    ctrl_cur_off_words: fx.Int32,
+    num_active_exps_i32: fx.Int32,
+    xcd_i32: fx.Int32,
+    lds_claim_addr: fx.Int32,
+    wave_i32: fx.Int32,
+    lane_i32: fx.Int32,
+) -> fx.Int32:
+    """Claim next active expert index via local XCD cursor + ring-order stealing.
+
+    Returns a wave-uniform active_expert index in [0, num_active_exps), or -1 if done.
+    """
+    if wave_i32 == fx.Int32(0) and lane_i32 == fx.Int32(0):
+        q = fx.Uint32(num_active_exps_i32) // fx.Uint32(8)
+        rem = fx.Uint32(num_active_exps_i32) % fx.Uint32(8)
+        found = fx.Int32(-1)
+        d = fx.Int32(0)
+        while d < fx.Int32(8) and found == fx.Int32(-1):
+            vic = (xcd_i32 + d) & fx.Int32(7)
+            v_len = fx.Int32(q) + (fx.Uint32(vic) < rem).select(
+                fx.Int32(1), fx.Int32(0)
+            )
+            v_start = fx.Int32(q) * vic + (fx.Uint32(vic) < rem).select(
+                vic, fx.Int32(rem)
+            )
+            cur_addr = ctrl_slot_va + fx.Int64(
+                (ctrl_cur_off_words + fx.Int32(32) * vic) * fx.Int32(4)
+            )
+            idx = isa.agent_atomic_add_i32(cur_addr, fx.Int32(1))
+            if idx < v_len:
+                found = v_start + idx
+            d = d + fx.Int32(1)
+        _lds_store_i32(lds_claim_addr, found)
+    isa.wait_lgkmcnt(0)
+    isa.s_barrier()
+    return isa._uni_i32(_lds_load_i32(lds_claim_addr))
+
+
+def _emit_16x16_step(
+    w_vec,
+    h_vec,
+    acc,
+    ws_i32: fx.Int32,
+    hs_i32: fx.Int32,
+    *,
+    w_fp8: bool,
+    h_fp8: bool,
+    opsel_w: int,
+    opsel_h: int,
+):
+    return isa.mfma_scale_16x16x128(
+        w_vec,
+        h_vec,
+        acc,
+        ws_i32,
+        hs_i32,
+        w_fp8=w_fp8,
+        x_fp8=h_fp8,
+        opsel_w=opsel_w,
+        opsel_x=opsel_h,
+    )
+
+
+def _emit_32x32_step(
+    w_vec,
+    h_vec,
+    acc,
+    ws_i32: fx.Int32,
+    hs_i32: fx.Int32,
+    *,
+    w_fp8: bool,
+    h_fp8: bool,
+    opsel_w: int,
+    opsel_h: int,
+):
+    return isa.mfma_scale_32x32x64(
+        w_vec,
+        h_vec,
+        acc,
+        ws_i32,
+        hs_i32,
+        w_fp8=w_fp8,
+        x_fp8=h_fp8,
+        opsel_w=opsel_w,
+        opsel_x=opsel_h,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Mode C1: Short-K W2-Stationary + 4+4 Column-Half Stagger (I_loc <= 576, BD=512)
+# ---------------------------------------------------------------------------
+@flyc.jit
+def _emit_mode_c1(
+    lds_base_i32: fx.Int32,
+    hq_va: fx.Int64,
+    hss_va: fx.Int64,
+    w2_va: fx.Int64,
+    w2s_va: fx.Int64,
+    sorted_ids_va: fx.Int64,
+    sorted_weights_va: fx.Int64,
+    exp_tile_offs_va: fx.Int64,
+    active_exps_va: fx.Int64,
+    num_active_exps_i32: fx.Int32,
+    route_dst_row_va: fx.Int64,
+    p_out_va: fx.Int64,
+    s8_out_va: fx.Int64,
+    ctrl_slot_va: fx.Int64,
+    win_idx_i32: fx.Int32,
+    col_off_i32: fx.Int32,
+    m_partial_rows_i32: fx.Int32,
+    t_valid_i32: fx.Int32,
+    *,
+    cfg: Gemm2Config,
+    h_from_lds: bool,
+    h_lds_off_i32: fx.Int32,
+    hss_lds_off_i32: fx.Int32,
+) -> None:
+    tid = fx.Int32(gpu.thread_id("x"))
+    wave = tid.shrui(fx.Int32(6))
+    lane = tid & fx.Int32(63)
+    lane16 = lane & fx.Int32(15)
+    kgrp = lane.shrui(fx.Int32(4))  # 0..3
+    half_grp = wave.shrui(fx.Int32(2))  # 0 (waves 0..3) or 1 (waves 4..7)
+    w_rel = wave & fx.Int32(3)  # 0..3
+
+    I_loc = cfg.inter_dim_loc
+    BD = 512
+    h_fp8 = cfg.h_dtype == "fp8"
+    w_fp8 = cfg.w2_dtype == "fp8"
+    h_pack = 1 if h_fp8 else 2
+    w_pack = 1 if w_fp8 else 2
+    I_h_bytes = I_loc // h_pack
+    I_w_bytes = I_loc // w_pack
+    sn8_d = ((I_loc // 32) + 7) // 8
+    use_32x32 = cfg.mfma_shape == "32x32x64"
+    n_kb = (I_loc // 64) if use_32x32 else ((I_loc + 127) // 128)
+    has_tail64 = (not use_32x32) and (I_loc % 128 == 64)
+
+    p_aux = isa.AUX_SC1_NT if cfg.p_streaming_nt else isa.AUX_SC1
+    p_elem_bytes = 1 if cfg.p_dtype == "fp8" else 2
+    s8_stride = cl.s8_row_stride(BD)  # 16 B
+
+    # LDS layout
+    relay_pitch = 256 + 16 if cfg.p_dtype == "fp8" else 512 + 16
+    relay_slot = 64 * relay_pitch
+    off_relay_0 = lds_base_i32
+    off_relay_1 = off_relay_0 + fx.Int32(relay_slot)
+    off_s8_0 = off_relay_1 + fx.Int32(relay_slot)
+    off_s8_1 = off_s8_0 + fx.Int32(2048 if cfg.p_dtype == "fp8" else 0)
+    off_s8_2 = off_s8_1 + fx.Int32(2048 if cfg.p_dtype == "fp8" else 0)
+    off_h_0 = off_s8_2 + fx.Int32(2048 if cfg.p_dtype == "fp8" else 0)
+    h_kb_bytes = 64 * (64 // h_pack if use_32x32 else 128 // h_pack)
+    h_slot_bytes = n_kb * h_kb_bytes
+    off_h_1 = off_h_0 + fx.Int32(h_slot_bytes)
+    off_dst_row = off_h_1 + fx.Int32(h_slot_bytes)
+    off_claim = off_dst_row + fx.Int32(256)
+
+    # Global SRDs (bounded <= 0x7FFFF000 so DROP_OFF = 0x7FFFFFF0 is hardware-OOB)
+    hq_rsrc = isa.buf_rsrc(hq_va, 0x7FFFF000)
+    hss_rsrc = isa.buf_rsrc(hss_va, 0x7FFFF000)
+    sid_rsrc = isa.buf_rsrc(sorted_ids_va, 0x7FFFF000)
+    rw_rsrc = isa.buf_rsrc(sorted_weights_va, 0x7FFFF000)
+    use_route_tbl = cfg.compact_partials
+    route_rsrc = (
+        isa.buf_rsrc(route_dst_row_va, 0x7FFFF000) if use_route_tbl else sid_rsrc
+    )
+    p_num_rec = fx.Int64(m_partial_rows_i32) * fx.Int64(BD * p_elem_bytes)
+    p_rsrc = isa.buf_rsrc(p_out_va, p_num_rec)
+    s8_num_rec = fx.Int64(m_partial_rows_i32) * fx.Int64(s8_stride)
+    s8_rsrc = isa.buf_rsrc(s8_out_va, s8_num_rec) if cfg.p_dtype == "fp8" else p_rsrc
+
+    xcd = isa.hw_xcc_id()
+    # Work-claiming loop over active experts
+    a_idx = _claim_next_active_expert(
+        ctrl_slot_va,
+        cl.CTRL_GEMM2_XCD_CUR_BASE
+        + (win_idx_i32 & fx.Int32(cl.CTRL_MAX_WINS - 1)) * 256,
+        num_active_exps_i32,
+        xcd,
+        off_claim,
+        wave,
+        lane,
+    )
+
+    exp_offs_ptr = fx.inttoptr(
+        fx.PointerType.get(T.i32, fx.AddressSpace.Global, 4), exp_tile_offs_va
+    )
+    active_exps_ptr = fx.inttoptr(
+        fx.PointerType.get(T.i32, fx.AddressSpace.Global, 4), active_exps_va
+    )
+
+    # Precompute invariant LDS addresses
+    my_relay_base = (half_grp == fx.Int32(0)).select(off_relay_0, off_relay_1)
+    # In CShuffle: wave w_rel writes its 4 tiles (64 cols) at w_rel * 64 * p_elem_bytes
+    # For each gi in 0..3, tt in 0..3: row = gi*16 + lane16, cols = w_rel*64 + tt*16 + 4*kgrp + [0..3]
+    rel_wr_base = (
+        my_relay_base
+        + lane16 * fx.Int32(relay_pitch)
+        + w_rel * fx.Int32(64 * p_elem_bytes)
+        + kgrp * fx.Int32(4 * p_elem_bytes)
+    )
+    # Merge read: w_rel owns 16 rows [w_rel*16 .. w_rel*16+15], m in 0..3 reads row 4*m + kgrp
+    n_vecs_per_row = 1 if cfg.p_dtype == "fp8" else 2
+    rel_rd_base = (
+        my_relay_base
+        + (w_rel * fx.Int32(16) + kgrp) * fx.Int32(relay_pitch)
+        + lane16 * fx.Int32(16 * n_vecs_per_row)
+    )
+    # DPP row_share lane for dst_row lookup: r=kgrp (0..3), m_lane = min(lane16, 3)
+    m_lane = (lane16 < fx.Int32(3)).select(lane16, fx.Int32(3))
+    my_dst_row_in_tile = w_rel * fx.Int32(16) + fx.Int32(4) * m_lane + kgrp
+
+    n_t = 4  # 4 x 16-col tiles per wave = 64 cols/wave
+
+    # Note on buf_dma_lds_16b: raw_ptr_buffer_load_async_lds takes wave-uniform lds_ptr + lane*16!
+    # Group 0 (4 waves = 256 threads = 4096B/chunk) loads the 64-row H tile into h_lds_slot.
+    def _load_h_tile_to_lds_and_meta(t_idx: fx.Int32, h_lds_slot: fx.Int32):
+        row0 = t_idx * fx.Int32(64)
+        total_bytes = 64 * I_h_bytes
+        n_chunks = (total_bytes + 4095) // 4096
+        tid_g0 = w_rel * fx.Int32(64) + lane
+        for ch in range_constexpr(n_chunks):
+            wave_byte_off = ch * 4096
+            lds_dst_w = h_lds_slot + fx.Int32(wave_byte_off) + w_rel * fx.Int32(1024)
+            t_byte = fx.Int32(wave_byte_off) + tid_g0 * fx.Int32(16)
+            r_loc = t_byte // fx.Int32(I_h_bytes)
+            c_byte = t_byte % fx.Int32(I_h_bytes)
+            in_bounds = t_byte < fx.Int32(total_bytes)
+            g_voff = in_bounds.select(
+                (row0 + r_loc) * fx.Int32(I_h_bytes) + c_byte, fx.Int32(cl.DROP_OFF)
+            )
+            isa.buf_dma_lds_16b(lds_dst_w, hq_rsrc, g_voff, 0, aux=isa.AUX_SC1)
+
+    # Helper to load hss [2*sn8_d], rw [4], dst_row [1] into Vectors/Int32
+    def _load_hss_rw_dst(t_idx: fx.Int32):
+        hs_flat = []
+        if const_expr(h_from_lds):
+            for rg in range_constexpr(2):
+                for c in range_constexpr(sn8_d):
+                    off = (
+                        hss_lds_off_i32
+                        + fx.Int32((rg * sn8_d + c) * 256)
+                        + lane * fx.Int32(4)
+                    )
+                    hs_flat.append(_lds_load_i32(off))
+        else:
+            for rg in range_constexpr(2):
+                for c in range_constexpr(sn8_d):
+                    soff = (
+                        t_idx * fx.Int32(2 * sn8_d) + fx.Int32(rg * sn8_d + c)
+                    ) * fx.Int32(256)
+                    hs_flat.append(
+                        isa.buf_load_i32(
+                            hss_rsrc, lane * fx.Int32(4), soff, aux=isa.AUX_SC1
+                        )
+                    )
+
+        row0 = t_idx * fx.Int32(64)
+        rw_flat = []
+        for gi in range_constexpr(4):
+            rw_flat.append(
+                isa.buf_load_i32(
+                    rw_rsrc,
+                    (row0 + fx.Int32(gi * 16) + lane16) * fx.Int32(4),
+                    0,
+                    aux=isa.AUX_SC1,
+                ).bitcast(fx.Float32)
+            )
+        dst_r = _resolve_dst_row(
+            sid_rsrc,
+            route_rsrc,
+            use_route_tbl,
+            row0 + my_dst_row_in_tile,
+            t_valid_i32,
+            cfg.topk,
+        )
+        return (
+            fx.Vector.from_elements(hs_flat, fx.Int32),
+            fx.Vector.from_elements(rw_flat, fx.Float32),
+            dst_r,
+        )
+
+    # Helper to load W2[e] and W2s[e] for current half_grp + w_rel into VGPRs
+    def _load_w2_vgpr(e_idx: fx.Int32):
+        w2_e_va = (
+            w2_va
+            + fx.Int64(e_idx) * fx.Int64(cfg.model_dim * I_w_bytes)
+            + fx.Int64(col_off_i32) * fx.Int64(I_w_bytes)
+        )
+        w2s_e_va = (
+            w2s_va
+            + fx.Int64(e_idx) * fx.Int64((cfg.model_dim // 32) * sn8_d * 256)
+            + fx.Int64((col_off_i32 // 32) * sn8_d * 256)
+        )
+        w2_rsrc = isa.buf_rsrc(w2_e_va, BD * I_w_bytes)
+        w2s_rsrc = isa.buf_rsrc(w2s_e_va, (BD // 32) * sn8_d * 256)
+
+        ws_list = []
+        for q in range_constexpr(2):  # 2 x 32-col scale groups per 64-col wave
+            q_list = []
+            for c in range_constexpr(sn8_d):
+                soff = (wave * fx.Int32(2) + fx.Int32(q)) * fx.Int32(
+                    sn8_d * 256
+                ) + fx.Int32(c * 256)
+                q_list.append(
+                    isa.buf_load_i32(w2s_rsrc, lane * fx.Int32(4), soff, aux=isa.AUX_NT)
+                )
+            ws_list.append(q_list)
+
+        w_list = []
+        for kb in range_constexpr(n_kb):
+            kb_list = []
+            is_tail = has_tail64 and (kb == n_kb - 1)
+            for tt in range_constexpr(n_t):
+                n_tile_off = (wave * fx.Int32(n_t) + fx.Int32(tt)) * fx.Int32(
+                    16 * I_w_bytes
+                )
+                if const_expr(not w_fp8):
+                    k_off = fx.Int32(kb * 1024)
+                    if const_expr(is_tail):
+                        voff = (lane < fx.Int32(32)).select(
+                            n_tile_off + k_off + lane * fx.Int32(16),
+                            fx.Int32(cl.DROP_OFF),
+                        )
+                    else:
+                        voff = n_tile_off + k_off + lane * fx.Int32(16)
+                    kb_list.append(isa.buf_load_v4i32(w2_rsrc, voff, 0, aux=isa.AUX_NT))
+                else:
+                    k_off0 = fx.Int32(kb * 2048)
+                    v0 = isa.buf_load_v4i32(
+                        w2_rsrc,
+                        n_tile_off + k_off0 + lane * fx.Int32(16),
+                        0,
+                        aux=isa.AUX_NT,
+                    )
+                    if const_expr(is_tail):
+                        v1 = fx.full(4, 0, fx.Int32)
+                    else:
+                        v1 = isa.buf_load_v4i32(
+                            w2_rsrc,
+                            n_tile_off + k_off0 + fx.Int32(1024) + lane * fx.Int32(16),
+                            0,
+                            aux=isa.AUX_NT,
+                        )
+                    kb_list.append(v0.shuffle(v1, list(range(8))))
+            w_list.append(kb_list)
+        return w_list, ws_list
+
+    # Helper to compute MFMAs for one M-tile from LDS H slot
+    def _run_c1_mfma(w_list, ws_list, hs_list, h_lds_slot: fx.Int32):
+        y_acc = [
+            [fx.full(4, 0.0, fx.Float32) for _ in range_constexpr(n_t)]
+            for _ in range_constexpr(4)
+        ]
+        for kb in range_constexpr(n_kb):
+            is_tail = has_tail64 and (kb == n_kb - 1)
+            kb_byte_off = kb * (64 // h_pack if use_32x32 else 128 // h_pack)
+            for gi in range_constexpr(4):
+                # Read H fragment [16 rows x BK] from LDS
+                h_base = h_lds_off_i32 if const_expr(h_from_lds) else h_lds_slot
+                if const_expr(not h_fp8):
+                    # 16 rows * 64 bytes: lane_row = gi*16 + lane16, col = kgrp * 16
+                    r_h = fx.Int32(gi * 16) + lane16
+                    c_h = fx.Int32(kb_byte_off) + kgrp * fx.Int32(16)
+                    if const_expr(is_tail):
+                        h_v4 = (lane < fx.Int32(32)).select(
+                            _lds_load_v4i32(h_base + r_h * fx.Int32(I_h_bytes) + c_h),
+                            fx.full(4, 0, fx.Int32),
+                        )
+                    else:
+                        h_v4 = _lds_load_v4i32(h_base + r_h * fx.Int32(I_h_bytes) + c_h)
+                    h_frag = h_v4
+                else:
+                    r_h = fx.Int32(gi * 16) + lane16
+                    c_h0 = fx.Int32(kb_byte_off) + kgrp * fx.Int32(16)
+                    v0 = _lds_load_v4i32(h_base + r_h * fx.Int32(I_h_bytes) + c_h0)
+                    if const_expr(is_tail):
+                        v1 = fx.full(4, 0, fx.Int32)
+                    else:
+                        v1 = _lds_load_v4i32(
+                            h_base + r_h * fx.Int32(I_h_bytes) + c_h0 + fx.Int32(64)
+                        )
+                    h_frag = v0.shuffle(v1, list(range(8)))
+
+                isa.wait_lgkmcnt(0)
+                hs_i32 = fx.Int32(hs_list[(gi // 2) * sn8_d + (kb // 2)])
+                for tt in range_constexpr(n_t):
+                    osa = (kb % 2) * 2 + (tt % 2)
+                    osb = (kb % 2) * 2 + (gi % 2)
+                    y_acc[gi][tt] = _emit_16x16_step(
+                        w_list[kb][tt],
+                        h_frag,
+                        y_acc[gi][tt],
+                        ws_list[tt // 2][kb // 2],
+                        hs_i32,
+                        w_fp8=w_fp8,
+                        h_fp8=h_fp8,
+                        opsel_w=osa,
+                        opsel_h=osb,
+                    )
+        return y_acc
+
+    # Helper to write C1 epilogue into LDS (scalar rw mul + permlane amax + CShuffle write)
+    def _write_c1_lds(y_acc, rw_list, s8_lds_slot: fx.Int32):
+        # 1. Multiply by routing weight using scalar v_mul_f32 (0 v_pk_*_f32 in MFMA shadow!)
+        for gi in range_constexpr(4):
+            rw_gi = fx.Float32(rw_list[gi])
+            for tt in range_constexpr(n_t):
+                elems = [
+                    isa.v_mul_f32_scalar(fx.Float32(y_acc[gi][tt][v]), rw_gi)
+                    for v in range_constexpr(4)
+                ]
+                y_acc[gi][tt] = fx.Vector.from_elements(elems, fx.Float32)
+
+        # 2. Quantize & write CShuffle LDS (+ S8 LDS for fp8)
+        for gi in range_constexpr(4):
+            if const_expr(cfg.p_dtype == "fp8"):
+                for q in range_constexpr(2):
+                    amax_loc = fx.Float32(0.0)
+                    for j in range_constexpr(2):
+                        for v in range_constexpr(4):
+                            amax_loc = amax_loc.maximumf(
+                                fmath.absf(fx.Float32(y_acc[gi][2 * q + j][v]))
+                            )
+                    am_i = amax_loc.bitcast(fx.Int32)
+                    p16_a, p16_b = isa.permlane16_swap_b32(am_i, am_i)
+                    am16 = (
+                        p16_a.bitcast(fx.Float32)
+                        .maximumf(p16_b.bitcast(fx.Float32))
+                        .bitcast(fx.Int32)
+                    )
+                    p32_a, p32_b = isa.permlane32_swap_b32(am16, am16)
+                    amax32 = p32_a.bitcast(fx.Float32).maximumf(
+                        p32_b.bitcast(fx.Float32)
+                    )
+                    e8, qscale = isa.e8m0_from_amax_fp8(amax32)
+                    s8_row = fx.Int32(gi * 16) + lane16
+                    s8_col = w_rel * fx.Int32(2) + fx.Int32(q) + half_grp * fx.Int32(8)
+                    s8_col_all = (kgrp == fx.Int32(0)).select(s8_col, fx.Int32(16))
+                    _lds_store_i8(
+                        s8_lds_slot + s8_row * fx.Int32(32) + s8_col_all, fx.Int8(e8)
+                    )
+                    for j in range_constexpr(2):
+                        pk4 = isa.pack_fp8x4_f32(
+                            [
+                                fx.Float32(y_acc[gi][2 * q + j][v])
+                                for v in range_constexpr(4)
+                            ],
+                            qscale,
+                        )
+                        c_off = (2 * q + j) * 16
+                        _lds_store_i32(
+                            rel_wr_base + fx.Int32(gi * 16 * relay_pitch + c_off), pk4
+                        )
+            else:
+                for tt in range_constexpr(n_t):
+                    b0 = _f32_to_bf16_bits(fx.Float32(y_acc[gi][tt][0]))
+                    b1 = _f32_to_bf16_bits(fx.Float32(y_acc[gi][tt][1]))
+                    b2 = _f32_to_bf16_bits(fx.Float32(y_acc[gi][tt][2]))
+                    b3 = _f32_to_bf16_bits(fx.Float32(y_acc[gi][tt][3]))
+                    w0 = b0 | (b1 << fx.Int32(16))
+                    w1 = b2 | (b3 << fx.Int32(16))
+                    c_off = tt * 16 * 2
+                    _lds_store_i32(
+                        rel_wr_base + fx.Int32(gi * 16 * relay_pitch + c_off), w0
+                    )
+                    _lds_store_i32(
+                        rel_wr_base + fx.Int32(gi * 16 * relay_pitch + c_off + 4), w1
+                    )
+        isa.wait_lgkmcnt(0)
+
+    # Helper to read CShuffle LDS and issue P8/P16 stores via DPP row_share:0..3
+    def _issue_c1_p_stores(dst_r: fx.Int32):
+        row_bytes = BD * p_elem_bytes
+        base_b = dst_r * fx.Int32(row_bytes) + half_grp * fx.Int32(256 * p_elem_bytes)
+        for m in range_constexpr(4):
+            r_m = isa.dpp_row_share_b32(dst_r, m)
+            b_m = isa.dpp_row_share_b32(base_b, m) + lane16 * fx.Int32(
+                16 * n_vecs_per_row
+            )
+            valid_r = (r_m >= fx.Int32(0)) & (r_m < m_partial_rows_i32)
+            for s_idx in range_constexpr(n_vecs_per_row):
+                v4 = _lds_load_v4i32(
+                    rel_rd_base + fx.Int32(m * 4 * relay_pitch + s_idx * 16)
+                )
+                isa.wait_lgkmcnt(0)
+                voff = valid_r.select(b_m + fx.Int32(s_idx * 16), fx.Int32(cl.DROP_OFF))
+                isa.buf_store_v4i32(v4, p_rsrc, voff, 0, aux=p_aux)
+
+    def _flush_c1_s8(t_flush: fx.Int32, s8_lds_slot: fx.Int32):
+        if (
+            const_expr(cfg.p_dtype == "fp8")
+            and half_grp == fx.Int32(0)
+            and lane < fx.Int32(16)
+        ):
+            row_idx = t_flush * fx.Int32(64) + w_rel * fx.Int32(16) + lane
+            s8_dst_r = _resolve_dst_row(
+                sid_rsrc, route_rsrc, use_route_tbl, row_idx, t_valid_i32, cfg.topk
+            )
+            s8_v4 = _lds_load_v4i32(
+                s8_lds_slot + (w_rel * fx.Int32(16) + lane) * fx.Int32(32)
+            )
+            isa.wait_lgkmcnt(0)
+            s8_valid = (s8_dst_r >= fx.Int32(0)) & (s8_dst_r < m_partial_rows_i32)
+            s8_voff = s8_valid.select(
+                s8_dst_r * fx.Int32(s8_stride), fx.Int32(cl.DROP_OFF)
+            )
+            isa.buf_store_v4i32(s8_v4, s8_rsrc, s8_voff, 0, aux=p_aux)
+
+    # Main active-expert loop
+    while a_idx >= fx.Int32(0):
+        e_idx = isa._uni_i32(fx.Int32(active_exps_ptr[a_idx]))
+        t_start = isa._uni_i32(fx.Int32(exp_offs_ptr[e_idx]))
+        t_end = isa._uni_i32(fx.Int32(exp_offs_ptr[e_idx + fx.Int32(1)]))
+
+        w_cur, ws_cur = _load_w2_vgpr(e_idx)
+        if t_start < t_end:
+            if half_grp == fx.Int32(0):
+                _load_h_tile_to_lds_and_meta(t_start, off_h_0)
+            hs_cur, rw_cur, dst_cur = _load_hss_rw_dst(t_start)
+            isa.wait_vmcnt(0)
+            isa.s_barrier()
+
+            # Group 1 enters 1-step stagger barrier so Group 0 leads by 1 half-step
+            if half_grp == fx.Int32(1):
+                isa.s_barrier()
+
+            t_m = t_start
+            slot_par = fx.Int32(0)
+            s8_idx = fx.Int32(0)
+            dst_prev = dst_cur
+            while t_m < t_end:
+                h_cur_slot = (slot_par == fx.Int32(0)).select(off_h_0, off_h_1)
+                h_nxt_slot = (slot_par == fx.Int32(0)).select(off_h_1, off_h_0)
+                s8_cur_slot = (s8_idx == fx.Int32(0)).select(
+                    off_s8_0, (s8_idx == fx.Int32(1)).select(off_s8_1, off_s8_2)
+                )
+                s8_m2_idx = (s8_idx + fx.Int32(1)) % fx.Int32(3)
+                s8_m2_slot = (s8_m2_idx == fx.Int32(0)).select(
+                    off_s8_0, (s8_m2_idx == fx.Int32(1)).select(off_s8_1, off_s8_2)
+                )
+
+                isa.s_setprio(1)
+                y_acc = _run_c1_mfma(w_cur, ws_cur, hs_cur, h_cur_slot)
+                isa.s_setprio(0)
+
+                # Stagger barrier: partner half has now finished Epi_write_LDS(t_m - 1)
+                isa.s_barrier()
+
+                # Both halves have finished t_m - 2's S8 writes; flush t_m - 2's S8 before loads
+                if t_m >= t_start + fx.Int32(2):
+                    _flush_c1_s8(t_m - fx.Int32(2), s8_m2_slot)
+
+                t_nxt = t_m + fx.Int32(1)
+                has_nxt = t_nxt < t_end
+                t_load = has_nxt.select(t_nxt, t_m)
+                # Loads-before-stores: issue t_nxt loads BEFORE t_m - 1 P8/P16 stores!
+                if has_nxt and half_grp == fx.Int32(0):
+                    _load_h_tile_to_lds_and_meta(t_nxt, h_nxt_slot)
+                hs_nxt, rw_nxt, dst_nxt = _load_hss_rw_dst(t_load)
+
+                # Issue t_m - 1 P8/P16 stores (from OFF_RELAY written before the barrier!)
+                if t_m > t_start:
+                    _issue_c1_p_stores(dst_prev)
+
+                # Write t_m's CShuffle + S8 into LDS (safe after _issue_c1_p_stores read OFF_RELAY)
+                _write_c1_lds(y_acc, rw_cur, s8_cur_slot)
+
+                # Drain t_nxt loads while t_m - 1 stores drain under next MFMAs
+                if t_m > t_start:
+                    isa.wait_vmcnt(4 if cfg.p_dtype == "fp8" else 8)
+                else:
+                    isa.wait_vmcnt(0)
+
+                dst_prev = dst_cur
+                hs_cur, rw_cur, dst_cur = hs_nxt, rw_nxt, dst_nxt
+                t_m = t_nxt
+                slot_par = slot_par ^ fx.Int32(1)
+                s8_idx = (s8_idx + fx.Int32(1)) % fx.Int32(3)
+
+            if half_grp == fx.Int32(0):
+                isa.s_barrier()
+            isa.s_barrier()
+            # Issue final tile t_end - 1's P8/P16 stores & flush remaining S8 tiles
+            _issue_c1_p_stores(dst_prev)
+            if t_end - t_start >= fx.Int32(2):
+                s8_m2_fin_idx = (s8_idx + fx.Int32(1)) % fx.Int32(3)
+                s8_m2_fin_slot = (s8_m2_fin_idx == fx.Int32(0)).select(
+                    off_s8_0, (s8_m2_fin_idx == fx.Int32(1)).select(off_s8_1, off_s8_2)
+                )
+                _flush_c1_s8(t_end - fx.Int32(2), s8_m2_fin_slot)
+            s8_m1_fin_idx = (s8_idx + fx.Int32(2)) % fx.Int32(3)
+            s8_m1_fin_slot = (s8_m1_fin_idx == fx.Int32(0)).select(
+                off_s8_0, (s8_m1_fin_idx == fx.Int32(1)).select(off_s8_1, off_s8_2)
+            )
+            _flush_c1_s8(t_end - fx.Int32(1), s8_m1_fin_slot)
+            isa.wait_vmcnt_barrier(0)
+
+        a_idx = _claim_next_active_expert(
+            ctrl_slot_va,
+            cl.CTRL_GEMM2_XCD_CUR_BASE
+            + (win_idx_i32 & fx.Int32(cl.CTRL_MAX_WINS - 1)) * 256,
+            num_active_exps_i32,
+            xcd,
+            off_claim,
+            wave,
+            lane,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Mode C2 & C3: Long-K 4+4 M-Half Ping-Pong (BN_D=256, BK=128) & Fused LDS-H
+# ---------------------------------------------------------------------------
+@flyc.jit
+def _emit_mode_c2_or_c3(
+    lds_base_i32: fx.Int32,
+    hq_va: fx.Int64,
+    hss_va: fx.Int64,
+    w2_va: fx.Int64,
+    w2s_va: fx.Int64,
+    sorted_ids_va: fx.Int64,
+    sorted_weights_va: fx.Int64,
+    exp_tile_offs_va: fx.Int64,
+    active_exps_va: fx.Int64,
+    num_active_exps_i32: fx.Int32,
+    route_dst_row_va: fx.Int64,
+    p_out_va: fx.Int64,
+    s8_out_va: fx.Int64,
+    ctrl_slot_va: fx.Int64,
+    win_idx_i32: fx.Int32,
+    col_off_i32: fx.Int32,
+    m_partial_rows_i32: fx.Int32,
+    t_valid_i32: fx.Int32,
+    *,
+    cfg: Gemm2Config,
+    h_from_lds: bool,
+    h_lds_off_i32: fx.Int32,
+    hss_lds_off_i32: fx.Int32,
+    s_tile_i32: fx.Int32 | int | None = None,
+    expert_id_i32: fx.Int32 | int | None = None,
+    use_g2_mgroup_tab: bool = False,
+    g2_mgroup_tab_va: fx.Int64 | int = 0,
+    total_g2_tiles_va: fx.Int64 | int = 0,
+) -> None:
+    tid = fx.Int32(gpu.thread_id("x"))
+    wave = tid.shrui(fx.Int32(6))
+    lane = tid & fx.Int32(63)
+    lane16 = lane & fx.Int32(15)
+    kgrp = lane.shrui(fx.Int32(4))
+    m_half = wave.shrui(fx.Int32(2))  # 0 (waves 0..3) or 1 (waves 4..7)
+    w_rel = wave & fx.Int32(3)  # 0..3 -> 64 cols/wave inside BN_D=256
+
+    I_loc = cfg.inter_dim_loc
+    BD = cfg.bd_win
+    BM_total = cfg.bm_total
+    BM_half = max(16, BM_total // 2) if BM_total >= 32 else BM_total
+    m_chunks = max(1, BM_half // 16)
+    BN_D = 256
+    n_subtiles = BD // BN_D
+    n_t = 4  # 4 x 16-col tiles per wave = 64 cols/wave
+
+    h_fp8 = cfg.h_dtype == "fp8"
+    w_fp8 = cfg.w2_dtype == "fp8"
+    h_pack = 1 if h_fp8 else 2
+    w_pack = 1 if w_fp8 else 2
+    I_h_bytes = I_loc // h_pack
+    I_w_bytes = I_loc // w_pack
+    sn8_d = ((I_loc // 32) + 7) // 8
+
+    bk = 64 if cfg.mfma_shape == "32x32x64" else 128
+    n_kb = (I_loc // 64) if cfg.mfma_shape == "32x32x64" else ((I_loc + 127) // 128)
+    has_tail64 = (cfg.mfma_shape != "32x32x64") and (I_loc % 128 == 64)
+    bk_h_bytes = bk // h_pack
+    bk_w_bytes = bk // w_pack
+
+    p_aux = isa.AUX_SC1_NT if cfg.p_streaming_nt else isa.AUX_SC1
+    p_elem_bytes = 1 if cfg.p_dtype == "fp8" else 2
+    s8_stride = cl.s8_row_stride(BD)
+
+    # LDS layout (K-loop aliases CShuffle relay to stay <= 128 KiB!)
+    h_slot_bytes = BM_total * bk_h_bytes
+    w_slot_bytes = BN_D * bk_w_bytes
+    off_w_0 = lds_base_i32
+    off_w_1 = off_w_0 + fx.Int32(w_slot_bytes)
+    off_h_0 = off_w_1 + fx.Int32(w_slot_bytes)
+    off_h_1 = off_h_0 + fx.Int32(0 if h_from_lds else h_slot_bytes)
+    off_claim = off_h_1 + fx.Int32(0 if h_from_lds else h_slot_bytes)
+
+    relay_pitch = 256 + 16 if cfg.p_dtype == "fp8" else 512 + 16
+    off_relay = lds_base_i32
+    k_loop_bytes = (0 if h_from_lds else 2 * h_slot_bytes) + 2 * w_slot_bytes
+    off_s8_half = lds_base_i32 + fx.Int32(
+        max(k_loop_bytes, BM_total * relay_pitch) + 64
+    )
+
+    # Global SRDs (bounded <= 0x7FFFF000 so DROP_OFF = 0x7FFFFFF0 is hardware-OOB)
+    hq_rsrc = isa.buf_rsrc(hq_va, 0x7FFFF000)
+    hss_rsrc = isa.buf_rsrc(hss_va, 0x7FFFF000)
+    use_route_tbl = cfg.compact_partials
+    sid_ptr = fx.inttoptr(
+        fx.PointerType.get(T.i32, fx.AddressSpace.Global, 4), sorted_ids_va
+    )
+    route_ptr = fx.inttoptr(
+        fx.PointerType.get(T.i32, fx.AddressSpace.Global, 4),
+        route_dst_row_va if use_route_tbl else sorted_ids_va,
+    )
+    rw_ptr = fx.inttoptr(
+        fx.PointerType.get(T.f32, fx.AddressSpace.Global, 4), sorted_weights_va
+    )
+    p_num_rec = fx.Int64(m_partial_rows_i32) * fx.Int64(BD * p_elem_bytes)
+    s8_num_rec = fx.Int64(m_partial_rows_i32) * fx.Int64(s8_stride)
+
+    xcd = isa.hw_xcc_id()
+    exp_offs_ptr = fx.inttoptr(
+        fx.PointerType.get(T.i32, fx.AddressSpace.Global, 4), exp_tile_offs_va
+    )
+    active_exps_ptr = fx.inttoptr(
+        fx.PointerType.get(T.i32, fx.AddressSpace.Global, 4), active_exps_va
+    )
+
+    rows_per_wave = max(4, BM_half // 4)
+    m_quads_per_wave = min(4, max(1, rows_per_wave // 4))
+    m_lane = (lane16 < fx.Int32(m_quads_per_wave - 1)).select(
+        lane16, fx.Int32(m_quads_per_wave - 1)
+    )
+    half_row_base = m_half * fx.Int32(BM_half)
+
+    def _load_w2_to_lds(w2_rsrc, kb_idx: fx.Int32, w_lds_slot: fx.Int32):
+        # Load [BN_D=256, bk_w_bytes] from preshuffled W2 into LDS using 4 waves (4096B/chunk).
+        total_bytes = BN_D * bk_w_bytes
+        n_chunks = total_bytes // 4096
+        k16_per_kb = bk_w_bytes // 16
+        tid_g = w_rel * fx.Int32(64) + lane
+        for ch in range_constexpr(n_chunks):
+            wave_off = ch * 4096
+            lds_dst_w = w_lds_slot + fx.Int32(wave_off) + w_rel * fx.Int32(1024)
+            t_byte = fx.Int32(wave_off) + tid_g * fx.Int32(16)
+            tile_idx = t_byte.shrui(fx.Int32(4))  # 16B unit index
+            row16 = tile_idx & fx.Int32(15)
+            k16_u = (tile_idx.shrui(fx.Int32(4))) % fx.Int32(k16_per_kb)
+            n16_u = tile_idx // fx.Int32(16 * k16_per_kb)
+            g_voff_base = (
+                n16_u * fx.Int32(16 * I_w_bytes)
+                + (kb_idx * fx.Int32(k16_per_kb) + k16_u) * fx.Int32(256)
+                + row16 * fx.Int32(16)
+            )
+            if const_expr(has_tail64):
+                is_tail_oop = (kb_idx == fx.Int32(n_kb - 1)) & (
+                    k16_u >= fx.Int32(k16_per_kb // 2)
+                )
+                g_voff_seq = is_tail_oop.select(fx.Int32(cl.DROP_OFF), g_voff_base)
+            else:
+                g_voff_seq = g_voff_base
+            isa.buf_dma_lds_16b(lds_dst_w, w2_rsrc, g_voff_seq, 0, aux=isa.AUX_NT)
+
+    def _load_h_to_lds(
+        row0: fx.Int32, row_end: fx.Int32, kb_idx: fx.Int32, h_lds_slot: fx.Int32
+    ):
+        if const_expr(not h_from_lds):
+            total_bytes = BM_total * bk_h_bytes
+            n_chunks = (total_bytes + 4095) // 4096
+            tid_g = w_rel * fx.Int32(64) + lane
+            for ch in range_constexpr(n_chunks):
+                wave_off = ch * 4096
+                lds_dst_w = h_lds_slot + fx.Int32(wave_off) + w_rel * fx.Int32(1024)
+                t_byte = fx.Int32(wave_off) + tid_g * fx.Int32(16)
+                r_loc = t_byte // fx.Int32(bk_h_bytes)
+                c_loc = t_byte % fx.Int32(bk_h_bytes)
+                r_abs = row0 + r_loc
+                in_b = (t_byte < fx.Int32(total_bytes)) & (r_abs < row_end)
+                g_voff = in_b.select(
+                    r_abs * fx.Int32(I_h_bytes) + kb_idx * fx.Int32(bk_h_bytes) + c_loc,
+                    fx.Int32(cl.DROP_OFF),
+                )
+                isa.buf_dma_lds_16b(lds_dst_w, hq_rsrc, g_voff, 0, aux=isa.AUX_SC1)
+
+    def _resolve_dst_row_c2(s_pos: fx.Int32) -> fx.Int32:
+        if const_expr(use_route_tbl):
+            return fx.Int32(route_ptr[s_pos])
+        sid = fx.Int32(sid_ptr[s_pos])
+        tok = sid & fx.Int32(0xFFFFFF)
+        slot = sid.shrui(fx.Int32(24))
+        valid = fx.Uint32(tok) < fx.Uint32(t_valid_i32)
+        return valid.select(tok * fx.Int32(cfg.topk) + slot, fx.Int32(-1))
+
+    def _process_tile_c2(e_idx: fx.Int32, row0: fx.Int32, row_end: fx.Int32):
+        w2_e_base = w2_va + fx.Int64(e_idx) * fx.Int64(cfg.model_dim * I_w_bytes)
+        w2s_e_base = w2s_va + fx.Int64(e_idx) * fx.Int64(
+            (cfg.model_dim // 32) * sn8_d * 256
+        )
+
+        n_sub_rt = fx.Int32(0)
+        while n_sub_rt < fx.Int32(n_subtiles):
+            n_col_abs = col_off_i32 + n_sub_rt * fx.Int32(BN_D)
+            w2_sub_rsrc = isa.buf_rsrc(
+                w2_e_base + fx.Int64(n_col_abs) * fx.Int64(I_w_bytes), BN_D * I_w_bytes
+            )
+
+            y_rmem = [
+                fx.make_rmem_tensor(4, fx.Float32)
+                for _ in range_constexpr(m_chunks * n_t)
+            ]
+            for idx_y in range_constexpr(m_chunks * n_t):
+                y_rmem[idx_y].store(fx.full(4, 0.0, fx.Float32))
+
+            # Prime kb = 0 (both halves load W2[0] and H[0] cooperatively)
+            if m_half == fx.Int32(0):
+                _load_w2_to_lds(w2_sub_rsrc, fx.Int32(0), off_w_0)
+            else:
+                _load_h_to_lds(row0, row_end, fx.Int32(0), off_h_0)
+            isa.wait_vmcnt_barrier(0)
+
+            def _emit_kb_step(
+                kb_val: fx.Int32,
+                kb_par_c: int,
+                is_tail_c: bool,
+                n_col_c: fx.Int32 = n_col_abs,
+                w2_r_c=w2_sub_rsrc,
+                y_r_c=y_rmem,
+            ):
+                kb_half = kb_val.shrui(fx.Int32(1))
+                w_cur_slot = off_w_0 if kb_par_c == 0 else off_w_1
+                h_cur_slot = off_h_0 if kb_par_c == 0 else off_h_1
+                w_nxt_slot = off_w_1 if kb_par_c == 0 else off_w_0
+                h_nxt_slot = off_h_1 if kb_par_c == 0 else off_h_0
+
+                w2s_sub_rsrc = isa.buf_rsrc(
+                    w2s_e_base
+                    + fx.Int64((n_col_c // fx.Int32(32)) * fx.Int32(sn8_d * 256)),
+                    (BN_D // 32) * sn8_d * 256,
+                )
+                ws_list = []
+                for q in range_constexpr(2):
+                    soff = (w_rel * fx.Int32(2) + fx.Int32(q)) * fx.Int32(
+                        sn8_d * 256
+                    ) + kb_half * fx.Int32(256)
+                    ws_list.append(
+                        isa.buf_load_i32(
+                            w2s_sub_rsrc, lane * fx.Int32(4), soff, aux=isa.AUX_NT
+                        )
+                    )
+
+                hs_list = []
+                for rg in range_constexpr(max(1, BM_half // 32)):
+                    if const_expr(h_from_lds):
+                        rg_abs = half_row_base // fx.Int32(32) + fx.Int32(rg)
+                        off = (
+                            hss_lds_off_i32
+                            + (rg_abs * fx.Int32(sn8_d) + kb_half) * fx.Int32(256)
+                            + lane * fx.Int32(4)
+                        )
+                        hs_list.append(_lds_load_i32(off))
+                    else:
+                        r_hss = row0 + half_row_base + fx.Int32(rg * 32)
+                        rg_abs = r_hss // fx.Int32(32)
+                        soff = (rg_abs * fx.Int32(sn8_d) + kb_half) * fx.Int32(256)
+                        hss_voff = (r_hss < row_end).select(
+                            lane * fx.Int32(4), fx.Int32(cl.DROP_OFF)
+                        )
+                        hs_list.append(
+                            isa.buf_load_i32(hss_rsrc, hss_voff, soff, aux=isa.AUX_SC1)
+                        )
+
+                if m_half == fx.Int32(0):
+                    isa.wait_vmcnt(0)
+                    isa.wait_lgkmcnt(0)
+
+                def _run_c2_mfma_half():
+                    isa.s_setprio(1)
+                    for q_t in range_constexpr(2):
+                        w_loc = []
+                        for j_t in range_constexpr(2):
+                            tt = q_t * 2 + j_t
+                            n_tile_base = w_cur_slot + (
+                                w_rel * fx.Int32(n_t) + fx.Int32(tt)
+                            ) * fx.Int32(16 * bk_w_bytes)
+                            if const_expr(not w_fp8):
+                                w_v4 = (
+                                    (lane < fx.Int32(32)).select(
+                                        _lds_load_v4i32(
+                                            n_tile_base + lane * fx.Int32(16)
+                                        ),
+                                        fx.full(4, 0, fx.Int32),
+                                    )
+                                    if is_tail_c
+                                    else _lds_load_v4i32(
+                                        n_tile_base + lane * fx.Int32(16)
+                                    )
+                                )
+                                w_loc.append(w_v4)
+                            else:
+                                v0 = _lds_load_v4i32(n_tile_base + lane * fx.Int32(16))
+                                v1 = (
+                                    fx.full(4, 0, fx.Int32)
+                                    if is_tail_c
+                                    else _lds_load_v4i32(
+                                        n_tile_base
+                                        + fx.Int32(1024)
+                                        + lane * fx.Int32(16)
+                                    )
+                                )
+                                w_loc.append(v0.shuffle(v1, list(range(8))))
+                        for gi in range_constexpr(m_chunks):
+                            h_row = half_row_base + fx.Int32(gi * 16) + lane16
+                            if const_expr(h_from_lds):
+                                h_base_gi = (
+                                    h_lds_off_i32
+                                    + h_row * fx.Int32(I_h_bytes)
+                                    + kb_val * fx.Int32(bk_h_bytes)
+                                )
+                            else:
+                                h_base_gi = h_cur_slot + h_row * fx.Int32(bk_h_bytes)
+                            if const_expr(not h_fp8):
+                                h_frag = (
+                                    (lane < fx.Int32(32)).select(
+                                        _lds_load_v4i32(
+                                            h_base_gi + kgrp * fx.Int32(16)
+                                        ),
+                                        fx.full(4, 0, fx.Int32),
+                                    )
+                                    if is_tail_c
+                                    else _lds_load_v4i32(
+                                        h_base_gi + kgrp * fx.Int32(16)
+                                    )
+                                )
+                            else:
+                                hv0 = _lds_load_v4i32(h_base_gi + kgrp * fx.Int32(16))
+                                hv1 = (
+                                    fx.full(4, 0, fx.Int32)
+                                    if is_tail_c
+                                    else _lds_load_v4i32(
+                                        h_base_gi + kgrp * fx.Int32(16) + fx.Int32(64)
+                                    )
+                                )
+                                h_frag = hv0.shuffle(hv1, list(range(8)))
+                            isa.wait_lgkmcnt(0)
+                            hs_i32 = hs_list[gi // 2] if BM_half >= 32 else hs_list[0]
+                            for j_t in range_constexpr(2):
+                                tt = q_t * 2 + j_t
+                                idx_y = gi * n_t + tt
+                                y_r_c[idx_y].store(
+                                    _emit_16x16_step(
+                                        w_loc[j_t],
+                                        h_frag,
+                                        y_r_c[idx_y].load(),
+                                        ws_list[tt // 2],
+                                        hs_i32,
+                                        w_fp8=w_fp8,
+                                        h_fp8=h_fp8,
+                                        opsel_w=kb_par_c * 2 + (tt % 2),
+                                        opsel_h=kb_par_c * 2 + (gi % 2),
+                                    )
+                                )
+                    isa.s_setprio(0)
+
+                if m_half == fx.Int32(0):
+                    _run_c2_mfma_half()
+                else:
+                    if kb_val + fx.Int32(1) < fx.Int32(n_kb):
+                        _load_w2_to_lds(w2_r_c, kb_val + fx.Int32(1), w_nxt_slot)
+                        _load_h_to_lds(row0, row_end, kb_val + fx.Int32(1), h_nxt_slot)
+                isa.s_barrier()
+                if m_half == fx.Int32(1):
+                    isa.wait_lgkmcnt(0)
+                    _run_c2_mfma_half()
+                isa.wait_vmcnt_barrier(0)
+
+            n_kb_even = (n_kb // 2) * 2
+            kb_rt = fx.Int32(0)
+            while kb_rt < fx.Int32(n_kb_even):
+                _emit_kb_step(kb_rt, 0, False)
+                _emit_kb_step(kb_rt + fx.Int32(1), 1, False)
+                kb_rt = kb_rt + fx.Int32(2)
+            if const_expr(n_kb % 2 == 1):
+                _emit_kb_step(fx.Int32(n_kb - 1), 0, has_tail64)
+
+            # Epilogue for this N-subtile (all 8 waves synchronous; LDS relay aliases K-loop!)
+            p_rsrc = isa.buf_rsrc(p_out_va, p_num_rec)
+            s8_rsrc = (
+                isa.buf_rsrc(s8_out_va, s8_num_rec) if cfg.p_dtype == "fp8" else p_rsrc
+            )
+            row_bytes = BD * p_elem_bytes
+            n_vecs_per_row = 1 if cfg.p_dtype == "fp8" else 2
+            for gi in range_constexpr(m_chunks):
+                r_rw = row0 + half_row_base + fx.Int32(gi * 16) + lane16
+                rw_gi = fx.Float32(0.0)
+                if r_rw < row_end:
+                    rw_gi = fx.Float32(rw_ptr[r_rw])
+                y_gi = []
+                for tt in range_constexpr(n_t):
+                    yv = y_rmem[gi * n_t + tt].load()
+                    elems = [
+                        isa.v_mul_f32_scalar(fx.Float32(yv[v]), rw_gi)
+                        for v in range_constexpr(4)
+                    ]
+                    y_gi.append(fx.Vector.from_elements(elems, fx.Float32))
+
+                # Write CShuffle to off_relay + (half_row_base + gi*16 + lane16) * relay_pitch
+                wr_base = (
+                    off_relay
+                    + (half_row_base + fx.Int32(gi * 16) + lane16)
+                    * fx.Int32(relay_pitch)
+                    + w_rel * fx.Int32(64 * p_elem_bytes)
+                    + kgrp * fx.Int32(4 * p_elem_bytes)
+                )
+                if const_expr(cfg.p_dtype == "fp8"):
+                    for q in range_constexpr(2):
+                        amax_loc = fx.Float32(0.0)
+                        for j in range_constexpr(2):
+                            for v in range_constexpr(4):
+                                amax_loc = amax_loc.maximumf(
+                                    fmath.absf(fx.Float32(y_gi[2 * q + j][v]))
+                                )
+                        am_i = amax_loc.bitcast(fx.Int32)
+                        p16_a, p16_b = isa.permlane16_swap_b32(am_i, am_i)
+                        am16 = (
+                            p16_a.bitcast(fx.Float32)
+                            .maximumf(p16_b.bitcast(fx.Float32))
+                            .bitcast(fx.Int32)
+                        )
+                        p32_a, p32_b = isa.permlane32_swap_b32(am16, am16)
+                        amax32 = p32_a.bitcast(fx.Float32).maximumf(
+                            p32_b.bitcast(fx.Float32)
+                        )
+                        e8, qscale = isa.e8m0_from_amax_fp8(amax32)
+                        s8_r = half_row_base + fx.Int32(gi * 16) + lane16
+                        s8_c = (
+                            (n_sub_rt & fx.Int32(1)) * fx.Int32(8)
+                            + w_rel * fx.Int32(2)
+                            + fx.Int32(q)
+                        )
+                        s8_c_all = (kgrp == fx.Int32(0)).select(s8_c, fx.Int32(16))
+                        _lds_store_i8(
+                            off_s8_half + s8_r * fx.Int32(32) + s8_c_all, fx.Int8(e8)
+                        )
+                        for j in range_constexpr(2):
+                            pk4 = isa.pack_fp8x4_f32(
+                                [
+                                    fx.Float32(y_gi[2 * q + j][v])
+                                    for v in range_constexpr(4)
+                                ],
+                                qscale,
+                            )
+                            _lds_store_i32(wr_base + fx.Int32((2 * q + j) * 16), pk4)
+                else:
+                    for tt in range_constexpr(n_t):
+                        b0 = _f32_to_bf16_bits(fx.Float32(y_gi[tt][0]))
+                        b1 = _f32_to_bf16_bits(fx.Float32(y_gi[tt][1]))
+                        b2 = _f32_to_bf16_bits(fx.Float32(y_gi[tt][2]))
+                        b3 = _f32_to_bf16_bits(fx.Float32(y_gi[tt][3]))
+                        w0 = b0 | (b1 << fx.Int32(16))
+                        w1 = b2 | (b3 << fx.Int32(16))
+                        _lds_store_i32(wr_base + fx.Int32(tt * 16 * 2), w0)
+                        _lds_store_i32(wr_base + fx.Int32(tt * 16 * 2 + 4), w1)
+
+            isa.wait_lgkmcnt(0)
+            isa.s_barrier()
+
+            # Read CShuffle & store via DPP row_share:0..m_quads_per_wave-1
+            n_row_quads = max(1, rows_per_wave // 16)
+            for rq in range_constexpr(n_row_quads):
+                row_in_half = (
+                    w_rel * fx.Int32(rows_per_wave)
+                    + fx.Int32(rq * 16)
+                    + fx.Int32(4) * m_lane
+                    + kgrp
+                )
+                r_abs_c = row0 + half_row_base + row_in_half
+                dst_r = fx.Int32(-1)
+                if r_abs_c < row_end:
+                    dst_r = _resolve_dst_row_c2(r_abs_c)
+                base_b = dst_r * fx.Int32(row_bytes) + n_sub_rt * fx.Int32(
+                    BN_D * p_elem_bytes
+                )
+                for m in range_constexpr(m_quads_per_wave):
+                    r_m = isa.dpp_row_share_b32(dst_r, m)
+                    b_m = isa.dpp_row_share_b32(base_b, m) + lane16 * fx.Int32(
+                        16 * n_vecs_per_row
+                    )
+                    valid_r = (r_m >= fx.Int32(0)) & (r_m < m_partial_rows_i32)
+                    lds_r = (
+                        half_row_base
+                        + w_rel * fx.Int32(rows_per_wave)
+                        + fx.Int32(rq * 16 + m * 4)
+                        + kgrp
+                    )
+                    for s_idx in range_constexpr(n_vecs_per_row):
+                        v4 = _lds_load_v4i32(
+                            off_relay
+                            + lds_r * fx.Int32(relay_pitch)
+                            + lane16 * fx.Int32(16 * n_vecs_per_row)
+                            + fx.Int32(s_idx * 16)
+                        )
+                        isa.wait_lgkmcnt(0)
+                        voff = valid_r.select(
+                            b_m + fx.Int32(s_idx * 16), fx.Int32(cl.DROP_OFF)
+                        )
+                        isa.buf_store_v4i32(v4, p_rsrc, voff, 0, aux=p_aux)
+
+            # Flush S8 in 16B chunks (every 2 N-subtiles = 16 B, or final subtile)
+            if const_expr(cfg.p_dtype == "fp8") and (
+                ((n_sub_rt & fx.Int32(1)) == fx.Int32(1))
+                | (n_sub_rt == fx.Int32(n_subtiles - 1))
+            ):
+                isa.wait_lgkmcnt(0)
+                isa.s_barrier()
+                s8_rows_per_wave = max(1, BM_total // 8)
+                if wave * fx.Int32(s8_rows_per_wave) + lane < fx.Int32(
+                    BM_total
+                ) and lane < fx.Int32(s8_rows_per_wave):
+                    r_s8 = wave * fx.Int32(s8_rows_per_wave) + lane
+                    r_s8_abs = row0 + r_s8
+                    s8_dst_r = fx.Int32(-1)
+                    if r_s8_abs < row_end:
+                        s8_dst_r = _resolve_dst_row_c2(r_s8_abs)
+                    s8_v4 = _lds_load_v4i32(off_s8_half + r_s8 * fx.Int32(32))
+                    isa.wait_lgkmcnt(0)
+                    s8_valid = (s8_dst_r >= fx.Int32(0)) & (
+                        s8_dst_r < m_partial_rows_i32
+                    )
+                    s8_voff = s8_valid.select(
+                        s8_dst_r * fx.Int32(s8_stride)
+                        + (n_sub_rt.shrui(fx.Int32(1))) * fx.Int32(16),
+                        fx.Int32(cl.DROP_OFF),
+                    )
+                    isa.buf_store_v4i32(s8_v4, s8_rsrc, s8_voff, 0, aux=p_aux)
+
+            isa.wait_vmcnt_barrier(0)
+            n_sub_rt = n_sub_rt + fx.Int32(1)
+
+    if const_expr(h_from_lds):
+        # Single M-tile fused LDS-H invocation for (expert_id_i32, s_tile_i32)
+        if const_expr(s_tile_i32 is not None and expert_id_i32 is not None):
+            r0_s = isa._uni_i32(fx.Int32(s_tile_i32)) * fx.Int32(BM_total)
+            _process_tile_c2(
+                isa._uni_i32(fx.Int32(expert_id_i32)),
+                r0_s,
+                r0_s + fx.Int32(BM_total),
+            )
+        elif num_active_exps_i32 > fx.Int32(0):
+            e_idx = isa._uni_i32(fx.Int32(active_exps_ptr[fx.Int32(0)]))
+            t_start = isa._uni_i32(fx.Int32(exp_offs_ptr[e_idx]))
+            r0_s = t_start * fx.Int32(BM_total)
+            _process_tile_c2(e_idx, r0_s, r0_s + fx.Int32(BM_total))
+        return
+
+    if const_expr(use_g2_mgroup_tab):
+        tot_g2_ptr = fx.inttoptr(
+            fx.PointerType.get(T.i32, fx.AddressSpace.Global, 4), total_g2_tiles_va
+        )
+        total_g2_tiles_i32 = isa._uni_i32(fx.Int32(tot_g2_ptr[fx.Int32(0)]))
+        g2_idx = _claim_next_active_expert(
+            ctrl_slot_va,
+            cl.CTRL_GEMM2_XCD_CUR_BASE
+            + (win_idx_i32 & fx.Int32(cl.CTRL_MAX_WINS - 1)) * 256,
+            total_g2_tiles_i32,
+            xcd,
+            off_claim,
+            wave,
+            lane,
+        )
+        while g2_idx >= fx.Int32(0):
+            g2_mg_base = fx.Int64(g2_mgroup_tab_va) + fx.Int64(g2_idx) * fx.Int64(16)
+            e_idx = isa._uni_i32(isa.agent_ld_u32(g2_mg_base))
+            row0 = isa._uni_i32(isa.agent_ld_u32(g2_mg_base + fx.Int64(4)))
+            row_end = isa._uni_i32(isa.agent_ld_u32(g2_mg_base + fx.Int64(8)))
+            _process_tile_c2(e_idx, row0, row_end)
+            g2_idx = _claim_next_active_expert(
+                ctrl_slot_va,
+                cl.CTRL_GEMM2_XCD_CUR_BASE
+                + (win_idx_i32 & fx.Int32(cl.CTRL_MAX_WINS - 1)) * 256,
+                total_g2_tiles_i32,
+                xcd,
+                off_claim,
+                wave,
+                lane,
+            )
+        return
+
+    a_idx = _claim_next_active_expert(
+        ctrl_slot_va,
+        cl.CTRL_GEMM2_XCD_CUR_BASE
+        + (win_idx_i32 & fx.Int32(cl.CTRL_MAX_WINS - 1)) * 256,
+        num_active_exps_i32,
+        xcd,
+        off_claim,
+        wave,
+        lane,
+    )
+    while a_idx >= fx.Int32(0):
+        e_idx = isa._uni_i32(fx.Int32(active_exps_ptr[a_idx]))
+        t_start = isa._uni_i32(fx.Int32(exp_offs_ptr[e_idx]))
+        t_end = isa._uni_i32(fx.Int32(exp_offs_ptr[e_idx + fx.Int32(1)]))
+        t_m = t_start
+        while t_m < t_end:
+            r0_m = t_m * fx.Int32(BM_total)
+            _process_tile_c2(e_idx, r0_m, r0_m + fx.Int32(BM_total))
+            t_m = t_m + fx.Int32(1)
+        a_idx = _claim_next_active_expert(
+            ctrl_slot_va,
+            cl.CTRL_GEMM2_XCD_CUR_BASE
+            + (win_idx_i32 & fx.Int32(cl.CTRL_MAX_WINS - 1)) * 256,
+            num_active_exps_i32,
+            xcd,
+            off_claim,
+            wave,
+            lane,
+        )
+
+
+@flyc.jit
+def emit_gemm2_win_8w_body(
+    lds_base_i32: fx.Int32,
+    hq_va: fx.Int64,
+    hss_va: fx.Int64,
+    w2_va: fx.Int64,
+    w2s_va: fx.Int64,
+    sorted_ids_va: fx.Int64,
+    sorted_weights_va: fx.Int64,
+    sorted_eids_va: fx.Int64,
+    exp_tile_offs_va: fx.Int64,
+    active_exps_va: fx.Int64,
+    num_active_exps_va: fx.Int64,
+    route_dst_row_va: fx.Int64,
+    p_out_va: fx.Int64,
+    s8_out_va: fx.Int64,
+    ctrl_va: fx.Int64,
+    win_idx_i32: fx.Int32,
+    col_off_i32: fx.Int32,
+    m_partial_rows_i32: fx.Int32,
+    t_valid_i32: fx.Int32,
+    *,
+    cfg: Gemm2Config,
+    publish_win_ready: bool = True,
+    h_from_lds: bool = False,
+    h_lds_off_i32: fx.Int32 | int = 0,
+    hss_lds_off_i32: fx.Int32 | int = 0,
+    s_tile_i32: fx.Int32 | int | None = None,
+    expert_id_i32: fx.Int32 | int | None = None,
+    active_wg_pred: fx.Boolean | bool = True,
+    wg_limit_per_xcd: fx.Int32 | int | None = None,
+    use_g2_mgroup_tab: bool = False,
+    g2_mgroup_tab_va: fx.Int64 | int = 0,
+    total_g2_tiles_va: fx.Int64 | int = 0,
+) -> None:
+    """Emit 1x8-wave GEMM2 window body (Mode C1, C2, or C3)."""
+    _ = sorted_eids_va
+    mode = _validate_cfg(cfg)
+    tid = fx.Int32(gpu.thread_id("x"))
+
+    def _run_body() -> None:
+        num_act_ptr = fx.inttoptr(
+            fx.PointerType.get(T.i32, fx.AddressSpace.Global, 4), num_active_exps_va
+        )
+        num_active_exps_i32 = isa._uni_i32(fx.Int32(num_act_ptr[fx.Int32(0)]))
+
+        if num_active_exps_i32 > fx.Int32(0):
+            if const_expr(mode == "short_k_w2_stat" and not h_from_lds):
+                _emit_mode_c1(
+                    lds_base_i32,
+                    hq_va,
+                    hss_va,
+                    w2_va,
+                    w2s_va,
+                    sorted_ids_va,
+                    sorted_weights_va,
+                    exp_tile_offs_va,
+                    active_exps_va,
+                    num_active_exps_i32,
+                    route_dst_row_va,
+                    p_out_va,
+                    s8_out_va,
+                    ctrl_va,
+                    win_idx_i32,
+                    col_off_i32,
+                    m_partial_rows_i32,
+                    t_valid_i32,
+                    cfg=cfg,
+                    h_from_lds=h_from_lds,
+                    h_lds_off_i32=fx.Int32(h_lds_off_i32),
+                    hss_lds_off_i32=fx.Int32(hss_lds_off_i32),
+                )
+            else:
+                _emit_mode_c2_or_c3(
+                    lds_base_i32,
+                    hq_va,
+                    hss_va,
+                    w2_va,
+                    w2s_va,
+                    sorted_ids_va,
+                    sorted_weights_va,
+                    exp_tile_offs_va,
+                    active_exps_va,
+                    num_active_exps_i32,
+                    route_dst_row_va,
+                    p_out_va,
+                    s8_out_va,
+                    ctrl_va,
+                    win_idx_i32,
+                    col_off_i32,
+                    m_partial_rows_i32,
+                    t_valid_i32,
+                    cfg=cfg,
+                    h_from_lds=h_from_lds,
+                    h_lds_off_i32=fx.Int32(h_lds_off_i32),
+                    hss_lds_off_i32=fx.Int32(hss_lds_off_i32),
+                    s_tile_i32=s_tile_i32,
+                    expert_id_i32=expert_id_i32,
+                    use_g2_mgroup_tab=use_g2_mgroup_tab,
+                    g2_mgroup_tab_va=g2_mgroup_tab_va,
+                    total_g2_tiles_va=total_g2_tiles_va,
+                )
+
+        if const_expr(publish_win_ready):
+            isa.wait_vmcnt_barrier(0)
+            if tid == fx.Int32(0):
+                win_ready_va = ctrl_va + fx.Int64(
+                    (cl.CTRL_WIN_READY_BASE + win_idx_i32) * 4
+                )
+                isa.agent_atomic_add_i32(win_ready_va, fx.Int32(1))
+
+    if const_expr(wg_limit_per_xcd is not None):
+        slot_in_xcd = fx.Int32(gpu.block_id("x")) // fx.Int32(cl.XCD_COUNT)
+        limit_pred = slot_in_xcd < fx.Int32(wg_limit_per_xcd)
+        wg_active = (
+            limit_pred
+            if const_expr(isinstance(active_wg_pred, bool) and active_wg_pred)
+            else (limit_pred & active_wg_pred)
+        )
+        if wg_active:
+            _run_body()
+    elif const_expr(isinstance(active_wg_pred, bool)):
+        if const_expr(active_wg_pred):
+            _run_body()
+    else:
+        if active_wg_pred:
+            _run_body()
+
+
+@flyc.jit
+def emit_gemm2_single_tile_lds_8w(
+    lds_base_i32: fx.Int32,
+    lds_hq_off_i32: fx.Int32,
+    lds_hss_off_i32: fx.Int32,
+    w2_va: fx.Int64,
+    w2s_va: fx.Int64,
+    sorted_ids_va: fx.Int64,
+    sorted_weights_va: fx.Int64,
+    route_dst_row_va: fx.Int64,
+    p_out_va: fx.Int64,
+    s8_out_va: fx.Int64,
+    s_tile_i32: fx.Int32,
+    expert_id_i32: fx.Int32,
+    m_partial_rows_i32: fx.Int32,
+    t_valid_i32: fx.Int32,
+    *,
+    cfg: Gemm2Config,
+    col_off_i32: fx.Int32 | int = 0,
+) -> None:
+    """Mode C3 single-tile helper: sweep bd_win (e.g. full model_dim) for (expert_id_i32, s_tile_i32)
+    whose (hq, hss) are already staged in LDS at (lds_hq_off_i32, lds_hss_off_i32)."""
+    _validate_cfg(cfg)
+    _emit_mode_c2_or_c3(
+        lds_base_i32,
+        fx.Int64(0),
+        fx.Int64(0),
+        w2_va,
+        w2s_va,
+        sorted_ids_va,
+        sorted_weights_va,
+        fx.Int64(0),
+        fx.Int64(0),
+        fx.Int32(1),
+        route_dst_row_va,
+        p_out_va,
+        s8_out_va,
+        fx.Int64(0),
+        fx.Int32(0),
+        fx.Int32(col_off_i32),
+        m_partial_rows_i32,
+        t_valid_i32,
+        cfg=cfg,
+        h_from_lds=True,
+        h_lds_off_i32=lds_hq_off_i32,
+        hss_lds_off_i32=lds_hss_off_i32,
+        s_tile_i32=s_tile_i32,
+        expert_id_i32=expert_id_i32,
+    )
+
+
+@flyc.jit
+def emit_gemm2_persistent_wins_8w(
+    lds_base_i32: fx.Int32,
+    hq_va: fx.Int64,
+    hss_va: fx.Int64,
+    w2_va: fx.Int64,
+    w2s_va: fx.Int64,
+    sorted_ids_va: fx.Int64,
+    sorted_weights_va: fx.Int64,
+    sorted_eids_va: fx.Int64,
+    exp_tile_offs_va: fx.Int64,
+    active_exps_va: fx.Int64,
+    num_active_exps_va: fx.Int64,
+    route_dst_row_va: fx.Int64,
+    p_out_0_va: fx.Int64,
+    p_out_1_va: fx.Int64,
+    s8_out_0_va: fx.Int64,
+    s8_out_1_va: fx.Int64,
+    ctrl_slot_va: fx.Int64,
+    n_win_i32: fx.Int32,
+    m_partial_rows_i32: fx.Int32,
+    t_valid_i32: fx.Int32,
+    k_gemm2_i32: fx.Int32,
+    *,
+    cfg: Gemm2Config,
+    active_wg_pred: fx.Boolean | bool = True,
+    use_g2_mgroup_tab: bool = False,
+    g2_mgroup_tab_va: fx.Int64 | int = 0,
+    total_g2_tiles_va: fx.Int64 | int = 0,
+) -> None:
+    """Persistent Phase-2 GEMM2 window loop for a subset of WGs per XCD (slot_in_xcd < k_gemm2_i32).
+
+    Loops w = 0 .. n_win_i32 - 1, waiting on CTRL_SLOT_CREDITS_BASE + (w & 1) * 32
+    when w >= 2, and atomically incrementing CTRL_WIN_READY_BASE + w as each of
+    the k_gemm2_i32 * 8 producer WGs finishes window w.
+    """
+    _validate_cfg(cfg)
+    tid = fx.Int32(gpu.thread_id("x"))
+    slot_in_xcd = fx.Int32(gpu.block_id("x")) // fx.Int32(cl.XCD_COUNT)
+    limit_pred = slot_in_xcd < k_gemm2_i32
+    is_prod = (
+        limit_pred
+        if const_expr(isinstance(active_wg_pred, bool) and active_wg_pred)
+        else (limit_pred & active_wg_pred)
+    )
+    if is_prod:
+        w = fx.Int32(0)
+        while w < n_win_i32:
+            if w >= fx.Int32(2):
+                if tid == fx.Int32(0):
+                    cred_slot = w & fx.Int32(1)
+                    cred_va = ctrl_slot_va + fx.Int64(
+                        (cl.CTRL_SLOT_CREDITS_BASE + cred_slot * fx.Int32(32)) * 4
+                    )
+                    need_cred = w.shrui(fx.Int32(1))
+                    while isa.agent_ld_u32(cred_va) < need_cred:
+                        pass
+                isa.s_barrier()
+            is_even = (w & fx.Int32(1)) == fx.Int32(0)
+            p_win_va = is_even.select(p_out_0_va, p_out_1_va)
+            s8_win_va = is_even.select(s8_out_0_va, s8_out_1_va)
+            col_off_w = w * fx.Int32(cfg.bd_win)
+            emit_gemm2_win_8w_body(
+                lds_base_i32,
+                hq_va,
+                hss_va,
+                w2_va,
+                w2s_va,
+                sorted_ids_va,
+                sorted_weights_va,
+                sorted_eids_va,
+                exp_tile_offs_va,
+                active_exps_va,
+                num_active_exps_va,
+                route_dst_row_va,
+                p_win_va,
+                s8_win_va,
+                ctrl_slot_va,
+                w,
+                col_off_w,
+                m_partial_rows_i32,
+                t_valid_i32,
+                cfg=cfg,
+                publish_win_ready=True,
+                use_g2_mgroup_tab=use_g2_mgroup_tab,
+                g2_mgroup_tab_va=g2_mgroup_tab_va,
+                total_g2_tiles_va=total_g2_tiles_va,
+            )
+            w = w + fx.Int32(1)
+
+
+def compile_gemm2_8w(cfg: Gemm2Config):
+    """Compile standalone 1x8-wave GEMM2 window kernel for unit testing & ISA/VGPR verification."""
+    mode = _validate_cfg(cfg)
+    lds_bytes = compute_lds_bytes(cfg)
+    lds_dwords = lds_bytes // 4
+    kname = (
+        f"gm_gemm2_{mode}_d{cfg.model_dim}_i{cfg.inter_dim_loc}"
+        f"_bd{cfg.bd_win}_{cfg.h_dtype}{cfg.w2_dtype}_{cfg.p_dtype}"
+        f"_bm{cfg.bm_total}_{cfg.mfma_shape}_cp{int(cfg.compact_partials)}"
+    )
+
+    @flyc.kernel(name=kname, known_block_size=[cl.BLOCK_THREADS, 1, 1])
+    def gemm2_kernel(
+        hq: fx.Tensor,
+        hss: fx.Tensor,
+        w2: fx.Tensor,
+        w2s: fx.Tensor,
+        sorted_ids: fx.Tensor,
+        sorted_weights: fx.Tensor,
+        sorted_eids: fx.Tensor,
+        exp_tile_offs: fx.Tensor,
+        active_exps: fx.Tensor,
+        num_active_exps: fx.Tensor,
+        route_dst_row: fx.Tensor,
+        p_out: fx.Tensor,
+        s8_out: fx.Tensor,
+        ctrl: fx.Tensor,
+        win_idx: fx.Int32,
+        col_off: fx.Int32,
+        m_partial_rows: fx.Int32,
+        t_valid: fx.Int32,
+        epoch: fx.Int32,
+    ):
+        @fx.struct
+        class SharedArena:
+            buf: fx.Array[fx.Int32, lds_dwords]
+
+        lds = (
+            fx.SharedAllocator()
+            .allocate(SharedArena)
+            .buf.peek()
+            .view(fx.make_layout(lds_dwords, 1))
+        )
+        lds_base = fx.Int32(ptrtoint(fx.get_iter(lds)))
+
+        slot_off = (epoch & fx.Int32(1)) * fx.Int32(cl.CTRL_WORDS_PER_SLOT * 4)
+        ctrl_slot_va = fx.Int64(ptrtoint(fx.get_iter(ctrl))) + fx.Int64(slot_off)
+        route_va = (
+            fx.Int64(ptrtoint(fx.get_iter(route_dst_row)))
+            if const_expr(cfg.compact_partials)
+            else fx.Int64(0)
+        )
+        s8_va = (
+            fx.Int64(ptrtoint(fx.get_iter(s8_out)))
+            if const_expr(cfg.p_dtype == "fp8")
+            else fx.Int64(0)
+        )
+
+        emit_gemm2_win_8w_body(
+            lds_base,
+            fx.Int64(ptrtoint(fx.get_iter(hq))),
+            fx.Int64(ptrtoint(fx.get_iter(hss))),
+            fx.Int64(ptrtoint(fx.get_iter(w2))),
+            fx.Int64(ptrtoint(fx.get_iter(w2s))),
+            fx.Int64(ptrtoint(fx.get_iter(sorted_ids))),
+            fx.Int64(ptrtoint(fx.get_iter(sorted_weights))),
+            fx.Int64(ptrtoint(fx.get_iter(sorted_eids))),
+            fx.Int64(ptrtoint(fx.get_iter(exp_tile_offs))),
+            fx.Int64(ptrtoint(fx.get_iter(active_exps))),
+            fx.Int64(ptrtoint(fx.get_iter(num_active_exps))),
+            route_va,
+            fx.Int64(ptrtoint(fx.get_iter(p_out))),
+            s8_va,
+            ctrl_slot_va,
+            win_idx,
+            col_off,
+            m_partial_rows,
+            t_valid,
+            cfg=cfg,
+            publish_win_ready=True,
+        )
+
+    @flyc.jit
+    def launch_gemm2(
+        hq: fx.Tensor,
+        hss: fx.Tensor,
+        w2: fx.Tensor,
+        w2s: fx.Tensor,
+        sorted_ids: fx.Tensor,
+        sorted_weights: fx.Tensor,
+        sorted_eids: fx.Tensor,
+        exp_tile_offs: fx.Tensor,
+        active_exps: fx.Tensor,
+        num_active_exps: fx.Tensor,
+        route_dst_row: fx.Tensor,
+        p_out: fx.Tensor,
+        s8_out: fx.Tensor,
+        ctrl: fx.Tensor,
+        win_idx: fx.Int32,
+        col_off: fx.Int32,
+        m_partial_rows: fx.Int32,
+        t_valid: fx.Int32,
+        epoch: fx.Int32,
+        stream: fx.Stream = fx.Stream(None),  # noqa: B008
+    ):
+        gemm2_kernel(
+            hq,
+            hss,
+            w2,
+            w2s,
+            sorted_ids,
+            sorted_weights,
+            sorted_eids,
+            exp_tile_offs,
+            active_exps,
+            num_active_exps,
+            route_dst_row,
+            p_out,
+            s8_out,
+            ctrl,
+            win_idx,
+            col_off,
+            m_partial_rows,
+            t_valid,
+            epoch,
+        ).launch(grid=(cl.NUM_CUS, 1, 1), block=(cl.BLOCK_THREADS, 1, 1), stream=stream)
+
+    return isa.fast_launcher(launch_gemm2)

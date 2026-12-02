@@ -1,0 +1,2926 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+
+"""Wave-independent ksum, wire codecs (INT4/MXFP8/BF16), 1-hop Combine, and 1-pass epilogues."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import flydsl.compiler as flyc
+import flydsl.expr as fx
+from flydsl._mlir.dialects import llvm as _llvm
+from flydsl.expr import gpu, rocdl
+from flydsl.expr import math as fmath
+from flydsl.expr.typing import T
+
+from . import common_isa as isa
+from . import ctrl_layout as cl
+from . import sdma_device as sdma
+
+_INT4_LDS_STRIDE_PER_WAVE = 1216  # 76 * 16 B >= 1168 B
+_DEFAULT_I32_NEG1 = fx.Int32(-1)
+_DEFAULT_I32_32 = fx.Int32(32)
+_DEFAULT_I64_0 = fx.Int64(0)
+_DEFAULT_STREAM = fx.Stream(None)
+
+
+@dataclass(frozen=True)
+class CombineEpiConfig:
+    model_dim: int
+    bd_win: int
+    world: int
+    tp_size: int
+    ep_size: int
+    topk: int
+    p_dtype: str = "fp8"
+    wire_format: str = "int4"
+    dense_combine: bool = True
+    output_sp: bool = True
+    epi_mode: str = "rmsnorm_only"
+    out_dtype: str = "bf16"
+    unit_offset_norm: bool = False
+    tp2_relays: int = 0
+    input_sp: bool = False
+    force_sdma: bool = False
+    compress_ag_int4: bool = False
+
+    def __post_init__(self) -> None:
+        if self.model_dim <= 0 or self.model_dim % 512 != 0:
+            raise ValueError(
+                f"model_dim={self.model_dim} must be a positive multiple of 512"
+            )
+        if (
+            self.bd_win <= 0
+            or self.bd_win % 512 != 0
+            or self.model_dim % self.bd_win != 0
+        ):
+            raise ValueError(
+                f"bd_win={self.bd_win} must be a multiple of 512 dividing model_dim={self.model_dim}"
+            )
+        if self.world not in (1, 2, 4, 8):
+            raise ValueError(f"world must be in (1, 2, 4, 8), got {self.world}")
+        if self.tp_size * self.ep_size != self.world:
+            raise ValueError(
+                f"tp_size ({self.tp_size}) * ep_size ({self.ep_size}) != world ({self.world})"
+            )
+        if self.topk < 1:
+            raise ValueError(f"topk must be >= 1, got {self.topk}")
+        if self.p_dtype not in ("fp8", "bf16"):
+            raise ValueError(f"Unsupported p_dtype={self.p_dtype!r}")
+        if self.wire_format not in ("int4", "mxfp8", "bf16"):
+            raise ValueError(f"Unsupported wire_format={self.wire_format!r}")
+        if self.epi_mode not in ("raw_bf16", "rmsnorm_only", "add_rmsnorm"):
+            raise ValueError(f"Unsupported epi_mode={self.epi_mode!r}")
+        if self.out_dtype not in ("bf16", "fp8", "fp4"):
+            raise ValueError(f"Unsupported out_dtype={self.out_dtype!r}")
+        if self.tp2_relays < 0 or self.tp2_relays > 6:
+            raise ValueError(f"tp2_relays must be in [0, 6], got {self.tp2_relays}")
+        if self.tp2_relays > 0 and self.world != 2:
+            raise ValueError("tp2_relays > 0 requires world == 2")
+
+    @property
+    def n_win(self) -> int:
+        return self.model_dim // self.bd_win
+
+    @property
+    def wire_unit_rows(self) -> int:
+        return 4 if self.wire_format == "int4" else 1
+
+    @property
+    def wire_unit_bytes(self) -> int:
+        if self.wire_format == "int4":
+            return cl.INT4_BLOCK_BYTES
+        if self.wire_format == "mxfp8":
+            return cl.MXFP8_CHUNK_BYTES
+        return 1024
+
+    @property
+    def n_unit_cols(self) -> int:
+        return self.bd_win // 512
+
+    @property
+    def rect_x(self) -> int:
+        return self.n_unit_cols * self.wire_unit_bytes
+
+    @property
+    def d_wire_pitch(self) -> int:
+        return (self.model_dim // 512) * self.wire_unit_bytes
+
+    @property
+    def out_row_bytes(self) -> int:
+        if self.out_dtype == "bf16":
+            return self.model_dim * 2
+        if self.out_dtype == "fp8":
+            return self.model_dim
+        return self.model_dim // 2
+
+
+def combine_epi_lds_bytes(cfg: CombineEpiConfig) -> int:
+    """Required LDS bytes per 8-wave workgroup for CombineEpiConfig."""
+    ksum_lds = (
+        cl.WAVES_PER_WG * _INT4_LDS_STRIDE_PER_WAVE if cfg.wire_format == "int4" else 0
+    )
+    epi_lds = cfg.model_dim * 2 if cfg.epi_mode != "raw_bf16" else 0
+    return max(16, ksum_lds, epi_lds)
+
+
+# ---------------------------------------------------------------------------
+# Low-Level LDS, FP32/BF16, and INT4/MXFP8/BF16 Codec Helpers
+# ---------------------------------------------------------------------------
+def _lds_load_i32(addr_i32: fx.Int32) -> fx.Int32:
+    p = fx.inttoptr(fx.PointerType.get(T.i32, fx.AddressSpace.Shared, 4), addr_i32)
+    return fx.Int32(fx.ptr_load(p, result_type=T.i32))
+
+
+def _lds_load_v4i32(addr_i32: fx.Int32) -> fx.Vector:
+    p = fx.inttoptr(fx.PointerType.get(T.i32, fx.AddressSpace.Shared, 16), addr_i32)
+    return fx.Vector(fx.ptr_load(p, result_type=T.vec(4, T.i32)))
+
+
+def _lds_store_i32(addr_i32: fx.Int32, val: fx.Int32) -> None:
+    p = fx.inttoptr(fx.PointerType.get(T.i32, fx.AddressSpace.Shared, 4), addr_i32)
+    fx.ptr_store(fx.Int32(val).ir_value(), p)
+
+
+def _lds_store_v2i32(addr_i32: fx.Int32, val_v2i32: fx.Vector) -> None:
+    p = fx.inttoptr(fx.PointerType.get(T.i32, fx.AddressSpace.Shared, 8), addr_i32)
+    fx.ptr_store(val_v2i32.ir_value(), p)
+
+
+def _lds_store_v4i32(addr_i32: fx.Int32, val_v4i32: fx.Vector) -> None:
+    p = fx.inttoptr(fx.PointerType.get(T.i32, fx.AddressSpace.Shared, 16), addr_i32)
+    fx.ptr_store(val_v4i32.ir_value(), p)
+
+
+def _pack_bf16x2(a: fx.Float32, b: fx.Float32) -> fx.Int32:
+    return fx.Int32(
+        rocdl.cvt_pk_bf16_f32(fx.Float32(a).ir_value(), fx.Float32(b).ir_value())
+    )
+
+
+def _unpack_bf16x2(word_i32: fx.Int32) -> tuple[fx.Float32, fx.Float32]:
+    w = fx.Int32(word_i32)
+    lo = (w << fx.Int32(16)).bitcast(fx.Float32)
+    hi = (w & fx.Int32(-0x10000)).bitcast(fx.Float32)
+    return lo, hi
+
+
+def _dpp_amax_4lane(val_f32: fx.Float32) -> fx.Float32:
+    """4-lane absmax within each 4-lane group (32 elements at 8 elems/lane)."""
+    v = fx.Float32(fmath.absf(fx.Float32(val_f32)))
+    for ctrl in (0xB1, 0x4E):
+        vi = v.bitcast(fx.Int32).ir_value()
+        peer = fx.Int32(rocdl.update_dpp(T.i32, vi, vi, ctrl, 0xF, 0xF, True)).bitcast(
+            fx.Float32
+        )
+        v = v.maximumf(peer)
+    return v
+
+
+def _dpp_permlane16_amax_32(val_f32: fx.Float32) -> fx.Float32:
+    """32-lane absmax across [0..31] and [32..63] using DPP + permlane16_swap."""
+    v = isa.dpp_amax_16(val_f32)
+    vi = v.bitcast(fx.Int32)
+    r0, r1 = isa.permlane16_swap_b32(vi, vi)
+    return r0.bitcast(fx.Float32).maximumf(r1.bitcast(fx.Float32))
+
+
+def _wave_sum_f32(val_f32: fx.Float32) -> fx.Float32:
+    """Wave-64 sum reduction using DPP + permlane{16,32}_swap (0 ds_bpermute)."""
+    v = fx.Float32(val_f32)
+    for ctrl in (0xB1, 0x4E, 0x141, 0x140):
+        vi = v.bitcast(fx.Int32).ir_value()
+        peer = fx.Int32(rocdl.update_dpp(T.i32, vi, vi, ctrl, 0xF, 0xF, True)).bitcast(
+            fx.Float32
+        )
+        v = v + peer
+    p16_0, p16_1 = isa.permlane16_swap_b32(v.bitcast(fx.Int32), v.bitcast(fx.Int32))
+    v = p16_0.bitcast(fx.Float32) + p16_1.bitcast(fx.Float32)
+    p32_0, p32_1 = isa.permlane32_swap_b32(v.bitcast(fx.Int32), v.bitcast(fx.Int32))
+    v = p32_0.bitcast(fx.Float32) + p32_1.bitcast(fx.Float32)
+    s_bits = fx.Int32(rocdl.readfirstlane(T.i32, v.bitcast(fx.Int32).ir_value()))
+    return s_bits.bitcast(fx.Float32)
+
+
+def _readfirstlane_convergent(val_i32: fx.Int32) -> fx.Int32:
+    """Convergent readfirstlane preventing LLVM JumpThreading across lane-0 branches."""
+    return fx.Int32(
+        _llvm.inline_asm(
+            T.i32,
+            [fx.Int32(val_i32).ir_value()],
+            "v_readfirstlane_b32 $0, $1",
+            "=s,v",
+            has_side_effects=True,
+        )
+    )
+
+
+@flyc.jit
+def _wave_atomic_add_i32(
+    addr_va: fx.Int64, val_i32: fx.Int32, lane: fx.Int32
+) -> fx.Int32:
+    """Wave-uniform agent-scope atomic_add executed on lane 0 and broadcast via SGPR."""
+    res = fx.Int32(0)
+    if lane == fx.Int32(0):
+        res = isa.agent_atomic_add_i32(addr_va, val_i32)
+    return _readfirstlane_convergent(res)
+
+
+def _i32_max(a: fx.Int32, b: fx.Int32) -> fx.Int32:
+    return (a > b).select(a, b)
+
+
+def _i32_min(a: fx.Int32, b: fx.Int32) -> fx.Int32:
+    return (a < b).select(a, b)
+
+
+def _u32_min(a: fx.Int32, b: fx.Int32) -> fx.Int32:
+    return (fx.Uint32(a) < fx.Uint32(b)).select(a, b)
+
+
+def _decode_step16d_f32(gb_i32: fx.Int32, ew_i32: fx.Int32) -> fx.Float32:
+    """NaN-safe INT4 group step 16*d from unsigned gbyte and wave Ew (>= 19)."""
+    mant = gb_i32 & fx.Int32(0x7F)
+    pk = (ew_i32 << fx.Int32(3)) + mant - fx.Int32(112)
+    pk = _i32_max(pk, fx.Int32(0))
+    pk = _u32_min(pk, fx.Int32(0x7F7))
+    sign_bit = ((gb_i32 >> fx.Int32(7)) & fx.Int32(1)) ^ fx.Int32(1)
+    bits = (sign_bit << fx.Int32(31)) | (pk << fx.Int32(20))
+    return bits.bitcast(fx.Float32)
+
+
+def _decode_int4x8_step16d(
+    raw_i32: fx.Int32, step16d_f32: fx.Float32
+) -> list[fx.Float32]:
+    """Decode 8 offset-8 uint4 nibbles -> 8 float32 values using cvt_off_f32_i4."""
+    even = fx.Int32(raw_i32) ^ fx.Int32(-0x77777778)
+    odd = even.shrui(fx.Int32(4))
+    out: list[fx.Float32] = []
+    for j in range(4):
+        f_lo = (
+            fx.Float32(rocdl.cvt_off_f32_i4(even.ir_value(), byte_sel=j)) * step16d_f32
+        )
+        f_hi = (
+            fx.Float32(rocdl.cvt_off_f32_i4(odd.ir_value(), byte_sel=j)) * step16d_f32
+        )
+        out.append(f_lo)
+        out.append(f_hi)
+    return out
+
+
+@flyc.jit
+def _encode_int4_half(
+    vals16: tuple[fx.Float32, ...],
+    ew: fx.Int32,
+    lane: fx.Int32,
+    lds_wave_base: fx.Int32,
+    *,
+    nib_off: int,
+    gb_off: int,
+) -> None:
+    """Encode 16 f32s/lane (1024 elems across 64 lanes) into INT4 nibbles + gbytes in LDS."""
+    # 16-element min/max
+    mx = vals16[0]
+    mn = vals16[0]
+    for i in fx.range_constexpr(1, 16):
+        mx = mx.maximumf(vals16[i])
+        mn = mn.minimumf(vals16[i])
+    ext = (fmath.absf(mx) >= fmath.absf(mn)).select(mx, mn)
+    agrp = fx.Float32(fmath.absf(ext))
+
+    # f = agrp * 2^(269 - ew - 127)
+    f_scale = ((fx.Int32(269) - ew) << fx.Int32(23)).bitcast(fx.Float32)
+    f_val = agrp * f_scale
+    em_raw = (
+        (f_val.bitcast(fx.Int32) + fx.Int32(0x80000)).shrui(fx.Int32(20))
+    ) - fx.Int32(127 << 3)
+    em = _i32_min(_i32_max(em_raw, fx.Int32(0)), fx.Int32(127))
+
+    is_neg = ext < fx.Float32(0.0)
+    sign_gb = is_neg.select(fx.Int32(0x80), fx.Int32(0))
+    gb = sign_gb | em
+
+    # d = (-1)^(sign_gb==0) * 2^((ew<<3) + em - 144)
+    d_exp = (ew << fx.Int32(3)) + em - fx.Int32(144)
+    d_sign = sign_gb ^ fx.Int32(0x80)
+    d_bits = (d_sign << fx.Int32(24)) | (d_exp << fx.Int32(20))
+    inv_d = fx.Float32(1.0) / d_bits.bitcast(fx.Float32)
+
+    # Quantize 16 nibbles -> 2 i32 words
+    nib_words: list[fx.Int32] = []
+    for base_idx in (0, 8):
+        w = fx.Int32(0)
+        for k in fx.range_constexpr(8):
+            qf = fmath.roundeven(vals16[base_idx + k] * inv_d + fx.Float32(8.0))
+            qi = _i32_min(_i32_max(fx.Int32(qf), fx.Int32(0)), fx.Int32(15))
+            w = w | (qi << fx.Int32(k * 4))
+        nib_words.append(w)
+
+    _lds_store_v2i32(
+        lds_wave_base + fx.Int32(nib_off) + lane * fx.Int32(8),
+        fx.Vector.from_elements(nib_words, fx.Int32),
+    )
+
+    # Pack 4 gbytes across 4-lane quads via DPP
+    gb1 = fx.Int32(
+        rocdl.update_dpp(T.i32, gb.ir_value(), gb.ir_value(), 0xB1, 0xF, 0xF, True)
+    )
+    gb_pair = gb | (gb1 << fx.Int32(8))
+    gb2 = fx.Int32(
+        rocdl.update_dpp(
+            T.i32, gb_pair.ir_value(), gb_pair.ir_value(), 0x4E, 0xF, 0xF, True
+        )
+    )
+    gb_quad = gb_pair | (gb2 << fx.Int32(16))
+    if (lane & fx.Int32(3)) == fx.Int32(0):
+        _lds_store_i32(
+            lds_wave_base + fx.Int32(gb_off) + (lane >> fx.Int32(2)) * fx.Int32(4),
+            gb_quad,
+        )
+
+
+@flyc.jit
+def _encode_int4_block_to_dst(
+    acc0: tuple[fx.Float32, ...],
+    acc1: tuple[fx.Float32, ...],
+    lane: fx.Int32,
+    lds_wave_base: fx.Int32,
+    dst_rsrc,
+    dst_soff: fx.Int32,
+    *,
+    aux: int,
+) -> None:
+    """Encode 2048 f32s (acc0 + acc1) into 1168 B INT4 block and flush to dst_rsrc."""
+    # Row-level absmax across 32-lane halves (lanes 0..31 and 32..63)
+    amax0 = fx.Float32(0.0)
+    amax1 = fx.Float32(0.0)
+    for i in fx.range_constexpr(16):
+        amax0 = amax0.maximumf(fmath.absf(acc0[i]))
+        amax1 = amax1.maximumf(fmath.absf(acc1[i]))
+
+    w_amax0 = _dpp_permlane16_amax_32(amax0)
+    w_amax1 = _dpp_permlane16_amax_32(amax1)
+
+    ew0 = _i32_max(
+        (w_amax0.bitcast(fx.Int32) >> fx.Int32(23)) & fx.Int32(0xFF), fx.Int32(19)
+    )
+    ew1 = _i32_max(
+        (w_amax1.bitcast(fx.Int32) >> fx.Int32(23)) & fx.Int32(0xFF), fx.Int32(19)
+    )
+
+    if (lane & fx.Int32(31)) == fx.Int32(0):
+        ew_off = (lane >> fx.Int32(5)) * fx.Int32(4)
+        _lds_store_i32(lds_wave_base + fx.Int32(1152) + ew_off, ew0)
+        _lds_store_i32(lds_wave_base + fx.Int32(1160) + ew_off, ew1)
+
+    _encode_int4_half(acc0, ew0, lane, lds_wave_base, nib_off=0, gb_off=1024)
+    _encode_int4_half(acc1, ew1, lane, lds_wave_base, nib_off=512, gb_off=1088)
+    isa.wait_lgkmcnt(0)
+
+    v_nib = _lds_load_v4i32(lds_wave_base + lane * fx.Int32(16))
+    isa.buf_store_v4i32(v_nib, dst_rsrc, lane * fx.Int32(16), dst_soff, aux=aux)
+    if lane < fx.Int32(9):
+        v_tail = _lds_load_v4i32(lds_wave_base + fx.Int32(1024) + lane * fx.Int32(16))
+        isa.buf_store_v4i32(
+            v_tail, dst_rsrc, fx.Int32(1024) + lane * fx.Int32(16), dst_soff, aux=aux
+        )
+
+
+@flyc.jit
+def _encode_mxfp8_row_to_dst(
+    vals8: tuple[fx.Float32, ...],
+    lane: fx.Int32,
+    dst_rsrc,
+    dst_soff: fx.Int32,
+    *,
+    aux: int,
+) -> None:
+    """Encode 512 f32s (8/lane) into 528 B MXFP8 block and store to dst_rsrc."""
+    amax = fx.Float32(0.0)
+    for i in fx.range_constexpr(8):
+        amax = amax.maximumf(fmath.absf(vals8[i]))
+    g_amax = _dpp_amax_4lane(amax)
+    e8m0, qscale = isa.e8m0_from_amax_fp8(g_amax)
+
+    w0 = isa.pack_fp8x4_f32(vals8[0:4], qscale)
+    w1 = isa.pack_fp8x4_f32(vals8[4:8], qscale)
+    # Store 8B per lane at lane * 8 via two i32 stores (or 16B if paired; 2x i32 is 8B-safe)
+    isa.buf_store_i32(w0, dst_rsrc, lane * fx.Int32(8), dst_soff, aux=aux)
+    isa.buf_store_i32(w1, dst_rsrc, lane * fx.Int32(8) + fx.Int32(4), dst_soff, aux=aux)
+
+    # Pack 4 e8m0 bytes from lanes (0, 4, 8, 12) + 16*r into 4 dwords at [512..528)
+    # Use dpp_row_share_b32 to gather lanes 0, 4, 8, 12 within each 16-lane row
+    b0 = isa.dpp_row_share_b32(e8m0, 0)
+    b1 = isa.dpp_row_share_b32(e8m0, 4)
+    b2 = isa.dpp_row_share_b32(e8m0, 8)
+    b3 = isa.dpp_row_share_b32(e8m0, 12)
+    sc_word = (
+        (b0 & fx.Int32(0xFF))
+        | ((b1 & fx.Int32(0xFF)) << fx.Int32(8))
+        | ((b2 & fx.Int32(0xFF)) << fx.Int32(16))
+        | ((b3 & fx.Int32(0xFF)) << fx.Int32(24))
+    )
+    if (lane & fx.Int32(15)) == fx.Int32(0):
+        isa.buf_store_i32(
+            sc_word,
+            dst_rsrc,
+            fx.Int32(512) + (lane >> fx.Int32(4)) * fx.Int32(4),
+            dst_soff,
+            aux=aux,
+        )
+
+
+def _encode_bf16_row_to_dst(
+    vals8: list[fx.Float32],
+    lane: fx.Int32,
+    dst_rsrc,
+    dst_soff: fx.Int32,
+    aux: int,
+) -> None:
+    """Encode 512 f32s (8/lane) into 1024 B BF16 block and store to dst_rsrc."""
+    words = [
+        _pack_bf16x2(vals8[0], vals8[1]),
+        _pack_bf16x2(vals8[2], vals8[3]),
+        _pack_bf16x2(vals8[4], vals8[5]),
+        _pack_bf16x2(vals8[6], vals8[7]),
+    ]
+    isa.buf_store_v4i32(
+        fx.Vector.from_elements(words, fx.Int32),
+        dst_rsrc,
+        lane * fx.Int32(16),
+        dst_soff,
+        aux=aux,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Partial Row Loader & Pipelined Runtime k-Loop ksum Helpers
+# ---------------------------------------------------------------------------
+def _issue_partial_8_loads(
+    p_rsrc,
+    s8_rsrc,
+    row_idx: fx.Int32,
+    col_in_win: fx.Int32,
+    lane: fx.Int32,
+    bd_win: int,
+    *,
+    p_dtype: str,
+):
+    """Issue MUBUF loads for 8 elements (soff=0, voff=row*stride+col) without waiting."""
+    if p_dtype == "fp8":
+        voff_p = row_idx * fx.Int32(bd_win) + col_in_win + lane * fx.Int32(8)
+        w0 = isa.buf_load_i32(p_rsrc, voff_p, 0, aux=isa.AUX_SC1_NT)
+        w1 = isa.buf_load_i32(p_rsrc, voff_p + fx.Int32(4), 0, aux=isa.AUX_SC1_NT)
+        s8_stride = cl.s8_row_stride(bd_win)
+        sc_byte_idx = (col_in_win >> fx.Int32(5)) + (lane >> fx.Int32(2))
+        voff_s8 = row_idx * fx.Int32(s8_stride) + (
+            sc_byte_idx >> fx.Int32(2)
+        ) * fx.Int32(4)
+        sc_dw = isa.buf_load_i32(s8_rsrc, voff_s8, 0, aux=isa.AUX_SC1_NT)
+        return (w0, w1, sc_dw)
+    voff_p = row_idx * fx.Int32(bd_win * 2) + (
+        col_in_win + lane * fx.Int32(8)
+    ) * fx.Int32(2)
+    return isa.buf_load_v4i32(p_rsrc, voff_p, 0, aux=isa.AUX_SC1_NT)
+
+
+def _unpack_partial_8_loads(
+    raw,
+    lane: fx.Int32,
+    *,
+    p_dtype: str,
+) -> list[fx.Float32]:
+    if p_dtype == "fp8":
+        w0, w1, sc_dw = raw
+        sc_byte_idx = lane >> fx.Int32(2)
+        e8m0 = (sc_dw >> ((sc_byte_idx & fx.Int32(3)) * fx.Int32(8))) & fx.Int32(0xFF)
+        scale_f32 = (e8m0 << fx.Int32(23)).bitcast(fx.Float32)
+        return isa.unpack_fp8x4_f32(w0, scale_f32) + isa.unpack_fp8x4_f32(w1, scale_f32)
+    out: list[fx.Float32] = []
+    for i in range(4):
+        lo, hi = _unpack_bf16x2(fx.Int32(raw[i]))
+        out.append(lo)
+        out.append(hi)
+    return out
+
+
+def _issue_partial_16_loads(
+    p_rsrc,
+    s8_rsrc,
+    row_idx: fx.Int32,
+    col_in_512: fx.Int32,
+    bd_win: int,
+    *,
+    p_dtype: str,
+):
+    """Issue MUBUF loads for 16 elements (soff=0, voff=row*stride+col) without waterfall."""
+    if p_dtype == "fp8":
+        voff_p = row_idx * fx.Int32(bd_win) + col_in_512
+        v4 = isa.buf_load_v4i32(p_rsrc, voff_p, 0, aux=isa.AUX_SC1_NT)
+        s8_stride = cl.s8_row_stride(bd_win)
+        sc_byte_idx = col_in_512 >> fx.Int32(5)
+        voff_s8 = row_idx * fx.Int32(s8_stride) + (
+            sc_byte_idx >> fx.Int32(2)
+        ) * fx.Int32(4)
+        sc_dw = isa.buf_load_i32(s8_rsrc, voff_s8, 0, aux=isa.AUX_SC1_NT)
+        return (v4, sc_dw)
+    voff_p = row_idx * fx.Int32(bd_win * 2) + col_in_512 * fx.Int32(2)
+    v4a = isa.buf_load_v4i32(p_rsrc, voff_p, 0, aux=isa.AUX_SC1_NT)
+    v4b = isa.buf_load_v4i32(p_rsrc, voff_p + fx.Int32(16), 0, aux=isa.AUX_SC1_NT)
+    return (v4a, v4b)
+
+
+def _unpack_partial_16_loads(
+    raw,
+    col_in_512: fx.Int32,
+    *,
+    p_dtype: str,
+) -> list[fx.Float32]:
+    if p_dtype == "fp8":
+        v4, sc_dw = raw
+        sc_byte_idx = col_in_512 >> fx.Int32(5)
+        e8m0 = (sc_dw >> ((sc_byte_idx & fx.Int32(3)) * fx.Int32(8))) & fx.Int32(0xFF)
+        scale_f32 = (e8m0 << fx.Int32(23)).bitcast(fx.Float32)
+        out: list[fx.Float32] = []
+        for i in range(4):
+            out.extend(isa.unpack_fp8x4_f32(fx.Int32(v4[i]), scale_f32))
+        return out
+    v4a, v4b = raw
+    out = []
+    for v4 in (v4a, v4b):
+        for i in range(4):
+            lo, hi = _unpack_bf16x2(fx.Int32(v4[i]))
+            out.append(lo)
+            out.append(hi)
+    return out
+
+
+def _load_partial_8_elems(
+    p_rsrc,
+    s8_rsrc,
+    row_idx: fx.Int32,
+    col_in_win: fx.Int32,
+    lane: fx.Int32,
+    bd_win: int,
+    *,
+    p_dtype: str,
+) -> list[fx.Float32]:
+    """Load 8 elements (cols [lane*8 .. lane*8+7] in a 512-col chunk) for one partial row."""
+    raw = _issue_partial_8_loads(
+        p_rsrc, s8_rsrc, row_idx, col_in_win, lane, bd_win, p_dtype=p_dtype
+    )
+    isa.wait_vmcnt(0)
+    return _unpack_partial_8_loads(raw, lane, p_dtype=p_dtype)
+
+
+def _load_partial_16_elems(
+    p_rsrc,
+    s8_rsrc,
+    row_idx: fx.Int32,
+    col_in_512: fx.Int32,
+    lane_mod32: fx.Int32,
+    bd_win: int,
+    *,
+    p_dtype: str,
+) -> list[fx.Float32]:
+    """Load 16 elements (cols [col_in_512 .. col_in_512+15]) for INT4 super-row encode."""
+    del lane_mod32
+    raw = _issue_partial_16_loads(
+        p_rsrc, s8_rsrc, row_idx, col_in_512, bd_win, p_dtype=p_dtype
+    )
+    isa.wait_vmcnt(0)
+    return _unpack_partial_16_loads(raw, col_in_512, p_dtype=p_dtype)
+
+
+@flyc.jit
+def _ksum_row_8_elems(
+    p_rsrc,
+    s8_rsrc,
+    tok_part_off_va: fx.Int64,
+    tok_idx: fx.Int32,
+    col_in_win: fx.Int32,
+    lane: fx.Int32,
+    *,
+    bd_win: int,
+    topk: int,
+    p_dtype: str,
+) -> tuple[fx.Float32, ...]:
+    """Runtime k-loop ksum for 1 token row (8 elems/lane) with k_cnt==0 and k_cnt==1 fast paths."""
+    row_start = fx.Int32(0)
+    k_cnt = fx.Int32(0)
+    if tok_part_off_va != fx.Int64(0):
+        row_start = isa.agent_ld_u32(tok_part_off_va + fx.Int64(tok_idx) * fx.Int64(4))
+        row_end = isa.agent_ld_u32(
+            tok_part_off_va + fx.Int64(tok_idx + fx.Int32(1)) * fx.Int64(4)
+        )
+        k_cnt = row_end - row_start
+    else:
+        row_start = tok_idx * fx.Int32(topk)
+        k_cnt = fx.Int32(topk)
+
+    acc = [fx.Float32(0.0)] * 8
+    if k_cnt == fx.Int32(1):
+        vals = _load_partial_8_elems(
+            p_rsrc, s8_rsrc, row_start, col_in_win, lane, bd_win, p_dtype=p_dtype
+        )
+        for i in fx.range_constexpr(8):
+            acc[i] = vals[i]
+    elif k_cnt > fx.Int32(1):
+        pipe = 4 if p_dtype == "fp8" else 2
+        j = fx.Int32(0)
+        while (j + fx.Int32(pipe)) <= k_cnt:
+            slots = [
+                _issue_partial_8_loads(
+                    p_rsrc,
+                    s8_rsrc,
+                    row_start + j + fx.Int32(p),
+                    col_in_win,
+                    lane,
+                    bd_win,
+                    p_dtype=p_dtype,
+                )
+                for p in fx.range_constexpr(pipe)
+            ]
+            isa.wait_vmcnt(0)
+            for p in fx.range_constexpr(pipe):
+                vals = _unpack_partial_8_loads(slots[p], lane, p_dtype=p_dtype)
+                for i in fx.range_constexpr(8):
+                    acc[i] = acc[i] + vals[i]
+            j = j + fx.Int32(pipe)
+        while j < k_cnt:
+            vals = _load_partial_8_elems(
+                p_rsrc,
+                s8_rsrc,
+                row_start + j,
+                col_in_win,
+                lane,
+                bd_win,
+                p_dtype=p_dtype,
+            )
+            for i in fx.range_constexpr(8):
+                acc[i] = acc[i] + vals[i]
+            j = j + fx.Int32(1)
+    return tuple(acc)
+
+
+@flyc.jit
+def _ksum_row_16_elems(
+    p_rsrc,
+    s8_rsrc,
+    tok_part_off_va: fx.Int64,
+    tok_idx: fx.Int32,
+    col_in_512: fx.Int32,
+    lane_mod32: fx.Int32,
+    *,
+    bd_win: int,
+    topk: int,
+    p_dtype: str,
+) -> tuple[fx.Float32, ...]:
+    """Runtime k-loop ksum for 1 token row (16 elems/lane) with k_cnt==0 and k_cnt==1 fast paths."""
+    row_start = fx.Int32(0)
+    k_cnt = fx.Int32(0)
+    if tok_part_off_va != fx.Int64(0):
+        row_start = isa.agent_ld_u32(tok_part_off_va + fx.Int64(tok_idx) * fx.Int64(4))
+        row_end = isa.agent_ld_u32(
+            tok_part_off_va + fx.Int64(tok_idx + fx.Int32(1)) * fx.Int64(4)
+        )
+        k_cnt = row_end - row_start
+    else:
+        row_start = tok_idx * fx.Int32(topk)
+        k_cnt = fx.Int32(topk)
+
+    acc = [fx.Float32(0.0)] * 16
+    if k_cnt == fx.Int32(1):
+        vals = _load_partial_16_elems(
+            p_rsrc, s8_rsrc, row_start, col_in_512, lane_mod32, bd_win, p_dtype=p_dtype
+        )
+        for i in fx.range_constexpr(16):
+            acc[i] = vals[i]
+    elif k_cnt > fx.Int32(1):
+        pipe = 4 if p_dtype == "fp8" else 2
+        j = fx.Int32(0)
+        while (j + fx.Int32(pipe)) <= k_cnt:
+            slots = [
+                _issue_partial_16_loads(
+                    p_rsrc,
+                    s8_rsrc,
+                    row_start + j + fx.Int32(p),
+                    col_in_512,
+                    bd_win,
+                    p_dtype=p_dtype,
+                )
+                for p in fx.range_constexpr(pipe)
+            ]
+            isa.wait_vmcnt(0)
+            for p in fx.range_constexpr(pipe):
+                vals = _unpack_partial_16_loads(slots[p], col_in_512, p_dtype=p_dtype)
+                for i in fx.range_constexpr(16):
+                    acc[i] = acc[i] + vals[i]
+            j = j + fx.Int32(pipe)
+        while j < k_cnt:
+            vals = _load_partial_16_elems(
+                p_rsrc,
+                s8_rsrc,
+                row_start + j,
+                col_in_512,
+                lane_mod32,
+                bd_win,
+                p_dtype=p_dtype,
+            )
+            for i in fx.range_constexpr(16):
+                acc[i] = acc[i] + vals[i]
+            j = j + fx.Int32(1)
+    return tuple(acc)
+
+
+# ---------------------------------------------------------------------------
+# Transport Helpers (Direct CU Push, 2D SDMA, 1D COND_EXE, TP2 Relay)
+# ---------------------------------------------------------------------------
+@flyc.jit
+def _trigger_band_transport(
+    *,
+    peer_rank: fx.Int32,
+    rank_i32: fx.Int32,
+    win_idx_i32: fx.Int32,
+    epoch_i32: fx.Int32,
+    l_rows_unit: fx.Int32,
+    t_act_unit: fx.Int32,
+    use_cu_push: bool,
+    send_band_va: fx.Int64,
+    peer_ipc_va: fx.Int64,
+    ipc_me_va: fx.Int64,
+    handles_va: fx.Int64,
+    comb_inbox_slot_off: fx.Int64,
+    col_off_i32: fx.Int32,
+    l_rows_i32: fx.Int32,
+    relay_bounce_tab_va: fx.Int64,
+    relay_poll_tab_va: fx.Int64,
+    cfg: CombineEpiConfig,
+) -> None:
+    """Fire peer transport (or CU-push completion flag) for remote band `peer_rank`."""
+    slot = epoch_i32 & fx.Int32(1)
+    epoch_u64 = fx.Int64(fx.Uint32(epoch_i32))
+    flag_off = (
+        fx.Int64(cl.PH_COMB_1HOP) * fx.Int64(cl.MAX_IPC_SUB_IDX) + fx.Int64(win_idx_i32)
+    ) * fx.Int64(cl.MAX_WORLD_RANKS * 8) + fx.Int64(rank_i32) * fx.Int64(8)
+    peer_flag_va = peer_ipc_va + flag_off
+
+    if use_cu_push:
+        isa.wait_vmcnt(0)
+        isa.sys_st_u64(peer_flag_va, epoch_u64)
+        isa.wait_vmcnt(0)
+    else:
+        if fx.const_expr(cfg.dense_combine):
+            if fx.const_expr(cfg.world == 2 and cfg.tp2_relays > 0):
+                n_stripes = 1 + cfg.tp2_relays
+                stripe_rows = (l_rows_unit + fx.Int32(n_stripes - 1)) // fx.Int32(
+                    n_stripes
+                )
+                # Stripe 0 direct on q_row = peer_rank -> dst_flag(PH_COMB_1HOP, win_idx)
+                s0_rows = _i32_min(stripe_rows, l_rows_unit)
+                if s0_rows > fx.Int32(0):
+                    dst_inbox_va_0 = (
+                        peer_ipc_va
+                        + comb_inbox_slot_off
+                        + fx.Int64(rank_i32)
+                        * fx.Int64(l_rows_unit)
+                        * fx.Int64(cfg.d_wire_pitch)
+                        + fx.Int64(col_off_i32 // 512) * fx.Int64(cfg.wire_unit_bytes)
+                    )
+                    sdma.sdma_put_2d_subwin(
+                        handles_va,
+                        peer_rank,
+                        send_band_va,
+                        fx.Int32(cfg.rect_x),
+                        dst_inbox_va_0,
+                        fx.Int32(cfg.d_wire_pitch),
+                        fx.Int32(cfg.rect_x),
+                        s0_rows,
+                        peer_flag_va,
+                        epoch_u64,
+                    )
+                # Stripes 1..R via Relay r bounce buffer on q_row = 8 + r - 1
+                for r_idx in fx.range_constexpr(1, n_stripes):
+                    row_start = fx.Int32(r_idx) * stripe_rows
+                    rem = l_rows_unit - row_start
+                    sr = (rem > fx.Int32(0)).select(
+                        _i32_min(rem, stripe_rows), fx.Int32(0)
+                    )
+                    if sr > fx.Int32(0):
+                        q_relay = fx.Int32(8 + r_idx - 1)
+                        bounce_base_va = isa.agent_ld_u64(
+                            relay_bounce_tab_va + fx.Int64((r_idx - 1) * 8)
+                        )
+                        poll_base_va = isa.agent_ld_u64(
+                            relay_poll_tab_va + fx.Int64((r_idx - 1) * 8)
+                        )
+                        slot_idx = (
+                            fx.Int64(slot) * fx.Int64(2) + fx.Int64(rank_i32)
+                        ) * fx.Int64(cfg.n_win) + fx.Int64(win_idx_i32)
+                        slot_off = (
+                            slot_idx * fx.Int64(stripe_rows) * fx.Int64(cfg.rect_x)
+                        )
+                        poll_off = slot_idx * fx.Int64(8)
+                        src_s = send_band_va + fx.Int64(row_start) * fx.Int64(
+                            cfg.rect_x
+                        )
+                        sdma.sdma_put_1d(
+                            handles_va,
+                            q_relay,
+                            src_s,
+                            bounce_base_va + slot_off,
+                            sr * fx.Int32(cfg.rect_x),
+                            poll_base_va + poll_off,
+                            epoch_u64,
+                        )
+            else:
+                dst_inbox_va = (
+                    peer_ipc_va
+                    + comb_inbox_slot_off
+                    + fx.Int64(rank_i32)
+                    * fx.Int64(l_rows_unit)
+                    * fx.Int64(cfg.d_wire_pitch)
+                    + fx.Int64(col_off_i32 // 512) * fx.Int64(cfg.wire_unit_bytes)
+                )
+                sdma.sdma_put_2d_subwin(
+                    handles_va,
+                    peer_rank,
+                    send_band_va,
+                    fx.Int32(cfg.rect_x),
+                    dst_inbox_va,
+                    fx.Int32(cfg.d_wire_pitch),
+                    fx.Int32(cfg.rect_x),
+                    l_rows_unit,
+                    peer_flag_va,
+                    epoch_u64,
+                )
+        else:
+            nbytes_b = t_act_unit * fx.Int32(cfg.rect_x)
+            dst_inbox_va = (
+                peer_ipc_va
+                + comb_inbox_slot_off
+                + (fx.Int64(win_idx_i32) * fx.Int64(cfg.world) + fx.Int64(rank_i32))
+                * fx.Int64(l_rows_unit)
+                * fx.Int64(cfg.rect_x)
+            )
+            cond_off = fx.Int64(cl.IPC_COND_FLAGS_BASE) + (
+                (fx.Int64(slot) * fx.Int64(8) + fx.Int64(peer_rank)) * fx.Int64(32)
+                + fx.Int64(win_idx_i32)
+            ) * fx.Int64(4)
+            sdma.sdma_put_1d(
+                handles_va,
+                peer_rank,
+                send_band_va,
+                dst_inbox_va,
+                nbytes_b,
+                peer_flag_va,
+                epoch_u64,
+                cond_flag_va=ipc_me_va + cond_off,
+            )
+
+
+# ---------------------------------------------------------------------------
+# WP-D Public Device Emitters
+# ---------------------------------------------------------------------------
+@flyc.jit
+def emit_ksum_and_send_win_8w(
+    lds_base_i32: fx.Int32,
+    p_in_va: fx.Int64,
+    s8_in_va: fx.Int64,
+    tok_part_off_va: fx.Int64,
+    disp_recv_order_va: fx.Int64,
+    disp_peer_counts_va: fx.Int64,
+    send_buf_va: fx.Int64,
+    ipc_me_va: fx.Int64,
+    peer_ipc_tab_va: fx.Int64,
+    handles_va: fx.Int64,
+    ctrl_va: fx.Int64,
+    err_va: fx.Int64,
+    win_idx_i32: fx.Int32,
+    col_off_i32: fx.Int32,
+    t_global_i32: fx.Int32,
+    l_rows_i32: fx.Int32,
+    rank_i32: fx.Int32,
+    epoch_i32: fx.Int32,
+    *,
+    cfg: CombineEpiConfig,
+    comb_slot0_off: fx.Int64 | int = cl.FLAG_REGION_BYTES,
+    comb_slot_bytes: fx.Int64 | int | None = None,
+    valid_rows_per_rank_i32: fx.Int32 | int = -1,
+    relay_bounce_tab_va: fx.Int64 | int = 0,
+    relay_poll_tab_va: fx.Int64 | int = 0,
+) -> None:
+    """Wave-independent ksum + wire encode + per-band immediate transport for one window."""
+    del err_va
+    tid = fx.Int32(gpu.thread_id("x"))
+    wg_x = fx.Int32(gpu.block_id("x"))
+    wave_in_wg = tid // fx.Int32(64)
+    lane = tid % fx.Int32(64)
+
+    slot = epoch_i32 & fx.Int32(1)
+    ctrl_slot_va = ctrl_va + fx.Int64(slot) * fx.Int64(cl.CTRL_WORDS_PER_SLOT * 4)
+    l_rows_unit = l_rows_i32 // fx.Int32(cfg.wire_unit_rows)
+    eff_valid_per_rank = (
+        (fx.Int32(valid_rows_per_rank_i32) >= fx.Int32(0)).select(
+            fx.Int32(valid_rows_per_rank_i32), l_rows_i32
+        )
+        if cfg.input_sp
+        else l_rows_i32
+    )
+
+    if fx.const_expr(comb_slot_bytes is None):
+        raw_slot_bytes = (
+            fx.Int64(cfg.world) * fx.Int64(l_rows_unit) * fx.Int64(cfg.d_wire_pitch)
+        )
+        eff_comb_slot_bytes = (
+            (raw_slot_bytes + fx.Int64(4095)) // fx.Int64(4096)
+        ) * fx.Int64(4096)
+    else:
+        eff_comb_slot_bytes = fx.Int64(comb_slot_bytes)
+
+    lds_wave_base = lds_base_i32 + wave_in_wg * fx.Int32(_INT4_LDS_STRIDE_PER_WAVE)
+    trig_mask = fx.Int32(0)
+
+    step = fx.Int32(0)
+    while step < fx.Int32(cfg.world):
+        if fx.const_expr(cfg.world > 1):
+            b = (rank_i32 + fx.Int32(1) + step) % fx.Int32(cfg.world)
+        else:
+            b = fx.Int32(0)
+
+        is_self = b == rank_i32
+        if fx.const_expr(cfg.dense_combine):
+            t_act = l_rows_i32
+            t_act_unit = l_rows_unit
+        else:
+            t_act = isa.agent_ld_u32(disp_peer_counts_va + fx.Int64(b) * fx.Int64(4))
+            t_act_unit = (t_act + fx.Int32(cfg.wire_unit_rows - 1)) // fx.Int32(
+                cfg.wire_unit_rows
+            )
+
+        chunks_for_b = t_act_unit * fx.Int32(cfg.n_unit_cols)
+        if fx.const_expr(cfg.world <= 1 or cfg.force_sdma or cfg.tp2_relays > 0):
+            use_cu_push_i32 = fx.Int32(0)
+        else:
+            max_pkt_bytes = cl.CU_PUSH_MAX_PHASE_BYTES // ((cfg.world - 1) * cfg.n_win)
+            use_cu_push_i32 = (
+                (t_act_unit * fx.Int32(cfg.rect_x)) <= fx.Int32(max_pkt_bytes)
+            ).select(fx.Int32(1), fx.Int32(0))
+
+        need_trigger = fx.Int32(0)
+
+        if chunks_for_b == fx.Int32(0):
+            if (cfg.world > 1) and (~is_self) & (wg_x == fx.Int32(0)) & (
+                wave_in_wg == fx.Int32(0)
+            ) & (lane == fx.Int32(0)):
+                need_trigger = fx.Int32(1)
+        else:
+            comb_inbox_slot_off = (
+                fx.Int64(comb_slot0_off) + fx.Int64(slot) * eff_comb_slot_bytes
+            )
+            dst_base_va = fx.Int64(0)
+            dst_pitch = fx.Int32(0)
+            dst_aux = isa.AUX_SYS
+            if is_self:
+                if fx.const_expr(cfg.dense_combine):
+                    dst_base_va = (
+                        ipc_me_va
+                        + comb_inbox_slot_off
+                        + fx.Int64(rank_i32)
+                        * fx.Int64(l_rows_unit)
+                        * fx.Int64(cfg.d_wire_pitch)
+                        + fx.Int64(col_off_i32 // 512) * fx.Int64(cfg.wire_unit_bytes)
+                    )
+                    dst_pitch = fx.Int32(cfg.d_wire_pitch)
+                else:
+                    dst_base_va = (
+                        ipc_me_va
+                        + comb_inbox_slot_off
+                        + (
+                            fx.Int64(win_idx_i32) * fx.Int64(cfg.world)
+                            + fx.Int64(rank_i32)
+                        )
+                        * fx.Int64(l_rows_unit)
+                        * fx.Int64(cfg.rect_x)
+                    )
+                    dst_pitch = fx.Int32(cfg.rect_x)
+            elif use_cu_push_i32 != fx.Int32(0):
+                peer_ipc_va_k = isa.agent_ld_u64(
+                    peer_ipc_tab_va + fx.Int64(b) * fx.Int64(8)
+                )
+                if fx.const_expr(cfg.dense_combine):
+                    dst_base_va = (
+                        peer_ipc_va_k
+                        + comb_inbox_slot_off
+                        + fx.Int64(rank_i32)
+                        * fx.Int64(l_rows_unit)
+                        * fx.Int64(cfg.d_wire_pitch)
+                        + fx.Int64(col_off_i32 // 512) * fx.Int64(cfg.wire_unit_bytes)
+                    )
+                    dst_pitch = fx.Int32(cfg.d_wire_pitch)
+                else:
+                    dst_base_va = (
+                        peer_ipc_va_k
+                        + comb_inbox_slot_off
+                        + (
+                            fx.Int64(win_idx_i32) * fx.Int64(cfg.world)
+                            + fx.Int64(rank_i32)
+                        )
+                        * fx.Int64(l_rows_unit)
+                        * fx.Int64(cfg.rect_x)
+                    )
+                    dst_pitch = fx.Int32(cfg.rect_x)
+            else:
+                dst_base_va = send_buf_va + fx.Int64(b) * fx.Int64(
+                    l_rows_unit
+                ) * fx.Int64(cfg.rect_x)
+                dst_pitch = fx.Int32(cfg.rect_x)
+
+            p_rsrc = isa.buf_rsrc(p_in_va, 0x7FFFF000)
+            s8_rsrc = (
+                isa.buf_rsrc(s8_in_va, 0x7FFFF000) if cfg.p_dtype == "fp8" else p_rsrc
+            )
+            dst_rsrc = isa.buf_rsrc(dst_base_va, 0x7FFFF000)
+            claim_va = fx.Int64(0)
+            if win_idx_i32 == fx.Int32(0):
+                claim_va = ctrl_slot_va + (
+                    fx.Int64(cl.CTRL_ENC_CLAIM_BASE) + fx.Int64(32) * fx.Int64(step)
+                ) * fx.Int64(4)
+            else:
+                hrdy_off = (
+                    fx.Int64(win_idx_i32) * fx.Int64(16) + fx.Int64(step)
+                ) * fx.Int64(32 * 4)
+                claim_va = ctrl_slot_va + fx.Int64(cl.CTRL_HRDY_BASE * 4) + hrdy_off
+
+            done_loop = fx.Int32(0)
+            while done_loop == fx.Int32(0):
+                c_idx = _wave_atomic_add_i32(claim_va, fx.Int32(1), lane)
+                if c_idx >= chunks_for_b:
+                    done_loop = fx.Int32(1)
+                else:
+                    unit_row = c_idx // fx.Int32(cfg.n_unit_cols)
+                    unit_col = c_idx % fx.Int32(cfg.n_unit_cols)
+                    col_in_win = unit_col * fx.Int32(512)
+                    dst_soff = unit_row * fx.Int32(dst_pitch) + unit_col * fx.Int32(
+                        cfg.wire_unit_bytes
+                    )
+
+                    if fx.const_expr(cfg.wire_format == "int4"):
+                        lane_mod32 = lane & fx.Int32(31)
+                        col_in_512 = col_in_win + lane_mod32 * fx.Int32(16)
+                        is_hi_pair = lane >= fx.Int32(32)
+                        acc0 = [fx.Float32(0.0)] * 16
+                        acc1 = [fx.Float32(0.0)] * 16
+
+                        # Pair 0 (rows 0, 1)
+                        r_sub01 = is_hi_pair.select(fx.Int32(1), fx.Int32(0))
+                        row01 = unit_row * fx.Int32(4) + r_sub01
+                        if fx.const_expr(cfg.dense_combine):
+                            t01 = b * l_rows_i32 + row01
+                            v01 = (
+                                row01 < eff_valid_per_rank
+                                if cfg.input_sp
+                                else t01 < t_global_i32
+                            )
+                        else:
+                            v01 = row01 < t_act
+                            t01 = (
+                                isa.agent_ld_u32(
+                                    disp_recv_order_va
+                                    + (
+                                        fx.Int64(b) * fx.Int64(l_rows_i32)
+                                        + fx.Int64(row01)
+                                    )
+                                    * fx.Int64(4)
+                                )
+                                if v01
+                                else fx.Int32(0)
+                            )
+                        if v01:
+                            acc0 = list(
+                                _ksum_row_16_elems(
+                                    p_rsrc,
+                                    s8_rsrc,
+                                    tok_part_off_va,
+                                    t01,
+                                    col_in_512,
+                                    lane_mod32,
+                                    bd_win=cfg.bd_win,
+                                    topk=cfg.topk,
+                                    p_dtype=cfg.p_dtype,
+                                )
+                            )
+
+                        # Pair 1 (rows 2, 3)
+                        r_sub23 = is_hi_pair.select(fx.Int32(3), fx.Int32(2))
+                        row23 = unit_row * fx.Int32(4) + r_sub23
+                        if fx.const_expr(cfg.dense_combine):
+                            t23 = b * l_rows_i32 + row23
+                            v23 = (
+                                row23 < eff_valid_per_rank
+                                if cfg.input_sp
+                                else t23 < t_global_i32
+                            )
+                        else:
+                            v23 = row23 < t_act
+                            t23 = (
+                                isa.agent_ld_u32(
+                                    disp_recv_order_va
+                                    + (
+                                        fx.Int64(b) * fx.Int64(l_rows_i32)
+                                        + fx.Int64(row23)
+                                    )
+                                    * fx.Int64(4)
+                                )
+                                if v23
+                                else fx.Int32(0)
+                            )
+                        if v23:
+                            acc1 = list(
+                                _ksum_row_16_elems(
+                                    p_rsrc,
+                                    s8_rsrc,
+                                    tok_part_off_va,
+                                    t23,
+                                    col_in_512,
+                                    lane_mod32,
+                                    bd_win=cfg.bd_win,
+                                    topk=cfg.topk,
+                                    p_dtype=cfg.p_dtype,
+                                )
+                            )
+
+                        _encode_int4_block_to_dst(
+                            tuple(acc0),
+                            tuple(acc1),
+                            lane,
+                            lds_wave_base,
+                            dst_rsrc,
+                            dst_soff,
+                            aux=dst_aux,
+                        )
+                    else:
+                        # 1 row x 512 cols (mxfp8 or bf16)
+                        if fx.const_expr(cfg.dense_combine):
+                            t_tok = b * l_rows_i32 + unit_row
+                            v_tok = (
+                                unit_row < eff_valid_per_rank
+                                if cfg.input_sp
+                                else t_tok < t_global_i32
+                            )
+                        else:
+                            v_tok = unit_row < t_act
+                            t_tok = (
+                                isa.agent_ld_u32(
+                                    disp_recv_order_va
+                                    + (
+                                        fx.Int64(b) * fx.Int64(l_rows_i32)
+                                        + fx.Int64(unit_row)
+                                    )
+                                    * fx.Int64(4)
+                                )
+                                if v_tok
+                                else fx.Int32(0)
+                            )
+
+                        # Direct-copy fast path for k_cnt == 1 when (p_dtype, wire_format) matches
+                        did_fast = fx.Int32(0)
+                        if fx.const_expr(  # noqa: SIM102
+                            (cfg.p_dtype == "fp8" and cfg.wire_format == "mxfp8")
+                            or (cfg.p_dtype == "bf16" and cfg.wire_format == "bf16")
+                        ):
+                            if v_tok & (tok_part_off_va != fx.Int64(0)):
+                                rs = isa.agent_ld_u32(
+                                    tok_part_off_va + fx.Int64(t_tok) * fx.Int64(4)
+                                )
+                                re_ = isa.agent_ld_u32(
+                                    tok_part_off_va
+                                    + fx.Int64(t_tok + fx.Int32(1)) * fx.Int64(4)
+                                )
+                                if (re_ - rs) == fx.Int32(1):
+                                    if fx.const_expr(cfg.p_dtype == "bf16"):
+                                        voff_cp = rs * fx.Int32(cfg.bd_win * 2) + (
+                                            col_in_win + lane * fx.Int32(8)
+                                        ) * fx.Int32(2)
+                                        v4_cp = isa.buf_load_v4i32(
+                                            p_rsrc,
+                                            voff_cp,
+                                            0,
+                                            aux=isa.AUX_SC1_NT,
+                                        )
+                                        isa.wait_vmcnt(0)
+                                        isa.buf_store_v4i32(
+                                            v4_cp,
+                                            dst_rsrc,
+                                            lane * fx.Int32(16),
+                                            dst_soff,
+                                            aux=dst_aux,
+                                        )
+                                    else:
+                                        ro = rs * fx.Int32(cfg.bd_win)
+                                        voff_cp = ro + col_in_win + lane * fx.Int32(8)
+                                        w0_cp = isa.buf_load_i32(
+                                            p_rsrc,
+                                            voff_cp,
+                                            0,
+                                            aux=isa.AUX_SC1_NT,
+                                        )
+                                        w1_cp = isa.buf_load_i32(
+                                            p_rsrc,
+                                            voff_cp + fx.Int32(4),
+                                            0,
+                                            aux=isa.AUX_SC1_NT,
+                                        )
+                                        if lane < fx.Int32(4):
+                                            s8_st = cl.s8_row_stride(cfg.bd_win)
+                                            voff_sc = (
+                                                rs * fx.Int32(s8_st)
+                                                + (col_in_win >> fx.Int32(5))
+                                                + lane * fx.Int32(4)
+                                            )
+                                            sc_cp = isa.buf_load_i32(
+                                                s8_rsrc,
+                                                voff_sc,
+                                                0,
+                                                aux=isa.AUX_SC1_NT,
+                                            )
+                                            isa.wait_vmcnt(0)
+                                            isa.buf_store_i32(
+                                                sc_cp,
+                                                dst_rsrc,
+                                                fx.Int32(512) + lane * fx.Int32(4),
+                                                dst_soff,
+                                                aux=dst_aux,
+                                            )
+                                        else:
+                                            isa.wait_vmcnt(0)
+                                        isa.buf_store_i32(
+                                            w0_cp,
+                                            dst_rsrc,
+                                            lane * fx.Int32(8),
+                                            dst_soff,
+                                            aux=dst_aux,
+                                        )
+                                        isa.buf_store_i32(
+                                            w1_cp,
+                                            dst_rsrc,
+                                            lane * fx.Int32(8) + fx.Int32(4),
+                                            dst_soff,
+                                            aux=dst_aux,
+                                        )
+                                    did_fast = fx.Int32(1)
+
+                        if did_fast == fx.Int32(0):
+                            vals8 = [fx.Float32(0.0)] * 8
+                            if v_tok:
+                                vals8 = list(
+                                    _ksum_row_8_elems(
+                                        p_rsrc,
+                                        s8_rsrc,
+                                        tok_part_off_va,
+                                        t_tok,
+                                        col_in_win,
+                                        lane,
+                                        bd_win=cfg.bd_win,
+                                        topk=cfg.topk,
+                                        p_dtype=cfg.p_dtype,
+                                    )
+                                )
+                            else:
+                                for e_z in fx.range_constexpr(8):
+                                    vals8[e_z] = fx.Float32(0.0)
+
+                            if fx.const_expr(cfg.wire_format == "mxfp8"):
+                                _encode_mxfp8_row_to_dst(
+                                    tuple(vals8), lane, dst_rsrc, dst_soff, aux=dst_aux
+                                )
+                            else:
+                                _encode_bf16_row_to_dst(
+                                    vals8, lane, dst_rsrc, dst_soff, dst_aux
+                                )
+
+                    isa.wait_vmcnt(0)
+                    done_va = ctrl_slot_va + (
+                        fx.Int64(cl.CTRL_BAND_ENC_DONE_BASE)
+                        + (
+                            (fx.Int64(win_idx_i32) & fx.Int64(15)) * fx.Int64(8)
+                            + fx.Int64(step)
+                        )
+                        * fx.Int64(32)
+                    ) * fx.Int64(4)
+                    done_prev = _wave_atomic_add_i32(done_va, fx.Int32(1), lane)
+                    if (cfg.world > 1) and (~is_self) & (
+                        (done_prev + fx.Int32(1)) == chunks_for_b
+                    ) & (lane == fx.Int32(0)):
+                        need_trigger = fx.Int32(1)
+
+        if need_trigger != fx.Int32(0):
+            trig_mask = trig_mask | (fx.Int32(1) << b)
+        step = step + fx.Int32(1)
+
+    if fx.const_expr(cfg.world > 1):  # noqa: SIM102
+        if trig_mask != fx.Int32(0):
+            comb_inbox_slot_off_t = (
+                fx.Int64(comb_slot0_off) + fx.Int64(slot) * eff_comb_slot_bytes
+            )
+            for b_t in fx.range_constexpr(cfg.world):
+                b_t_i32 = fx.Int32(b_t)
+                if ((trig_mask >> b_t_i32) & fx.Int32(1)) != fx.Int32(0):
+                    if fx.const_expr(cfg.dense_combine):
+                        t_act_u_t = l_rows_unit
+                    else:
+                        t_act_t = isa.agent_ld_u32(
+                            disp_peer_counts_va + fx.Int64(b_t) * fx.Int64(4)
+                        )
+                        t_act_u_t = (
+                            t_act_t + fx.Int32(cfg.wire_unit_rows - 1)
+                        ) // fx.Int32(cfg.wire_unit_rows)
+                    if fx.const_expr(
+                        cfg.world <= 1 or cfg.force_sdma or cfg.tp2_relays > 0
+                    ):
+                        cu_push_t = fx.Int32(0) != fx.Int32(0)
+                    else:
+                        max_pkt_t = cl.CU_PUSH_MAX_PHASE_BYTES // (
+                            (cfg.world - 1) * cfg.n_win
+                        )
+                        cu_push_t = (t_act_u_t * fx.Int32(cfg.rect_x)) <= fx.Int32(
+                            max_pkt_t
+                        )
+                    peer_ipc_va_t = isa.agent_ld_u64(
+                        peer_ipc_tab_va + fx.Int64(b_t) * fx.Int64(8)
+                    )
+                    send_band_va_t = send_buf_va + fx.Int64(b_t) * fx.Int64(
+                        l_rows_unit
+                    ) * fx.Int64(cfg.rect_x)
+                    _trigger_band_transport(
+                        peer_rank=b_t_i32,
+                        rank_i32=rank_i32,
+                        win_idx_i32=win_idx_i32,
+                        epoch_i32=epoch_i32,
+                        l_rows_unit=l_rows_unit,
+                        t_act_unit=t_act_u_t,
+                        use_cu_push=cu_push_t,
+                        send_band_va=send_band_va_t,
+                        peer_ipc_va=peer_ipc_va_t,
+                        ipc_me_va=ipc_me_va,
+                        handles_va=handles_va,
+                        comb_inbox_slot_off=comb_inbox_slot_off_t,
+                        col_off_i32=col_off_i32,
+                        l_rows_i32=l_rows_i32,
+                        relay_bounce_tab_va=fx.Int64(relay_bounce_tab_va),
+                        relay_poll_tab_va=fx.Int64(relay_poll_tab_va),
+                        cfg=cfg,
+                    )
+
+
+def _decode_wire_8_elems(
+    inbox_rsrc,
+    blk_soff: fx.Int32,
+    row_in_blk: fx.Int32,
+    lane: fx.Int32,
+    *,
+    wire_format: str,
+) -> list[fx.Float32]:
+    """Decode 8 elements (cols [lane*8 .. lane*8+7] in a 512-col chunk) from comb_inbox."""
+    if wire_format == "int4":
+        nib_dw = isa.buf_load_i32(
+            inbox_rsrc,
+            row_in_blk * fx.Int32(256) + lane * fx.Int32(4),
+            blk_soff,
+            aux=isa.AUX_SYS,
+        )
+        gb_dw = isa.buf_load_i32(
+            inbox_rsrc,
+            fx.Int32(1024)
+            + row_in_blk * fx.Int32(32)
+            + (lane >> fx.Int32(3)) * fx.Int32(4),
+            blk_soff,
+            aux=isa.AUX_SYS,
+        )
+        ew_val = isa.buf_load_i32(
+            inbox_rsrc,
+            fx.Int32(1152) + row_in_blk * fx.Int32(4),
+            blk_soff,
+            aux=isa.AUX_SYS,
+        )
+        isa.wait_vmcnt(0)
+        gb = (
+            gb_dw >> (((lane >> fx.Int32(1)) & fx.Int32(3)) * fx.Int32(8))
+        ) & fx.Int32(0xFF)
+        step16d = _decode_step16d_f32(gb, ew_val)
+        return _decode_int4x8_step16d(nib_dw, step16d)
+
+    if wire_format == "mxfp8":
+        w0 = isa.buf_load_i32(inbox_rsrc, lane * fx.Int32(8), blk_soff, aux=isa.AUX_SYS)
+        w1 = isa.buf_load_i32(
+            inbox_rsrc, lane * fx.Int32(8) + fx.Int32(4), blk_soff, aux=isa.AUX_SYS
+        )
+        sc_dw = isa.buf_load_i32(
+            inbox_rsrc,
+            fx.Int32(512) + (lane >> fx.Int32(4)) * fx.Int32(4),
+            blk_soff,
+            aux=isa.AUX_SYS,
+        )
+        isa.wait_vmcnt(0)
+        e8m0 = (
+            sc_dw >> (((lane >> fx.Int32(2)) & fx.Int32(3)) * fx.Int32(8))
+        ) & fx.Int32(0xFF)
+        scale_f32 = (e8m0 << fx.Int32(23)).bitcast(fx.Float32)
+        return isa.unpack_fp8x4_f32(w0, scale_f32) + isa.unpack_fp8x4_f32(w1, scale_f32)
+
+    # bf16
+    v4 = isa.buf_load_v4i32(inbox_rsrc, lane * fx.Int32(16), blk_soff, aux=isa.AUX_SYS)
+    isa.wait_vmcnt(0)
+    out: list[fx.Float32] = []
+    for i in range(4):
+        lo, hi = _unpack_bf16x2(fx.Int32(v4[i]))
+        out.append(lo)
+        out.append(hi)
+    return out
+
+
+@flyc.jit
+def _decode_wire_16_elems_int4(
+    inbox_rsrc,
+    blk_soff: fx.Int32,
+    row_in_blk: fx.Int32,
+    lane_mod32: fx.Int32,
+) -> list[fx.Float32]:
+    """Decode 16 INT4 elements (cols [lane_mod32*16 .. lane_mod32*16+15]) for one row."""
+    nib_lo = isa.buf_load_i32(
+        inbox_rsrc,
+        row_in_blk * fx.Int32(256) + lane_mod32 * fx.Int32(8),
+        blk_soff,
+        aux=isa.AUX_SYS,
+    )
+    nib_hi = isa.buf_load_i32(
+        inbox_rsrc,
+        row_in_blk * fx.Int32(256) + lane_mod32 * fx.Int32(8) + fx.Int32(4),
+        blk_soff,
+        aux=isa.AUX_SYS,
+    )
+    gb_dw = isa.buf_load_i32(
+        inbox_rsrc,
+        fx.Int32(1024)
+        + row_in_blk * fx.Int32(32)
+        + (lane_mod32 >> fx.Int32(2)) * fx.Int32(4),
+        blk_soff,
+        aux=isa.AUX_SYS,
+    )
+    ew_val = isa.buf_load_i32(
+        inbox_rsrc,
+        fx.Int32(1152) + row_in_blk * fx.Int32(4),
+        blk_soff,
+        aux=isa.AUX_SYS,
+    )
+    isa.wait_vmcnt(0)
+    gb = (gb_dw >> ((lane_mod32 & fx.Int32(3)) * fx.Int32(8))) & fx.Int32(0xFF)
+    step16d = _decode_step16d_f32(gb, ew_val)
+    return _decode_int4x8_step16d(nib_lo, step16d) + _decode_int4x8_step16d(
+        nib_hi, step16d
+    )
+
+
+@flyc.jit
+def _binary_search_sorted_i32(
+    arr_va: fx.Int64, count: fx.Int32, target: fx.Int32
+) -> fx.Int32:
+    """Scalarized binary search for target in sorted arr_va[0..count-1], returning idx or -1."""
+    lo = fx.Int32(0)
+    hi = count
+    found = fx.Int32(-1)
+    while lo < hi:
+        mid = (lo + hi) >> fx.Int32(1)
+        val = isa.agent_ld_u32(arr_va + fx.Int64(mid) * fx.Int64(4))
+        if val == target:
+            found = mid
+            lo = hi
+        elif val < target:
+            lo = mid + fx.Int32(1)
+        else:
+            hi = mid
+    return found
+
+
+@flyc.jit
+def _emit_combine_compress_ag_int4(
+    lds_base_i32: fx.Int32,
+    comb_inbox_slot_va: fx.Int64,
+    ag_self_va: fx.Int64,
+    disp_send_idx_va: fx.Int64,
+    disp_send_cnts_va: fx.Int64,
+    residual_va: fx.Int64,
+    residual_out_va: fx.Int64,
+    claim_va: fx.Int64,
+    l_rows_i32: fx.Int32,
+    l_rows_unit: fx.Int32,
+    valid_owner_rows_i32: fx.Int32,
+    lane: fx.Int32,
+    wave_in_wg: fx.Int32,
+    *,
+    cfg: CombineEpiConfig,
+) -> None:
+    n_chunks = cfg.model_dim // 512
+    valid_owner_units = (valid_owner_rows_i32 + fx.Int32(3)) // fx.Int32(4)
+    lds_wave_base = lds_base_i32 + wave_in_wg * fx.Int32(_INT4_LDS_STRIDE_PER_WAVE)
+    ag_d_pitch = n_chunks * cl.INT4_BLOCK_BYTES
+    ag_self_rsrc = isa.buf_rsrc(ag_self_va, l_rows_unit * fx.Int32(ag_d_pitch))
+    inbox_rsrc = isa.buf_rsrc(comb_inbox_slot_va, 0x7FFFF000)
+    res_in_rsrc = (
+        isa.buf_rsrc(residual_va, valid_owner_rows_i32 * fx.Int32(cfg.model_dim * 2))
+        if cfg.epi_mode == "add_rmsnorm"
+        else inbox_rsrc
+    )
+    res_out_rsrc = (
+        isa.buf_rsrc(
+            residual_out_va, valid_owner_rows_i32 * fx.Int32(cfg.model_dim * 2)
+        )
+        if cfg.epi_mode == "add_rmsnorm"
+        else inbox_rsrc
+    )
+    is_hi_pair = lane >= fx.Int32(32)
+    lane_mod32 = lane & fx.Int32(31)
+    done_epi = fx.Int32(0)
+    while done_epi == fx.Int32(0):
+        row_u = _wave_atomic_add_i32(claim_va, fx.Int32(1), lane)
+        if row_u >= valid_owner_units:
+            done_epi = fx.Int32(1)
+        else:
+            r01 = row_u * fx.Int32(4) + is_hi_pair.select(fx.Int32(1), fx.Int32(0))
+            r23 = row_u * fx.Int32(4) + is_hi_pair.select(fx.Int32(3), fx.Int32(2))
+            v01 = r01 < valid_owner_rows_i32
+            v23 = r23 < valid_owner_rows_i32
+            for c in fx.range_constexpr(n_chunks):
+                acc0 = [fx.Float32(0.0)] * 16
+                acc1 = [fx.Float32(0.0)] * 16
+                for g in fx.range_constexpr(cfg.world):
+                    g_i32 = fx.Int32(g)
+                    if fx.const_expr(cfg.dense_combine):
+                        g_blk_soff = (g_i32 * l_rows_unit + row_u) * fx.Int32(
+                            cfg.d_wire_pitch
+                        ) + fx.Int32(c * cfg.wire_unit_bytes)
+                        if v01:
+                            d01 = _decode_wire_16_elems_int4(
+                                inbox_rsrc,
+                                g_blk_soff,
+                                is_hi_pair.select(fx.Int32(1), fx.Int32(0)),
+                                lane_mod32,
+                            )
+                            for e_i in fx.range_constexpr(16):
+                                acc0[e_i] = acc0[e_i] + d01[e_i]
+                        if v23:
+                            d23 = _decode_wire_16_elems_int4(
+                                inbox_rsrc,
+                                g_blk_soff,
+                                is_hi_pair.select(fx.Int32(3), fx.Int32(2)),
+                                lane_mod32,
+                            )
+                            for e_i in fx.range_constexpr(16):
+                                acc1[e_i] = acc1[e_i] + d23[e_i]
+                    else:
+                        cnt_g = isa.agent_ld_u32(disp_send_cnts_va + fx.Int64(g * 4))
+                        if cnt_g > fx.Int32(0):
+                            idx_arr_va = disp_send_idx_va + fx.Int64(g) * fx.Int64(
+                                l_rows_i32
+                            ) * fx.Int64(4)
+                            win_idx_c = c // cfg.n_unit_cols
+                            unit_col_c = c % cfg.n_unit_cols
+                            win_base_soff = (
+                                fx.Int32(win_idx_c * cfg.world) + g_i32
+                            ) * l_rows_unit * fx.Int32(cfg.rect_x) + fx.Int32(
+                                unit_col_c * cfg.wire_unit_bytes
+                            )
+                            if lane < fx.Int32(4):
+                                r_q = row_u * fx.Int32(4) + lane
+                                if_q = (
+                                    _binary_search_sorted_i32(idx_arr_va, cnt_g, r_q)
+                                    if r_q < valid_owner_rows_i32
+                                    else fx.Int32(-1)
+                                )
+                                _lds_store_i32(
+                                    lds_wave_base + fx.Int32(1168) + lane * fx.Int32(4),
+                                    if_q,
+                                )
+                            isa.wait_lgkmcnt(0)
+                            if01 = _lds_load_i32(
+                                lds_wave_base
+                                + fx.Int32(1168)
+                                + is_hi_pair.select(fx.Int32(4), fx.Int32(0))
+                            )
+                            if23 = _lds_load_i32(
+                                lds_wave_base
+                                + fx.Int32(1168)
+                                + is_hi_pair.select(fx.Int32(12), fx.Int32(8))
+                            )
+                            isa.wait_lgkmcnt(0)
+                            if if01 >= fx.Int32(0):
+                                d01 = _decode_wire_16_elems_int4(
+                                    inbox_rsrc,
+                                    win_base_soff
+                                    + (if01 >> fx.Int32(2)) * fx.Int32(cfg.rect_x),
+                                    if01 & fx.Int32(3),
+                                    lane_mod32,
+                                )
+                                for e_i in fx.range_constexpr(16):
+                                    acc0[e_i] = acc0[e_i] + d01[e_i]
+                            if if23 >= fx.Int32(0):
+                                d23 = _decode_wire_16_elems_int4(
+                                    inbox_rsrc,
+                                    win_base_soff
+                                    + (if23 >> fx.Int32(2)) * fx.Int32(cfg.rect_x),
+                                    if23 & fx.Int32(3),
+                                    lane_mod32,
+                                )
+                                for e_i in fx.range_constexpr(16):
+                                    acc1[e_i] = acc1[e_i] + d23[e_i]
+
+                if fx.const_expr(cfg.epi_mode == "add_rmsnorm"):
+                    col_off_b = fx.Int32(c * 1024) + lane_mod32 * fx.Int32(32)
+                    if v01:
+                        r01_soff = r01 * fx.Int32(cfg.model_dim * 2)
+                        v4_0 = isa.buf_load_v4i32(
+                            res_in_rsrc, col_off_b, r01_soff, aux=isa.AUX_SC1
+                        )
+                        v4_1 = isa.buf_load_v4i32(
+                            res_in_rsrc,
+                            col_off_b + fx.Int32(16),
+                            r01_soff,
+                            aux=isa.AUX_SC1,
+                        )
+                        isa.wait_vmcnt(0)
+                        w_out0: list[fx.Int32] = []
+                        w_out1: list[fx.Int32] = []
+                        for w_i in fx.range_constexpr(4):
+                            r_lo, r_hi = _unpack_bf16x2(fx.Int32(v4_0[w_i]))
+                            acc0[2 * w_i] = acc0[2 * w_i] + r_lo
+                            acc0[2 * w_i + 1] = acc0[2 * w_i + 1] + r_hi
+                            w_out0.append(
+                                _pack_bf16x2(acc0[2 * w_i], acc0[2 * w_i + 1])
+                            )
+                            r_lo2, r_hi2 = _unpack_bf16x2(fx.Int32(v4_1[w_i]))
+                            acc0[8 + 2 * w_i] = acc0[8 + 2 * w_i] + r_lo2
+                            acc0[8 + 2 * w_i + 1] = acc0[8 + 2 * w_i + 1] + r_hi2
+                            w_out1.append(
+                                _pack_bf16x2(acc0[8 + 2 * w_i], acc0[8 + 2 * w_i + 1])
+                            )
+                        isa.buf_store_v4i32(
+                            fx.Vector.from_elements(w_out0, fx.Int32),
+                            res_out_rsrc,
+                            col_off_b,
+                            r01_soff,
+                            aux=isa.AUX_SC1,
+                        )
+                        isa.buf_store_v4i32(
+                            fx.Vector.from_elements(w_out1, fx.Int32),
+                            res_out_rsrc,
+                            col_off_b + fx.Int32(16),
+                            r01_soff,
+                            aux=isa.AUX_SC1,
+                        )
+                    if v23:
+                        r23_soff = r23 * fx.Int32(cfg.model_dim * 2)
+                        v4_0 = isa.buf_load_v4i32(
+                            res_in_rsrc, col_off_b, r23_soff, aux=isa.AUX_SC1
+                        )
+                        v4_1 = isa.buf_load_v4i32(
+                            res_in_rsrc,
+                            col_off_b + fx.Int32(16),
+                            r23_soff,
+                            aux=isa.AUX_SC1,
+                        )
+                        isa.wait_vmcnt(0)
+                        w_out0 = []
+                        w_out1 = []
+                        for w_i in fx.range_constexpr(4):
+                            r_lo, r_hi = _unpack_bf16x2(fx.Int32(v4_0[w_i]))
+                            acc1[2 * w_i] = acc1[2 * w_i] + r_lo
+                            acc1[2 * w_i + 1] = acc1[2 * w_i + 1] + r_hi
+                            w_out0.append(
+                                _pack_bf16x2(acc1[2 * w_i], acc1[2 * w_i + 1])
+                            )
+                            r_lo2, r_hi2 = _unpack_bf16x2(fx.Int32(v4_1[w_i]))
+                            acc1[8 + 2 * w_i] = acc1[8 + 2 * w_i] + r_lo2
+                            acc1[8 + 2 * w_i + 1] = acc1[8 + 2 * w_i + 1] + r_hi2
+                            w_out1.append(
+                                _pack_bf16x2(acc1[8 + 2 * w_i], acc1[8 + 2 * w_i + 1])
+                            )
+                        isa.buf_store_v4i32(
+                            fx.Vector.from_elements(w_out0, fx.Int32),
+                            res_out_rsrc,
+                            col_off_b,
+                            r23_soff,
+                            aux=isa.AUX_SC1,
+                        )
+                        isa.buf_store_v4i32(
+                            fx.Vector.from_elements(w_out1, fx.Int32),
+                            res_out_rsrc,
+                            col_off_b + fx.Int32(16),
+                            r23_soff,
+                            aux=isa.AUX_SC1,
+                        )
+
+                dst_soff = row_u * fx.Int32(ag_d_pitch) + fx.Int32(
+                    c * cl.INT4_BLOCK_BYTES
+                )
+                _encode_int4_block_to_dst(
+                    tuple(acc0),
+                    tuple(acc1),
+                    lane,
+                    lds_wave_base,
+                    ag_self_rsrc,
+                    dst_soff,
+                    aux=isa.AUX_SYS,
+                )
+
+
+@flyc.jit
+def emit_combine_and_epilogue_8w(
+    lds_base_i32: fx.Int32,
+    ipc_me_va: fx.Int64,
+    peer_ipc_tab_va: fx.Int64,
+    handles_va: fx.Int64,
+    disp_send_idx_va: fx.Int64,
+    disp_send_cnts_va: fx.Int64,
+    residual_va: fx.Int64,
+    residual_out_va: fx.Int64,
+    norm_weight_va: fx.Int64,
+    out_va: fx.Int64,
+    out_scale_va: fx.Int64,
+    ctrl_va: fx.Int64,
+    err_va: fx.Int64,
+    t_global_i32: fx.Int32,
+    l_rows_i32: fx.Int32,
+    valid_owner_rows_i32: fx.Int32,
+    rank_i32: fx.Int32,
+    epoch_i32: fx.Int32,
+    eps_f32: fx.Float32,
+    *,
+    cfg: CombineEpiConfig,
+    comb_slot0_off: fx.Int64 | int = cl.FLAG_REGION_BYTES,
+    comb_slot_bytes: fx.Int64 | int | None = None,
+    ag_slot0_off: fx.Int64 | int | None = None,
+    ag_slot_bytes: fx.Int64 | int | None = None,
+    valid_rows_per_rank_i32: fx.Int32 | int = -1,
+) -> None:
+    """1-hop Combine decode + single-pass register-resident epilogue (+ optional 2nd-hop AG)."""
+    tid = fx.Int32(gpu.thread_id("x"))
+    wave_in_wg = tid // fx.Int32(64)
+    lane = tid % fx.Int32(64)
+
+    slot = epoch_i32 & fx.Int32(1)
+    ctrl_slot_va = ctrl_va + fx.Int64(slot) * fx.Int64(cl.CTRL_WORDS_PER_SLOT * 4)
+    l_rows_unit = l_rows_i32 // fx.Int32(cfg.wire_unit_rows)
+
+    if fx.const_expr(comb_slot_bytes is None):
+        raw_comb_bytes = (
+            fx.Int64(cfg.world) * fx.Int64(l_rows_unit) * fx.Int64(cfg.d_wire_pitch)
+        )
+        eff_comb_slot_bytes = (
+            (raw_comb_bytes + fx.Int64(4095)) // fx.Int64(4096)
+        ) * fx.Int64(4096)
+    else:
+        eff_comb_slot_bytes = fx.Int64(comb_slot_bytes)
+
+    comb_inbox_slot_va = (
+        ipc_me_va + fx.Int64(comb_slot0_off) + fx.Int64(slot) * eff_comb_slot_bytes
+    )
+
+    # 1. Wait for 1-hop Combine IPC flags (world > 1)
+    if fx.const_expr(cfg.world > 1):
+        if wave_in_wg == fx.Int32(0):
+            win_w = fx.Int32(0)
+            while win_w < fx.Int32(cfg.n_win):
+                sdma.wait_ipc_flags_sys(
+                    ipc_me_va,
+                    cl.PH_COMB_1HOP,
+                    win_w,
+                    rank_i32,
+                    epoch_i32,
+                    cfg.world,
+                    lane,
+                    err_va,
+                )
+                if fx.const_expr(
+                    cfg.world == 2 and cfg.tp2_relays > 0 and cfg.dense_combine
+                ):
+                    n_stripes = 1 + cfg.tp2_relays
+                    stripe_rows = (l_rows_unit + fx.Int32(n_stripes - 1)) // fx.Int32(
+                        n_stripes
+                    )
+                    for r_idx in fx.range_constexpr(1, n_stripes):
+                        if l_rows_unit > fx.Int32(r_idx) * stripe_rows:
+                            sdma.wait_ipc_flags_sys(
+                                ipc_me_va,
+                                cl.PH_TP2_HOP2,
+                                win_w * fx.Int32(8) + fx.Int32(r_idx),
+                                rank_i32,
+                                epoch_i32,
+                                cfg.world,
+                                lane,
+                                err_va,
+                            )
+                win_w = win_w + fx.Int32(1)
+        isa.s_barrier()
+
+    # 2. Preload norm_weight[0..D] into LDS once per WG (skip when compress_ag_int4 defers RMSNorm to output_ag)
+    if fx.const_expr((cfg.epi_mode != "raw_bf16") and (not cfg.compress_ag_int4)):
+        wt_bytes = cfg.model_dim * 2
+        wt_rsrc = isa.buf_rsrc(norm_weight_va, wt_bytes)
+        step_bytes = cl.BLOCK_THREADS * 16
+        for off_base in fx.range_constexpr(0, wt_bytes, step_bytes):
+            byte_off = fx.Int32(off_base) + tid * fx.Int32(16)
+            if byte_off < fx.Int32(wt_bytes):
+                v4_wt = isa.buf_load_v4i32(wt_rsrc, byte_off, 0, aux=isa.AUX_NONE)
+                isa.wait_vmcnt(0)
+                _lds_store_v4i32(lds_base_i32 + byte_off, v4_wt)
+        isa.s_barrier()
+
+    # 3. Compute output / AG base addresses (SRDs created lazily per phase to minimize SGPR pressure)
+    del peer_ipc_tab_va, handles_va, t_global_i32
+    eff_valid_per_rank = (
+        (fx.Int32(valid_rows_per_rank_i32) >= fx.Int32(0)).select(
+            fx.Int32(valid_rows_per_rank_i32), l_rows_i32
+        )
+        if cfg.input_sp
+        else l_rows_i32
+    )
+    self_out_row_start = (
+        rank_i32 * eff_valid_per_rank if cfg.input_sp else rank_i32 * l_rows_i32
+    )
+    owner_out_bytes = valid_owner_rows_i32 * fx.Int32(cfg.out_row_bytes)
+    owner_out_va = (
+        out_va
+        if cfg.output_sp
+        else out_va + fx.Int64(self_out_row_start) * fx.Int64(cfg.out_row_bytes)
+    )
+    owner_res_bytes = valid_owner_rows_i32 * fx.Int32(cfg.model_dim * 2)
+    owner_residual_va = (
+        residual_va
+        if cfg.input_sp
+        else residual_va + fx.Int64(self_out_row_start) * fx.Int64(cfg.model_dim * 2)
+    )
+    owner_residual_out_va = (
+        residual_out_va
+        if cfg.output_sp
+        else residual_out_va
+        + fx.Int64(self_out_row_start) * fx.Int64(cfg.model_dim * 2)
+    )
+    scale_row_bytes = cfg.model_dim // 32 if cfg.out_dtype in ("fp8", "fp4") else 0
+    owner_scale_bytes = valid_owner_rows_i32 * fx.Int32(scale_row_bytes)
+    owner_scale_va = (
+        out_scale_va
+        if cfg.output_sp
+        else out_scale_va + fx.Int64(self_out_row_start) * fx.Int64(scale_row_bytes)
+    )
+
+    need_ag = (cfg.world > 1) and (not cfg.output_sp)
+    if fx.const_expr(need_ag):
+        if fx.const_expr(ag_slot0_off is None):
+            eff_ag_slot0 = fx.Int64(comb_slot0_off) + fx.Int64(2) * eff_comb_slot_bytes
+        else:
+            eff_ag_slot0 = fx.Int64(ag_slot0_off)
+        if fx.const_expr(ag_slot_bytes is None):
+            raw_ag_bytes = (
+                fx.Int64(cfg.world)
+                * fx.Int64(l_rows_i32)
+                * fx.Int64(cfg.out_row_bytes + scale_row_bytes)
+            )
+            eff_ag_slot_bytes = (
+                (raw_ag_bytes + fx.Int64(4095)) // fx.Int64(4096)
+            ) * fx.Int64(4096)
+        else:
+            eff_ag_slot_bytes = fx.Int64(ag_slot_bytes)
+        ag_inbox_slot_va = ipc_me_va + eff_ag_slot0 + fx.Int64(slot) * eff_ag_slot_bytes
+        ag_row_bytes_eff = (
+            ((cfg.model_dim // 512) * cl.INT4_BLOCK_BYTES)
+            if cfg.compress_ag_int4
+            else cfg.out_row_bytes
+        )
+        ag_rows_eff = l_rows_unit if cfg.compress_ag_int4 else l_rows_i32
+        ag_self_va = ag_inbox_slot_va + fx.Int64(rank_i32) * fx.Int64(
+            ag_rows_eff
+        ) * fx.Int64(ag_row_bytes_eff)
+        ag_scale_base_va = ag_inbox_slot_va + fx.Int64(cfg.world) * fx.Int64(
+            l_rows_i32
+        ) * fx.Int64(cfg.out_row_bytes)
+        ag_self_scale_va = ag_scale_base_va + fx.Int64(rank_i32) * fx.Int64(
+            l_rows_i32
+        ) * fx.Int64(scale_row_bytes)
+        ag_res_base_va = ag_scale_base_va + fx.Int64(cfg.world) * fx.Int64(
+            l_rows_i32
+        ) * fx.Int64(scale_row_bytes)
+        ag_self_res_va = ag_res_base_va + fx.Int64(rank_i32) * fx.Int64(
+            l_rows_i32
+        ) * fx.Int64(cfg.model_dim * 2)
+    else:
+        ag_self_va = ipc_me_va
+        ag_self_scale_va = ipc_me_va
+        ag_self_res_va = ipc_me_va
+
+    # 4. Wave-independent row claiming & 1-pass register-resident epilogue
+    n_chunks = cfg.model_dim // 512
+    claim_va = ctrl_slot_va + fx.Int64(cl.CTRL_RED_CLAIM_BASE * 4)
+
+    if fx.const_expr(cfg.compress_ag_int4 and need_ag):
+        _emit_combine_compress_ag_int4(
+            lds_base_i32,
+            comb_inbox_slot_va,
+            ag_self_va,
+            disp_send_idx_va,
+            disp_send_cnts_va,
+            residual_va,
+            residual_out_va,
+            claim_va,
+            l_rows_i32,
+            l_rows_unit,
+            valid_owner_rows_i32,
+            lane,
+            wave_in_wg,
+            cfg=cfg,
+        )
+        return
+
+    done_epi = fx.Int32(0)
+    while done_epi == fx.Int32(0):
+        r_loc = _wave_atomic_add_i32(claim_va, fx.Int32(1), lane)
+        if r_loc >= valid_owner_rows_i32:
+            done_epi = fx.Int32(1)
+        else:
+            # Accumulate u[0..D] across g = 0 .. world - 1 in deterministic order
+            v_row = [fx.Float32(0.0)] * (n_chunks * 8)
+            row_u = fx.Int32(0)
+            row_in_blk = fx.Int32(0)
+
+            inbox_rsrc = isa.buf_rsrc(comb_inbox_slot_va, 0x7FFFF000)
+            for g in fx.range_constexpr(cfg.world):
+                g_i32 = fx.Int32(g)
+                if fx.const_expr(cfg.dense_combine):
+                    row_u = r_loc // fx.Int32(cfg.wire_unit_rows)
+                    row_in_blk = r_loc % fx.Int32(cfg.wire_unit_rows)
+                    g_base_soff = (g_i32 * l_rows_unit + row_u) * fx.Int32(
+                        cfg.d_wire_pitch
+                    )
+                    for c in fx.range_constexpr(n_chunks):
+                        blk_soff = g_base_soff + fx.Int32(c * cfg.wire_unit_bytes)
+                        dec = _decode_wire_8_elems(
+                            inbox_rsrc,
+                            blk_soff,
+                            row_in_blk,
+                            lane,
+                            wire_format=cfg.wire_format,
+                        )
+                        for e in fx.range_constexpr(8):
+                            v_row[c * 8 + e] = v_row[c * 8 + e] + dec[e]
+                else:
+                    cnt_g = isa.agent_ld_u32(disp_send_cnts_va + fx.Int64(g * 4))
+                    if cnt_g > fx.Int32(0):
+                        i_found = fx.Int32(-1)
+                        if lane == fx.Int32(0):
+                            idx_arr_va = disp_send_idx_va + fx.Int64(g) * fx.Int64(
+                                l_rows_i32
+                            ) * fx.Int64(4)
+                            i_found = _binary_search_sorted_i32(
+                                idx_arr_va, cnt_g, r_loc
+                            )
+                        i_found = _readfirstlane_convergent(i_found)
+                        if i_found >= fx.Int32(0):
+                            row_u = i_found // fx.Int32(cfg.wire_unit_rows)
+                            row_in_blk = i_found % fx.Int32(cfg.wire_unit_rows)
+                            for c in fx.range_constexpr(n_chunks):
+                                win_idx_c = c // cfg.n_unit_cols
+                                unit_col_c = c % cfg.n_unit_cols
+                                blk_soff = (
+                                    (fx.Int32(win_idx_c * cfg.world) + g_i32)
+                                    * l_rows_unit
+                                    * fx.Int32(cfg.rect_x)
+                                    + row_u * fx.Int32(cfg.rect_x)
+                                    + fx.Int32(unit_col_c * cfg.wire_unit_bytes)
+                                )
+                                dec = _decode_wire_8_elems(
+                                    inbox_rsrc,
+                                    blk_soff,
+                                    row_in_blk,
+                                    lane,
+                                    wire_format=cfg.wire_format,
+                                )
+                                for e in fx.range_constexpr(8):
+                                    v_row[c * 8 + e] = v_row[c * 8 + e] + dec[e]
+
+            # Optional residual add + residual_out store
+            if fx.const_expr(cfg.epi_mode == "add_rmsnorm"):
+                res_in_rsrc = isa.buf_rsrc(owner_residual_va, owner_res_bytes)
+                res_out_rsrc = isa.buf_rsrc(owner_residual_out_va, owner_res_bytes)
+                ag_self_res_rsrc = (
+                    isa.buf_rsrc(ag_self_res_va, owner_res_bytes)
+                    if need_ag
+                    else res_out_rsrc
+                )
+                res_row_soff = r_loc * fx.Int32(cfg.model_dim * 2)
+                for c in fx.range_constexpr(n_chunks):
+                    v4_res = isa.buf_load_v4i32(
+                        res_in_rsrc,
+                        fx.Int32(c * 1024) + lane * fx.Int32(16),
+                        res_row_soff,
+                        aux=isa.AUX_SC1,
+                    )
+                    isa.wait_vmcnt(0)
+                    res_out_words: list[fx.Int32] = []
+                    for w_i in fx.range_constexpr(4):
+                        r_lo, r_hi = _unpack_bf16x2(fx.Int32(v4_res[w_i]))
+                        h_lo = v_row[c * 8 + 2 * w_i] + r_lo
+                        h_hi = v_row[c * 8 + 2 * w_i + 1] + r_hi
+                        v_row[c * 8 + 2 * w_i] = h_lo
+                        v_row[c * 8 + 2 * w_i + 1] = h_hi
+                        res_out_words.append(_pack_bf16x2(h_lo, h_hi))
+                    v4_res_out = fx.Vector.from_elements(res_out_words, fx.Int32)
+                    isa.buf_store_v4i32(
+                        v4_res_out,
+                        res_out_rsrc,
+                        fx.Int32(c * 1024) + lane * fx.Int32(16),
+                        res_row_soff,
+                        aux=isa.AUX_SC1,
+                    )
+                    if fx.const_expr(need_ag):
+                        isa.buf_store_v4i32(
+                            v4_res_out,
+                            ag_self_res_rsrc,
+                            fx.Int32(c * 1024) + lane * fx.Int32(16),
+                            res_row_soff,
+                            aux=isa.AUX_SYS,
+                        )
+
+            # Optional RMSNorm
+            if fx.const_expr(cfg.epi_mode != "raw_bf16"):
+                sq_sum = fx.Float32(0.0)
+                for idx in fx.range_constexpr(n_chunks * 8):
+                    sq_sum = sq_sum + v_row[idx] * v_row[idx]
+                total_sq = _wave_sum_f32(sq_sum)
+                rstd = fx.Float32(
+                    fmath.rsqrt(
+                        total_sq * fx.Float32(1.0 / float(cfg.model_dim)) + eps_f32
+                    )
+                )
+                for c in fx.range_constexpr(n_chunks):
+                    v4_wt = _lds_load_v4i32(
+                        lds_base_i32 + fx.Int32(c * 1024) + lane * fx.Int32(16)
+                    )
+                    isa.wait_lgkmcnt(0)
+                    for w_i in fx.range_constexpr(4):
+                        w_lo, w_hi = _unpack_bf16x2(fx.Int32(v4_wt[w_i]))
+                        if fx.const_expr(cfg.unit_offset_norm):
+                            w_lo = isa.v_add_f32_scalar(fx.Float32(1.0), w_lo)
+                            w_hi = isa.v_add_f32_scalar(fx.Float32(1.0), w_hi)
+                        v_row[c * 8 + 2 * w_i] = isa.v_mul_f32_scalar(
+                            isa.v_mul_f32_scalar(v_row[c * 8 + 2 * w_i], rstd), w_lo
+                        )
+                        v_row[c * 8 + 2 * w_i + 1] = isa.v_mul_f32_scalar(
+                            isa.v_mul_f32_scalar(v_row[c * 8 + 2 * w_i + 1], rstd), w_hi
+                        )
+
+            # Emit output (bf16 / fp8 / fp4) to out_rsrc (+ ag_self_rsrc / ag_self_scale_rsrc if need_ag)
+            out_rsrc = isa.buf_rsrc(owner_out_va, owner_out_bytes)
+            ag_self_rsrc = (
+                isa.buf_rsrc(ag_self_va, owner_out_bytes) if need_ag else out_rsrc
+            )
+            out_row_soff = r_loc * fx.Int32(cfg.out_row_bytes)
+            if fx.const_expr(cfg.out_dtype == "bf16"):
+                for c in fx.range_constexpr(n_chunks):
+                    words = [
+                        _pack_bf16x2(v_row[c * 8 + 0], v_row[c * 8 + 1]),
+                        _pack_bf16x2(v_row[c * 8 + 2], v_row[c * 8 + 3]),
+                        _pack_bf16x2(v_row[c * 8 + 4], v_row[c * 8 + 5]),
+                        _pack_bf16x2(v_row[c * 8 + 6], v_row[c * 8 + 7]),
+                    ]
+                    v4_out = fx.Vector.from_elements(words, fx.Int32)
+                    isa.buf_store_v4i32(
+                        v4_out,
+                        out_rsrc,
+                        fx.Int32(c * 1024) + lane * fx.Int32(16),
+                        out_row_soff,
+                        aux=isa.AUX_SC1,
+                    )
+                    if fx.const_expr(need_ag):
+                        isa.buf_store_v4i32(
+                            v4_out,
+                            ag_self_rsrc,
+                            fx.Int32(c * 1024) + lane * fx.Int32(16),
+                            out_row_soff,
+                            aux=isa.AUX_SYS,
+                        )
+            elif fx.const_expr(cfg.out_dtype == "fp8"):
+                out_scale_rsrc = isa.buf_rsrc(owner_scale_va, owner_scale_bytes)
+                ag_self_scale_rsrc = (
+                    isa.buf_rsrc(ag_self_scale_va, owner_scale_bytes)
+                    if need_ag
+                    else out_scale_rsrc
+                )
+                sc_row_soff = r_loc * fx.Int32(cfg.model_dim // 32)
+                for c in fx.range_constexpr(n_chunks):
+                    amax = fx.Float32(0.0)
+                    for e in fx.range_constexpr(8):
+                        amax = amax.maximumf(fmath.absf(v_row[c * 8 + e]))
+                    g_amax = _dpp_amax_4lane(amax)
+                    e8m0, qscale = isa.e8m0_from_amax_fp8(g_amax)
+                    w0 = isa.pack_fp8x4_f32(v_row[c * 8 : c * 8 + 4], qscale)
+                    w1 = isa.pack_fp8x4_f32(v_row[c * 8 + 4 : c * 8 + 8], qscale)
+                    isa.buf_store_i32(
+                        w0,
+                        out_rsrc,
+                        fx.Int32(c * 512) + lane * fx.Int32(8),
+                        out_row_soff,
+                        aux=isa.AUX_SC1,
+                    )
+                    isa.buf_store_i32(
+                        w1,
+                        out_rsrc,
+                        fx.Int32(c * 512) + lane * fx.Int32(8) + fx.Int32(4),
+                        out_row_soff,
+                        aux=isa.AUX_SC1,
+                    )
+                    if fx.const_expr(need_ag):
+                        isa.buf_store_i32(
+                            w0,
+                            ag_self_rsrc,
+                            fx.Int32(c * 512) + lane * fx.Int32(8),
+                            out_row_soff,
+                            aux=isa.AUX_SYS,
+                        )
+                        isa.buf_store_i32(
+                            w1,
+                            ag_self_rsrc,
+                            fx.Int32(c * 512) + lane * fx.Int32(8) + fx.Int32(4),
+                            out_row_soff,
+                            aux=isa.AUX_SYS,
+                        )
+                    b0 = isa.dpp_row_share_b32(e8m0, 0)
+                    b1 = isa.dpp_row_share_b32(e8m0, 4)
+                    b2 = isa.dpp_row_share_b32(e8m0, 8)
+                    b3 = isa.dpp_row_share_b32(e8m0, 12)
+                    sc_dw = (
+                        (b0 & fx.Int32(0xFF))
+                        | ((b1 & fx.Int32(0xFF)) << fx.Int32(8))
+                        | ((b2 & fx.Int32(0xFF)) << fx.Int32(16))
+                        | ((b3 & fx.Int32(0xFF)) << fx.Int32(24))
+                    )
+                    if (lane & fx.Int32(15)) == fx.Int32(0):
+                        isa.buf_store_i32(
+                            sc_dw,
+                            out_scale_rsrc,
+                            fx.Int32(c * 16) + (lane >> fx.Int32(4)) * fx.Int32(4),
+                            sc_row_soff,
+                            aux=isa.AUX_SC1,
+                        )
+                        if fx.const_expr(need_ag):
+                            isa.buf_store_i32(
+                                sc_dw,
+                                ag_self_scale_rsrc,
+                                fx.Int32(c * 16) + (lane >> fx.Int32(4)) * fx.Int32(4),
+                                sc_row_soff,
+                                aux=isa.AUX_SYS,
+                            )
+            else:
+                # fp4
+                out_scale_rsrc = isa.buf_rsrc(owner_scale_va, owner_scale_bytes)
+                ag_self_scale_rsrc = (
+                    isa.buf_rsrc(ag_self_scale_va, owner_scale_bytes)
+                    if need_ag
+                    else out_scale_rsrc
+                )
+                sc_row_soff = r_loc * fx.Int32(cfg.model_dim // 32)
+                for c in fx.range_constexpr(n_chunks):
+                    amax = fx.Float32(0.0)
+                    for e in fx.range_constexpr(8):
+                        amax = amax.maximumf(fmath.absf(v_row[c * 8 + e]))
+                    g_amax = _dpp_amax_4lane(amax)
+                    e8m0, qscale = isa.e8m0_from_amax_fp4(g_amax)
+                    pk4 = isa.pack_fp4x8_f32(v_row[c * 8 : c * 8 + 8], qscale)
+                    isa.buf_store_i32(
+                        pk4,
+                        out_rsrc,
+                        fx.Int32(c * 256) + lane * fx.Int32(4),
+                        out_row_soff,
+                        aux=isa.AUX_SC1,
+                    )
+                    if fx.const_expr(need_ag):
+                        isa.buf_store_i32(
+                            pk4,
+                            ag_self_rsrc,
+                            fx.Int32(c * 256) + lane * fx.Int32(4),
+                            out_row_soff,
+                            aux=isa.AUX_SYS,
+                        )
+                    b0 = isa.dpp_row_share_b32(e8m0, 0)
+                    b1 = isa.dpp_row_share_b32(e8m0, 4)
+                    b2 = isa.dpp_row_share_b32(e8m0, 8)
+                    b3 = isa.dpp_row_share_b32(e8m0, 12)
+                    sc_dw = (
+                        (b0 & fx.Int32(0xFF))
+                        | ((b1 & fx.Int32(0xFF)) << fx.Int32(8))
+                        | ((b2 & fx.Int32(0xFF)) << fx.Int32(16))
+                        | ((b3 & fx.Int32(0xFF)) << fx.Int32(24))
+                    )
+                    if (lane & fx.Int32(15)) == fx.Int32(0):
+                        isa.buf_store_i32(
+                            sc_dw,
+                            out_scale_rsrc,
+                            fx.Int32(c * 16) + (lane >> fx.Int32(4)) * fx.Int32(4),
+                            sc_row_soff,
+                            aux=isa.AUX_SC1,
+                        )
+                        if fx.const_expr(need_ag):
+                            isa.buf_store_i32(
+                                sc_dw,
+                                ag_self_scale_rsrc,
+                                fx.Int32(c * 16) + (lane >> fx.Int32(4)) * fx.Int32(4),
+                                sc_row_soff,
+                                aux=isa.AUX_SYS,
+                            )
+
+
+def compile_combine_epi_8w(cfg: CombineEpiConfig):
+    """Compile standalone ksum+send (P1) and Combine+Epilogue (P2) 8w kernels."""
+    ksum_lds_bytes = max(
+        16,
+        cl.WAVES_PER_WG * _INT4_LDS_STRIDE_PER_WAVE if cfg.wire_format == "int4" else 0,
+    )
+    ksum_lds_words = (ksum_lds_bytes + 3) // 4
+    epi_lds_bytes = max(16, cfg.model_dim * 2 if cfg.epi_mode != "raw_bf16" else 0)
+    epi_lds_words = (epi_lds_bytes + 3) // 4
+    suffix = (
+        f"D{cfg.model_dim}_B{cfg.bd_win}_W{cfg.world}"
+        f"_k{cfg.topk}_{cfg.p_dtype}_{cfg.wire_format}"
+        f"_{'dense' if cfg.dense_combine else 'sparse'}"
+        f"_{'sp' if cfg.output_sp else 'ag'}"
+        f"_{cfg.epi_mode}_{cfg.out_dtype}"
+        f"{'_uoff' if cfg.unit_offset_norm else ''}"
+        f"{'_isp' if cfg.input_sp else ''}"
+        f"{'_sdma' if cfg.force_sdma else ''}"
+        f"{f'_r{cfg.tp2_relays}' if cfg.tp2_relays > 0 else ''}"
+    )
+
+    @flyc.kernel(name=f"gm_combine_epi_p1_{suffix}", known_block_size=[512, 1, 1])
+    def ksum_send_kernel(
+        p_in_va: fx.Int64,
+        s8_in_va: fx.Int64,
+        tok_part_off_va: fx.Int64,
+        disp_recv_order_va: fx.Int64,
+        disp_peer_counts_va: fx.Int64,
+        send_buf_va: fx.Int64,
+        ipc_me_va: fx.Int64,
+        peer_ipc_tab_va: fx.Int64,
+        handles_va: fx.Int64,
+        ctrl_va: fx.Int64,
+        t_global_i32: fx.Int32,
+        l_rows_i32: fx.Int32,
+        rank_i32: fx.Int32,
+        epoch_i32: fx.Int32,
+        valid_rows_per_rank_i32: fx.Int32,
+        relay_bounce_tab_va: fx.Int64,
+        relay_poll_tab_va: fx.Int64,
+        win_idx_i32: fx.Int32,
+    ):
+        @fx.struct
+        class KsumSharedBuf:
+            buf: fx.Array[fx.Int32, ksum_lds_words]
+
+        lds = (
+            fx.SharedAllocator()
+            .allocate(KsumSharedBuf)
+            .buf.peek()
+            .view(fx.make_layout(ksum_lds_words, 1))
+        )
+        lds_base = fx.Int32(fx.ptrtoint(fx.get_iter(lds)))
+
+        eff_recv_order_va = fx.Int64(0) if cfg.dense_combine else disp_recv_order_va
+        eff_peer_counts_va = fx.Int64(0) if cfg.dense_combine else disp_peer_counts_va
+        eff_rb_va = (
+            relay_bounce_tab_va
+            if (cfg.world == 2 and cfg.tp2_relays > 0)
+            else fx.Int64(0)
+        )
+        eff_rp_va = (
+            relay_poll_tab_va
+            if (cfg.world == 2 and cfg.tp2_relays > 0)
+            else fx.Int64(0)
+        )
+
+        p_in_w = p_in_va
+        s8_in_w = s8_in_va
+        send_buf_w = send_buf_va
+        if fx.const_expr(cfg.n_win > 1):
+            m_part_rows = fx.Int32(0)
+            part_tok_total = (
+                fx.Int32(cfg.world) * l_rows_i32 if cfg.input_sp else t_global_i32
+            )
+            if tok_part_off_va != fx.Int64(0):
+                m_part_rows = isa.agent_ld_u32(
+                    tok_part_off_va + fx.Int64(part_tok_total) * fx.Int64(4)
+                )
+            else:
+                m_part_rows = part_tok_total * fx.Int32(cfg.topk)
+
+            p_win_stride = fx.Int64(cfg.bd_win * (1 if cfg.p_dtype == "fp8" else 2))
+            s8_win_stride = fx.Int64(cl.s8_row_stride(cfg.bd_win))
+            send_win_stride = (
+                fx.Int64(cfg.world)
+                * fx.Int64(l_rows_i32 // fx.Int32(cfg.wire_unit_rows))
+                * fx.Int64(cfg.rect_x)
+            )
+            p_in_w = (
+                p_in_va + fx.Int64(win_idx_i32) * fx.Int64(m_part_rows) * p_win_stride
+            )
+            s8_in_w = (
+                s8_in_va + fx.Int64(win_idx_i32) * fx.Int64(m_part_rows) * s8_win_stride
+            )
+            send_buf_w = send_buf_va + fx.Int64(win_idx_i32) * send_win_stride
+
+        emit_ksum_and_send_win_8w(
+            lds_base,
+            p_in_w,
+            s8_in_w,
+            tok_part_off_va,
+            eff_recv_order_va,
+            eff_peer_counts_va,
+            send_buf_w,
+            ipc_me_va,
+            peer_ipc_tab_va,
+            handles_va,
+            ctrl_va,
+            fx.Int64(0),
+            win_idx_i32,
+            win_idx_i32 * fx.Int32(cfg.bd_win),
+            t_global_i32,
+            l_rows_i32,
+            rank_i32,
+            epoch_i32,
+            cfg=cfg,
+            valid_rows_per_rank_i32=valid_rows_per_rank_i32,
+            relay_bounce_tab_va=eff_rb_va,
+            relay_poll_tab_va=eff_rp_va,
+        )
+
+    @flyc.kernel(name=f"gm_combine_epi_p2_{suffix}", known_block_size=[512, 1, 1])
+    def combine_epi_kernel(
+        ipc_me_va: fx.Int64,
+        peer_ipc_tab_va: fx.Int64,
+        handles_va: fx.Int64,
+        disp_send_idx_va: fx.Int64,
+        disp_send_cnts_va: fx.Int64,
+        residual_va: fx.Int64,
+        residual_out_va: fx.Int64,
+        norm_weight_va: fx.Int64,
+        out_va: fx.Int64,
+        out_scale_va: fx.Int64,
+        ctrl_va: fx.Int64,
+        err_va: fx.Int64,
+        t_global_i32: fx.Int32,
+        l_rows_i32: fx.Int32,
+        valid_owner_rows_i32: fx.Int32,
+        rank_i32: fx.Int32,
+        epoch_i32: fx.Int32,
+        eps_f32: fx.Float32,
+        valid_rows_per_rank_i32: fx.Int32,
+    ):
+        @fx.struct
+        class EpiSharedBuf:
+            buf: fx.Array[fx.Int32, epi_lds_words]
+
+        lds = (
+            fx.SharedAllocator()
+            .allocate(EpiSharedBuf)
+            .buf.peek()
+            .view(fx.make_layout(epi_lds_words, 1))
+        )
+        lds_base = fx.Int32(fx.ptrtoint(fx.get_iter(lds)))
+
+        emit_combine_and_epilogue_8w(
+            lds_base,
+            ipc_me_va,
+            peer_ipc_tab_va,
+            handles_va,
+            disp_send_idx_va,
+            disp_send_cnts_va,
+            residual_va,
+            residual_out_va,
+            norm_weight_va,
+            out_va,
+            out_scale_va,
+            ctrl_va,
+            err_va,
+            t_global_i32,
+            l_rows_i32,
+            valid_owner_rows_i32,
+            rank_i32,
+            epoch_i32,
+            eps_f32,
+            cfg=cfg,
+            valid_rows_per_rank_i32=valid_rows_per_rank_i32,
+        )
+
+        # Clear next epoch's control slot unconditionally (when no separate AG kernel runs)
+        if fx.const_expr(cfg.output_sp or cfg.world == 1):
+            tid = fx.Int32(gpu.thread_id("x"))
+            wg_x = fx.Int32(gpu.block_id("x"))
+            grid_x = fx.Int32(gpu.grid_dim.x)
+            next_slot = (epoch_i32 + fx.Int32(1)) & fx.Int32(1)
+            next_ctrl_va = ctrl_va + fx.Int64(next_slot) * fx.Int64(
+                cl.CTRL_WORDS_PER_SLOT * 4
+            )
+            clear_words = cl.CTRL_FULL_CLEAR_WORDS
+            g_tid = wg_x * fx.Int32(cl.BLOCK_THREADS) + tid
+            g_stride = grid_x * fx.Int32(cl.BLOCK_THREADS)
+            idx = g_tid
+            while idx < fx.Int32(clear_words):
+                isa.agent_st_u32(
+                    next_ctrl_va + fx.Int64(idx) * fx.Int64(4), fx.Int32(0)
+                )
+                idx = idx + g_stride
+
+    @flyc.jit
+    def launch_ksum_send(
+        p_in_va: fx.Int64,
+        s8_in_va: fx.Int64,
+        tok_part_off_va: fx.Int64,
+        disp_recv_order_va: fx.Int64,
+        disp_peer_counts_va: fx.Int64,
+        send_buf_va: fx.Int64,
+        ipc_me_va: fx.Int64,
+        peer_ipc_tab_va: fx.Int64,
+        handles_va: fx.Int64,
+        ctrl_va: fx.Int64,
+        t_global_i32: fx.Int32,
+        l_rows_i32: fx.Int32,
+        rank_i32: fx.Int32,
+        epoch_i32: fx.Int32,
+        valid_rows_per_rank_i32: fx.Int32,
+        relay_bounce_tab_va: fx.Int64,
+        relay_poll_tab_va: fx.Int64,
+        win_idx_i32: fx.Int32,
+        grid_x_i32: fx.Int32,
+        stream: fx.Stream = _DEFAULT_STREAM,
+    ):
+        ksum_send_kernel(
+            p_in_va,
+            s8_in_va,
+            tok_part_off_va,
+            disp_recv_order_va,
+            disp_peer_counts_va,
+            send_buf_va,
+            ipc_me_va,
+            peer_ipc_tab_va,
+            handles_va,
+            ctrl_va,
+            t_global_i32,
+            l_rows_i32,
+            rank_i32,
+            epoch_i32,
+            valid_rows_per_rank_i32,
+            relay_bounce_tab_va,
+            relay_poll_tab_va,
+            win_idx_i32,
+        ).launch(grid=(grid_x_i32, 1, 1), block=(512, 1, 1), stream=stream)
+
+    @flyc.jit
+    def launch_combine_epi_p2(
+        ipc_me_va: fx.Int64,
+        peer_ipc_tab_va: fx.Int64,
+        handles_va: fx.Int64,
+        disp_send_idx_va: fx.Int64,
+        disp_send_cnts_va: fx.Int64,
+        residual_va: fx.Int64,
+        residual_out_va: fx.Int64,
+        norm_weight_va: fx.Int64,
+        out_va: fx.Int64,
+        out_scale_va: fx.Int64,
+        ctrl_va: fx.Int64,
+        err_va: fx.Int64,
+        t_global_i32: fx.Int32,
+        l_rows_i32: fx.Int32,
+        valid_owner_rows_i32: fx.Int32,
+        rank_i32: fx.Int32,
+        epoch_i32: fx.Int32,
+        eps_f32: fx.Float32,
+        valid_rows_per_rank_i32: fx.Int32,
+        grid_x_i32: fx.Int32,
+        stream: fx.Stream = _DEFAULT_STREAM,
+    ):
+        combine_epi_kernel(
+            ipc_me_va,
+            peer_ipc_tab_va,
+            handles_va,
+            disp_send_idx_va,
+            disp_send_cnts_va,
+            residual_va,
+            residual_out_va,
+            norm_weight_va,
+            out_va,
+            out_scale_va,
+            ctrl_va,
+            err_va,
+            t_global_i32,
+            l_rows_i32,
+            valid_owner_rows_i32,
+            rank_i32,
+            epoch_i32,
+            eps_f32,
+            valid_rows_per_rank_i32,
+        ).launch(grid=(grid_x_i32, 1, 1), block=(512, 1, 1), stream=stream)
+
+    class _CombineEpiLauncher:
+        def _split_args(self, args, kwargs):
+            (
+                p_in_va,
+                s8_in_va,
+                tok_part_off_va,
+                disp_recv_order_va,
+                disp_peer_counts_va,
+                send_buf_va,
+                ipc_me_va,
+                peer_ipc_tab_va,
+                handles_va,
+                disp_send_idx_va,
+                disp_send_cnts_va,
+                residual_va,
+                residual_out_va,
+                norm_weight_va,
+                out_va,
+                out_scale_va,
+                ctrl_va,
+                err_va,
+                t_global_i32,
+                l_rows_i32,
+                valid_owner_rows_i32,
+                rank_i32,
+                epoch_i32,
+                eps_f32,
+                grid_x_i32,
+                *rest,
+            ) = args
+            valid_rows_per_rank_i32 = (
+                rest[0]
+                if len(rest) > 0
+                else kwargs.get("valid_rows_per_rank_i32", _DEFAULT_I32_NEG1)
+            )
+            relay_bounce_tab_va = (
+                rest[1]
+                if len(rest) > 1
+                else kwargs.get("relay_bounce_tab_va", _DEFAULT_I64_0)
+            )
+            relay_poll_tab_va = (
+                rest[2]
+                if len(rest) > 2
+                else kwargs.get("relay_poll_tab_va", _DEFAULT_I64_0)
+            )
+            stream = rest[3] if len(rest) > 3 else kwargs.get("stream", _DEFAULT_STREAM)
+            p1_args = (
+                p_in_va,
+                s8_in_va,
+                tok_part_off_va,
+                disp_recv_order_va,
+                disp_peer_counts_va,
+                send_buf_va,
+                ipc_me_va,
+                peer_ipc_tab_va,
+                handles_va,
+                ctrl_va,
+                t_global_i32,
+                l_rows_i32,
+                rank_i32,
+                epoch_i32,
+                valid_rows_per_rank_i32,
+                relay_bounce_tab_va,
+                relay_poll_tab_va,
+                0,
+                grid_x_i32,
+                stream,
+            )
+            p2_args = (
+                ipc_me_va,
+                peer_ipc_tab_va,
+                handles_va,
+                disp_send_idx_va,
+                disp_send_cnts_va,
+                residual_va,
+                residual_out_va,
+                norm_weight_va,
+                out_va,
+                out_scale_va,
+                ctrl_va,
+                err_va,
+                t_global_i32,
+                l_rows_i32,
+                valid_owner_rows_i32,
+                rank_i32,
+                epoch_i32,
+                eps_f32,
+                valid_rows_per_rank_i32,
+                grid_x_i32,
+                stream,
+            )
+            return p1_args, p2_args
+
+        def _compile_or_execute(self, args, kwargs, *, execute: bool = True):
+            p1_args, p2_args = self._split_args(args, kwargs)
+            if not execute:
+                launch_ksum_send._compile_or_execute(p1_args, {}, execute=False)
+                launch_combine_epi_p2._compile_or_execute(p2_args, {}, execute=False)
+                return None
+            return self(*args, **kwargs)
+
+        def __call__(self, *args, **kwargs):
+            from aiter.ops.flydsl.kernels import tensor_shim as _ts
+
+            p1_args, p2_args = self._split_args(args, kwargs)
+            for w_i in range(cfg.n_win):
+                _ts._run_compiled(launch_ksum_send, *p1_args[:17], w_i, *p1_args[18:])
+            _ts._run_compiled(launch_combine_epi_p2, *p2_args)
+
+    return _CombineEpiLauncher()
+
+
+def compile_output_ag_8w(cfg: CombineEpiConfig):
+    """Compile standalone post-epilogue 2nd-hop Output AG kernel (zero grid-barrier deadlock)."""
+    kname = (
+        f"gm_output_ag_D{cfg.model_dim}_B{cfg.bd_win}_W{cfg.world}"
+        f"_{cfg.wire_format}_{cfg.out_dtype}"
+        f"{'_isp' if cfg.input_sp else ''}"
+    )
+
+    @flyc.kernel(name=kname, known_block_size=[512, 1, 1])
+    def output_ag_kernel(
+        ipc_me_va: fx.Int64,
+        peer_ipc_tab_va: fx.Int64,
+        handles_va: fx.Int64,
+        out_va: fx.Int64,
+        out_scale_va: fx.Int64,
+        ctrl_va: fx.Int64,
+        err_va: fx.Int64,
+        epoch_ptr_va: fx.Int64,
+        t_global_i32: fx.Int32,
+        l_rows_i32: fx.Int32,
+        valid_owner_rows_i32: fx.Int32,
+        valid_rows_per_rank_i32: fx.Int32,
+        rank_i32: fx.Int32,
+        epoch_i32: fx.Int32,
+    ):
+        tid = fx.Int32(gpu.thread_id("x"))
+        wg_x = fx.Int32(gpu.block_id("x"))
+        grid_x = fx.Int32(gpu.grid_dim.x)
+        wave_in_wg = tid // fx.Int32(64)
+        lane = tid % fx.Int32(64)
+
+        slot = epoch_i32 & fx.Int32(1)
+        l_rows_unit = l_rows_i32 // fx.Int32(cfg.wire_unit_rows)
+        raw_comb_bytes = (
+            fx.Int64(cfg.world) * fx.Int64(l_rows_unit) * fx.Int64(cfg.d_wire_pitch)
+        )
+        eff_comb_slot_bytes = (
+            (raw_comb_bytes + fx.Int64(4095)) // fx.Int64(4096)
+        ) * fx.Int64(4096)
+        eff_ag_slot0 = (
+            fx.Int64(cl.FLAG_REGION_BYTES) + fx.Int64(2) * eff_comb_slot_bytes
+        )
+
+        scale_row_bytes = cfg.model_dim // 32 if cfg.out_dtype in ("fp8", "fp4") else 0
+        raw_ag_bytes = (
+            fx.Int64(cfg.world)
+            * fx.Int64(l_rows_i32)
+            * fx.Int64(cfg.out_row_bytes + scale_row_bytes)
+        )
+        eff_ag_slot_bytes = (
+            (raw_ag_bytes + fx.Int64(4095)) // fx.Int64(4096)
+        ) * fx.Int64(4096)
+
+        ag_inbox_slot_va = ipc_me_va + eff_ag_slot0 + fx.Int64(slot) * eff_ag_slot_bytes
+        ag_self_va = ag_inbox_slot_va + fx.Int64(rank_i32) * fx.Int64(
+            l_rows_i32
+        ) * fx.Int64(cfg.out_row_bytes)
+        ag_scale_base_off = (
+            fx.Int64(cfg.world) * fx.Int64(l_rows_i32) * fx.Int64(cfg.out_row_bytes)
+        )
+        ag_self_scale_va = (
+            ag_inbox_slot_va
+            + ag_scale_base_off
+            + fx.Int64(rank_i32) * fx.Int64(l_rows_i32) * fx.Int64(scale_row_bytes)
+        )
+
+        owner_out_bytes = valid_owner_rows_i32 * fx.Int32(cfg.out_row_bytes)
+        owner_scale_bytes = valid_owner_rows_i32 * fx.Int32(scale_row_bytes)
+
+        # 1. WG 0 posts SDMA puts for out (+ out_scale) to all peers
+        if fx.const_expr(cfg.world > 1):
+            if (wg_x == fx.Int32(0)) & (tid == fx.Int32(0)):
+                epoch_u64 = fx.Int64(fx.Uint32(epoch_i32))
+                for p in fx.range_constexpr(cfg.world):
+                    p_i32 = fx.Int32(p)
+                    if p_i32 != rank_i32:
+                        p_ipc_va = isa.agent_ld_u64(peer_ipc_tab_va + fx.Int64(p * 8))
+                        p_slot_va = (
+                            p_ipc_va + eff_ag_slot0 + fx.Int64(slot) * eff_ag_slot_bytes
+                        )
+                        p_dst_va = p_slot_va + fx.Int64(rank_i32) * fx.Int64(
+                            l_rows_i32
+                        ) * fx.Int64(cfg.out_row_bytes)
+                        p_flag_va = (
+                            p_ipc_va
+                            + (fx.Int64(cl.PH_COMB_AG) * fx.Int64(cl.MAX_IPC_SUB_IDX))
+                            * fx.Int64(cl.MAX_WORLD_RANKS * 8)
+                            + fx.Int64(rank_i32) * fx.Int64(8)
+                        )
+                        if fx.const_expr(scale_row_bytes > 0):
+                            if owner_out_bytes > fx.Int32(0):
+                                p_dst_scale_va = (
+                                    p_slot_va
+                                    + ag_scale_base_off
+                                    + fx.Int64(rank_i32)
+                                    * fx.Int64(l_rows_i32)
+                                    * fx.Int64(scale_row_bytes)
+                                )
+                                sdma.sdma_put_batched_1d(
+                                    handles_va,
+                                    p_i32,
+                                    [
+                                        (ag_self_va, p_dst_va, owner_out_bytes),
+                                        (
+                                            ag_self_scale_va,
+                                            p_dst_scale_va,
+                                            owner_scale_bytes,
+                                        ),
+                                    ],
+                                    p_flag_va,
+                                    epoch_u64,
+                                )
+                            else:
+                                cond_va = ipc_me_va + (
+                                    fx.Int64(cl.IPC_COND_FLAGS_BASE)
+                                    + (
+                                        (fx.Int64(slot) * fx.Int64(8) + fx.Int64(p))
+                                        * fx.Int64(32)
+                                    )
+                                    * fx.Int64(4)
+                                )
+                                sdma.sdma_put_1d(
+                                    handles_va,
+                                    p_i32,
+                                    ag_self_va,
+                                    p_dst_va,
+                                    fx.Int32(0),
+                                    p_flag_va,
+                                    epoch_u64,
+                                    cond_flag_va=cond_va,
+                                )
+                        else:
+                            cond_va = ipc_me_va + (
+                                fx.Int64(cl.IPC_COND_FLAGS_BASE)
+                                + (
+                                    (fx.Int64(slot) * fx.Int64(8) + fx.Int64(p))
+                                    * fx.Int64(32)
+                                )
+                                * fx.Int64(4)
+                            )
+                            sdma.sdma_put_1d(
+                                handles_va,
+                                p_i32,
+                                ag_self_va,
+                                p_dst_va,
+                                owner_out_bytes,
+                                p_flag_va,
+                                epoch_u64,
+                                cond_flag_va=cond_va,
+                            )
+
+            # 2. Wait for all peers' PH_COMB_AG flags
+            if wave_in_wg == fx.Int32(0):
+                sdma.wait_ipc_flags_sys(
+                    ipc_me_va,
+                    cl.PH_COMB_AG,
+                    0,
+                    rank_i32,
+                    epoch_i32,
+                    cfg.world,
+                    lane,
+                    err_va,
+                )
+            isa.s_barrier()
+
+            # 3. Cooperatively copy peers' valid rows (out + out_scale) from ag_inbox
+            eff_valid_per_rank = (
+                (valid_rows_per_rank_i32 >= fx.Int32(0)).select(
+                    valid_rows_per_rank_i32, l_rows_i32
+                )
+                if cfg.input_sp
+                else l_rows_i32
+            )
+            stride_b = grid_x * fx.Int32(cl.BLOCK_THREADS * 16)
+            base_off_b = (wg_x * fx.Int32(cl.BLOCK_THREADS) + tid) * fx.Int32(16)
+            for p in fx.range_constexpr(cfg.world):
+                p_i32 = fx.Int32(p)
+                if p_i32 != rank_i32:
+                    if fx.const_expr(cfg.input_sp):
+                        p_row_start = p_i32 * eff_valid_per_rank
+                        valid_p = eff_valid_per_rank
+                    else:
+                        p_row_start = p_i32 * l_rows_i32
+                        rem_p = t_global_i32 - p_row_start
+                        valid_p = (rem_p > fx.Int32(0)).select(
+                            _i32_min(rem_p, l_rows_i32), fx.Int32(0)
+                        )
+                    p_bytes = valid_p * fx.Int32(cfg.out_row_bytes)
+                    if p_bytes > fx.Int32(0):
+                        src_p_va = ag_inbox_slot_va + fx.Int64(p) * fx.Int64(
+                            l_rows_i32
+                        ) * fx.Int64(cfg.out_row_bytes)
+                        dst_p_va = out_va + fx.Int64(p_row_start) * fx.Int64(
+                            cfg.out_row_bytes
+                        )
+                        src_p_rsrc = isa.buf_rsrc(src_p_va, p_bytes)
+                        dst_p_rsrc = isa.buf_rsrc(dst_p_va, p_bytes)
+                        off_b = base_off_b
+                        while off_b < p_bytes:
+                            v4_ag = isa.buf_load_v4i32(
+                                src_p_rsrc, off_b, 0, aux=isa.AUX_SYS
+                            )
+                            isa.wait_vmcnt(0)
+                            isa.buf_store_v4i32(
+                                v4_ag, dst_p_rsrc, off_b, 0, aux=isa.AUX_SC1
+                            )
+                            off_b = off_b + stride_b
+                        if fx.const_expr(scale_row_bytes > 0):
+                            p_sc_bytes = valid_p * fx.Int32(scale_row_bytes)
+                            src_sc_va = (
+                                ag_inbox_slot_va
+                                + ag_scale_base_off
+                                + fx.Int64(p)
+                                * fx.Int64(l_rows_i32)
+                                * fx.Int64(scale_row_bytes)
+                            )
+                            dst_sc_va = out_scale_va + fx.Int64(p_row_start) * fx.Int64(
+                                scale_row_bytes
+                            )
+                            src_sc_rsrc = isa.buf_rsrc(src_sc_va, p_sc_bytes)
+                            dst_sc_rsrc = isa.buf_rsrc(dst_sc_va, p_sc_bytes)
+                            off_s = base_off_b
+                            while off_s < p_sc_bytes:
+                                v4_sc = isa.buf_load_v4i32(
+                                    src_sc_rsrc, off_s, 0, aux=isa.AUX_SYS
+                                )
+                                isa.wait_vmcnt(0)
+                                isa.buf_store_v4i32(
+                                    v4_sc, dst_sc_rsrc, off_s, 0, aux=isa.AUX_SC1
+                                )
+                                off_s = off_s + stride_b
+            isa.wait_vmcnt(0)
+
+        # 4. Clear next epoch's control slot unconditionally + advance *epoch_ptr_va
+        next_slot = (epoch_i32 + fx.Int32(1)) & fx.Int32(1)
+        next_ctrl_va = ctrl_va + fx.Int64(next_slot) * fx.Int64(
+            cl.CTRL_WORDS_PER_SLOT * 4
+        )
+        g_tid = wg_x * fx.Int32(cl.BLOCK_THREADS) + tid
+        g_stride = grid_x * fx.Int32(cl.BLOCK_THREADS)
+        idx = g_tid
+        while idx < fx.Int32(cl.CTRL_FULL_CLEAR_WORDS):
+            isa.agent_st_u32(next_ctrl_va + fx.Int64(idx) * fx.Int64(4), fx.Int32(0))
+            idx = idx + g_stride
+
+        if (wg_x == fx.Int32(0)) & (tid == fx.Int32(0)) & (epoch_ptr_va != fx.Int64(0)):
+            isa.agent_st_u32(epoch_ptr_va, epoch_i32 + fx.Int32(1))
+
+    @flyc.jit
+    def launch_output_ag(
+        ipc_me_va: fx.Int64,
+        peer_ipc_tab_va: fx.Int64,
+        handles_va: fx.Int64,
+        out_va: fx.Int64,
+        out_scale_va: fx.Int64,
+        ctrl_va: fx.Int64,
+        err_va: fx.Int64,
+        epoch_ptr_va: fx.Int64,
+        t_global_i32: fx.Int32,
+        l_rows_i32: fx.Int32,
+        valid_owner_rows_i32: fx.Int32,
+        valid_rows_per_rank_i32: fx.Int32,
+        rank_i32: fx.Int32,
+        epoch_i32: fx.Int32,
+        grid_x_i32: fx.Int32 = _DEFAULT_I32_32,
+        stream: fx.Stream = _DEFAULT_STREAM,
+    ):
+        output_ag_kernel(
+            ipc_me_va,
+            peer_ipc_tab_va,
+            handles_va,
+            out_va,
+            out_scale_va,
+            ctrl_va,
+            err_va,
+            epoch_ptr_va,
+            t_global_i32,
+            l_rows_i32,
+            valid_owner_rows_i32,
+            valid_rows_per_rank_i32,
+            rank_i32,
+            epoch_i32,
+        ).launch(grid=(grid_x_i32, 1, 1), block=(512, 1, 1), stream=stream)
+
+    return isa.fast_launcher(launch_output_ag)
