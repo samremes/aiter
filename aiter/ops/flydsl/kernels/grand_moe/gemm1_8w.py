@@ -63,10 +63,8 @@ def resolve_tile_params(cfg: Gemm1Config) -> dict:
             mode = "small_m"
         elif cfg.inter_dim_loc <= 384:
             mode = "l2_sweep"
-        elif cfg.inter_dim_loc <= 576:
-            mode = "m2_nt1"
         else:
-            mode = "m4_nt1"
+            mode = "m2_nt1"
 
     is_a8w8 = cfg.a_dtype == "fp8" and cfg.w1_dtype == "fp8"
     if mode == "l2_sweep":
@@ -75,6 +73,10 @@ def resolve_tile_params(cfg: Gemm1Config) -> dict:
             bn_i = 192 if cfg.inter_dim_loc == 384 else min(cfg.inter_dim_loc, 256)
         else:
             bn_i = min(cfg.inter_dim_loc, 384)
+        w1_aux = isa.AUX_NONE
+    elif mode == "l2_sweep_192":
+        bm_total = 64
+        bn_i = min(cfg.inter_dim_loc, 192)
         w1_aux = isa.AUX_NONE
     elif mode == "m2_nt1":
         bm_total = 128
@@ -117,7 +119,7 @@ def compute_gemm1_lds_bytes(cfg: Gemm1Config) -> int:
     s_w1_bytes = 2 * (2 * bn_i) * kh_w
     xs_rows_per_grp = max(bm_half, 64)
     s_xs_bytes = 2 * 2 * xs_rows_per_grp * 16
-    kloop_bytes = s_x_bytes + s_w1_bytes + s_xs_bytes + 8
+    kloop_bytes = s_x_bytes + s_w1_bytes + s_xs_bytes
 
     # Epilogue arena: [h_f32 (BM_total * (BN_I + 4) * 4) | hss_lds (BM_total * (BN_I // 32))]
     epi_bytes = bm_total * (bn_i + 4) * 4 + bm_total * (bn_i // 32)
@@ -322,14 +324,13 @@ def emit_gemm1_8w_body(
     # LDS partition
     OFF_SX0 = 0
     SX_STAGE_BYTES = BM_TOTAL * KH_X
-    OFF_SX1 = OFF_SX0 + SX_STAGE_BYTES
-    OFF_SW0 = OFF_SX1 + SX_STAGE_BYTES
+    OFF_SX = [OFF_SX0, OFF_SX0 + SX_STAGE_BYTES]
+    OFF_SW0 = OFF_SX0 + 2 * SX_STAGE_BYTES
     SW_STAGE_BYTES = 2 * BN_I * KH_W
-    OFF_SW1 = OFF_SW0 + SW_STAGE_BYTES
-    OFF_SXS0 = OFF_SW1 + SW_STAGE_BYTES
+    OFF_SW = [OFF_SW0, OFF_SW0 + SW_STAGE_BYTES]
+    OFF_SXS0 = OFF_SW0 + 2 * SW_STAGE_BYTES
     XS_GRP_BYTES = max(BM_HALF, 64) * 16
     SXS_STAGE_BYTES = 2 * XS_GRP_BYTES
-    OFF_RVM = OFF_SXS0 + 2 * SXS_STAGE_BYTES
 
     # Epilogue LDS partition: [h_f32 | hss_lds]
     EPI_STRIDE_F32 = BN_I + 4
@@ -389,8 +390,29 @@ def emit_gemm1_8w_body(
                     ) * fx.Int64(4)
                     off = isa.agent_atomic_add_i32(cur_addr, fx.Int32(1))
                     if off < xcd_len:
-                        ns_loc = off // xcd_m_len
-                        mt_loc = xcd_m_start + (off % xcd_m_len)
+                        chunk_m = max(1, 1024 // BM_TOTAL)
+                        full_chunks = xcd_m_len // fx.Int32(chunk_m)
+                        full_work = full_chunks * fx.Int32(chunk_m * N_SLICES)
+                        mt_loc = fx.Int32(0)
+                        ns_loc = fx.Int32(0)
+                        if off < full_work:
+                            c_idx = off // fx.Int32(chunk_m * N_SLICES)
+                            rem_c = off % fx.Int32(chunk_m * N_SLICES)
+                            ns_loc = rem_c // fx.Int32(chunk_m)
+                            mt_loc = (
+                                xcd_m_start
+                                + c_idx * fx.Int32(chunk_m)
+                                + (rem_c % fx.Int32(chunk_m))
+                            )
+                        else:
+                            tail_m = xcd_m_len - full_chunks * fx.Int32(chunk_m)
+                            rem_t = off - full_work
+                            ns_loc = rem_t // tail_m
+                            mt_loc = (
+                                xcd_m_start
+                                + full_chunks * fx.Int32(chunk_m)
+                                + (rem_t % tail_m)
+                            )
                         got = (mt_loc << fx.Int32(8)) | ns_loc
                     d = d + fx.Int32(1)
             _lds_st_i32(lds_base_i32, claim_lds_off, got)
@@ -429,7 +451,7 @@ def emit_gemm1_8w_body(
 
         if (e >= fx.Int32(0)) & (e < fx.Int32(E_LOC)):
             m_pack = ((m_row >> fx.Int32(5)) & fx.Int32(0xFFFF)) | (
-                (row_end >> fx.Int32(6)) << fx.Int32(16)
+                (row_end >> fx.Int32(5)) << fx.Int32(16)
             )
             if const_expr(cfg.disp_group_sync and cfg.world > 1):
                 disp_grp = e // fx.Int32(cfg.experts_per_disp_group)
@@ -470,12 +492,6 @@ def emit_gemm1_8w_body(
                 any_v = fx.Int64(rocdl.ballot(fx.Int64.ir_type, v_p.ir_value()))
                 bit = (any_v != fx.Int64(0)).select(fx.Int32(1 << gi), fx.Int32(0))
                 row_valid_mask = row_valid_mask | isa._uni_i32(bit)
-            if (w_in_grp == fx.Int32(0)) & (lane == fx.Int32(0)):
-                _lds_st_i32(
-                    lds_base_i32,
-                    fx.Int32(OFF_RVM) + grp * fx.Int32(4),
-                    row_valid_mask,
-                )
             isa.s_barrier()
 
             x_voffs: list[fx.Int32] = []
@@ -515,20 +531,17 @@ def emit_gemm1_8w_body(
             # Helper: issue X + XS + W1 DMA for a given k_step into stage slot (k_step & 1)
 
             def _issue_x_dma(k_step: fx.Int32, slot_i: int) -> None:
-                lds_base_s = fx.Int32(
-                    lds_base_i32 + (OFF_SX0 if slot_i == 0 else OFF_SX1)
-                )
+                lds_base_s = fx.Int32(lds_base_i32 + OFF_SX[slot_i])
                 soff_x = k_step * fx.Int32(KH_X)
-                rvm_x = isa._uni_i32(
-                    _lds_ld_i32(lds_base_i32, fx.Int32(OFF_RVM) + grp * fx.Int32(4))
-                )
                 for dc in range_constexpr(x_dma_calls):
                     r_w = (fx.Int32(dc * 4) + w_in_grp) * fx.Int32(rows_per_dma_x)
                     need_r_chk = (dc * 4 + 3) * rows_per_dma_x >= BM_HALF
 
                     def _emit_x_one(rw=r_w, dc_c=dc) -> None:
                         gi_w = rw >> fx.Int32(4)
-                        if (rvm_x & (fx.Int32(1) << gi_w)) != fx.Int32(0):
+                        if (
+                            row_valid_mask & (fx.Int32(1) << gi_w)  # noqa: B023
+                        ) != fx.Int32(0):
                             x_lds_off = grp * fx.Int32(BM_HALF * KH_X) + (
                                 fx.Int32(dc_c * 4) + w_in_grp
                             ) * fx.Int32(rows_per_dma_x * KH_X)
@@ -570,7 +583,7 @@ def emit_gemm1_8w_body(
                 k_step: fx.Int32, slot_i: int, my_grp: fx.Int32
             ) -> None:
                 lds_base_s = fx.Int32(
-                    lds_base_i32 + (OFF_SW0 if slot_i == 0 else OFF_SW1)
+                    lds_base_i32 + OFF_SW[slot_i]
                 ) + my_grp * fx.Int32(W1_HALF_BYTES)
                 soff_k = k_step * fx.Int32(W1_KSTEP_BYTES)
                 # 4 waves in my_grp share N_TILES_I 16-row tiles
@@ -875,8 +888,8 @@ def emit_gemm1_8w_body(
                 ws_g: list[fx.Int32],
                 ws_u: list[fx.Int32],
             ) -> None:
-                sx_base = fx.Int32(lds_base_i32 + (OFF_SX0 if slot_i == 0 else OFF_SX1))
-                sw_base = fx.Int32(lds_base_i32 + (OFF_SW0 if slot_i == 0 else OFF_SW1))
+                sx_base = fx.Int32(lds_base_i32 + OFF_SX[slot_i])
+                sw_base = fx.Int32(lds_base_i32 + OFF_SW[slot_i])
                 sxs_base = fx.Int32(lds_base_i32 + OFF_SXS0) + xs_slot_i * fx.Int32(
                     SXS_STAGE_BYTES
                 )
@@ -919,9 +932,6 @@ def emit_gemm1_8w_body(
                     rocdl.sched_barrier(0)
                     isa.s_setprio(1)
                     packed_ws = not cfg.is_guinterleave
-                    rvm_m = isa._uni_i32(
-                        _lds_ld_i32(lds_base_i32, fx.Int32(OFF_RVM) + grp * fx.Int32(4))
-                    )
 
                     def _mfma_gi(gi: int) -> None:
                         row_lds = fx.Int32(gi * 16) + lane_mod_16
@@ -983,17 +993,19 @@ def emit_gemm1_8w_body(
                             )
                         rocdl.sched_barrier(0)
 
-                    if rvm_m == fx.Int32((1 << M_CHUNKS) - 1):
+                    if row_valid_mask == fx.Int32((1 << M_CHUNKS) - 1):  # noqa: B023
                         for gi in range_constexpr(M_CHUNKS):
                             _mfma_gi(gi)
                     else:
                         for gi in range_constexpr(M_CHUNKS):
-                            if (rvm_m & fx.Int32(1 << gi)) != fx.Int32(0):
+                            if (
+                                row_valid_mask & fx.Int32(1 << gi)  # noqa: B023
+                            ) != fx.Int32(0):
                                 _mfma_gi(gi)
                     isa.s_setprio(0)
                     rocdl.sched_barrier(0)
                 else:
-                    # Load X fragments & X scales from LDS
+                    # Load X fragments & X scales from LDS upfront
                     a_frags: list[fx.Vector] = []
                     xs_vals: list[fx.Int32] = []
                     for gi in range_constexpr(M_CHUNKS):
@@ -1020,35 +1032,41 @@ def emit_gemm1_8w_body(
                         )
                         xs_vals.append(_lds_ld_u8(sxs_base, xs_off))
 
-                    rocdl.sched_barrier(0)
-                    isa.s_setprio(1)
                     sw_grp_base = sw_base + w_in_grp * fx.Int32(NR * 16 * KH_W)
-                    rvm_m = isa._uni_i32(
-                        _lds_ld_i32(lds_base_i32, fx.Int32(OFF_RVM) + grp * fx.Int32(4))
-                    )
-                    for j in range_constexpr(NR):
-                        g_imm = fx.Int32(j * 16 * KH_W)
-                        u_imm = fx.Int32(W1_HALF_BYTES + j * 16 * KH_W)
+
+                    def _load_w_pair(j_idx: int) -> tuple[fx.Vector, fx.Vector]:
+                        g_imm = fx.Int32(j_idx * 16 * KH_W)
+                        u_imm = fx.Int32(W1_HALF_BYTES + j_idx * 16 * KH_W)
                         if const_expr(W_FP8):
                             lo_off = lane_div_16 * fx.Int32(
                                 256
                             ) + lane_mod_16 * fx.Int32(16)
                             hi_off = lo_off + fx.Int32(1024)
-                            wg_f = _lds_ld_v4i32(sw_grp_base, g_imm + lo_off).shuffle(
-                                _lds_ld_v4i32(sw_grp_base, g_imm + hi_off),
-                                list(range(8)),
+                            return (
+                                _lds_ld_v4i32(sw_grp_base, g_imm + lo_off).shuffle(
+                                    _lds_ld_v4i32(sw_grp_base, g_imm + hi_off),
+                                    list(range(8)),
+                                ),
+                                _lds_ld_v4i32(sw_grp_base, u_imm + lo_off).shuffle(
+                                    _lds_ld_v4i32(sw_grp_base, u_imm + hi_off),
+                                    list(range(8)),
+                                ),
                             )
-                            wu_f = _lds_ld_v4i32(sw_grp_base, u_imm + lo_off).shuffle(
-                                _lds_ld_v4i32(sw_grp_base, u_imm + hi_off),
-                                list(range(8)),
-                            )
-                        else:
-                            c_off = lane_div_16 * fx.Int32(
-                                256
-                            ) + lane_mod_16 * fx.Int32(16)
-                            wg_f = _lds_ld_v4i32(sw_grp_base, g_imm + c_off)
-                            wu_f = _lds_ld_v4i32(sw_grp_base, u_imm + c_off)
-                        packed_ws = not cfg.is_guinterleave
+                        c_off = lane_div_16 * fx.Int32(256) + lane_mod_16 * fx.Int32(16)
+                        return (
+                            _lds_ld_v4i32(sw_grp_base, g_imm + c_off),
+                            _lds_ld_v4i32(sw_grp_base, u_imm + c_off),
+                        )
+
+                    # Preload j=0 W1 pair alongside X/xs so a single lgkmcnt(0) drains step 0
+                    wg_cur, wu_cur = _load_w_pair(0)
+                    isa.wait_lgkmcnt(0)
+                    rocdl.sched_barrier(0)
+                    isa.s_setprio(1)
+                    packed_ws = not cfg.is_guinterleave
+                    for j in range_constexpr(NR):
+                        if const_expr(j + 1 < NR):
+                            wg_nxt, wu_nxt = _load_w_pair(j + 1)
                         ws_idx = j // 2 if packed_ws else j
                         is_odd_tail = packed_ws and (NR % 2 == 1) and (j == NR - 1)
                         op_g = k_half_c * 2 + (
@@ -1060,10 +1078,12 @@ def emit_gemm1_8w_body(
                             else ((j & 1) if packed_ws else 0)
                         )
                         for gi in range_constexpr(M_CHUNKS):
-                            if (rvm_m & fx.Int32(1 << gi)) != fx.Int32(0):
+                            if (
+                                row_valid_mask & fx.Int32(1 << gi)  # noqa: B023
+                            ) != fx.Int32(0):
                                 acc_g[gi][j].store(
                                     isa.mfma_scale_16x16x128(
-                                        wg_f,
+                                        wg_cur,
                                         a_frags[gi],
                                         acc_g[gi][j].load(),
                                         ws_g[ws_idx],
@@ -1076,7 +1096,7 @@ def emit_gemm1_8w_body(
                                 )
                                 acc_u[gi][j].store(
                                     isa.mfma_scale_16x16x128(
-                                        wu_f,
+                                        wu_cur,
                                         a_frags[gi],
                                         acc_u[gi][j].load(),
                                         ws_u[ws_idx],
@@ -1087,6 +1107,8 @@ def emit_gemm1_8w_body(
                                         opsel_x=0,
                                     )
                                 )
+                        if const_expr(j + 1 < NR):
+                            wg_cur, wu_cur = wg_nxt, wu_nxt
                         rocdl.sched_barrier(0)
                     isa.s_setprio(0)
                     rocdl.sched_barrier(0)
@@ -1112,6 +1134,7 @@ def emit_gemm1_8w_body(
             _issue_w1_dma_grp(fx.Int32(0), 0, grp)
             ws_g_cur, ws_u_cur = _load_w1_scales(fx.Int32(0))
             isa.wait_vmcnt_barrier(0)
+            isa.wait_vmcnt(0)
 
             # Main K-loop with 4+4 coarse counting-stagger (step by 2 K-steps).
             # Putting the K-loop inside `if grp == 0 / else` keeps acc_g/acc_u
@@ -1157,6 +1180,7 @@ def emit_gemm1_8w_body(
                                     _issue_xs_dma(k_nxt >> fx.Int32(2), xs_nxt)
                                 ws_g_cur, ws_u_cur = _load_w1_scales(k_nxt)
                         isa.wait_vmcnt_barrier(0)
+                        isa.wait_vmcnt(0)
                     k_base = k_base + fx.Int32(2)
             else:
                 k_base = fx.Int32(0)
@@ -1200,6 +1224,7 @@ def emit_gemm1_8w_body(
                         )
                         ws_g_cur, ws_u_cur = ws_g_nxt, ws_u_nxt
                         isa.wait_vmcnt_barrier(0)
+                        isa.wait_vmcnt(0)
                     k_base = k_base + fx.Int32(2)
 
             # ---------------------------------------------------------------
@@ -1246,7 +1271,7 @@ def emit_gemm1_8w_body(
 
             # Now all 8 waves read 32-column groups from LDS and quantize via DPP!
             m_row = (m_pack & fx.Int32(0xFFFF)) << fx.Int32(5)
-            row_end = fx.Int32(fx.Uint32(m_pack) >> fx.Uint32(16)) << fx.Int32(6)
+            row_end = fx.Int32(fx.Uint32(m_pack) >> fx.Uint32(16)) << fx.Int32(5)
             n_slice = (
                 fx.Int32(0) if const_expr(N_SLICES == 1) else (work_id & fx.Int32(0xFF))
             )
@@ -1559,7 +1584,7 @@ def emit_gemm1_single_tile_lds_8w(
     *,
     cfg: Gemm1Config,
 ) -> None:
-    """Compute one 64-row sorted tile s_tile and write (hq, hss) directly to LDS.
+    """Compute one sorted tile (bm_total in {32, 64}) s_tile and write (hq, hss) directly to LDS.
 
     Zero global hq/hss traffic. Caller must allocate LDS >= compute_gemm1_lds_bytes
     with lds_out_hq_off and lds_out_hss_off placed after max(kloop_bytes, epi_bytes).
@@ -1568,6 +1593,11 @@ def emit_gemm1_single_tile_lds_8w(
         raise ValueError(
             f"emit_gemm1_single_tile_lds_8w requires inter_dim_loc <= 1024, got {cfg.inter_dim_loc}"
         )
+    eff_mode = (
+        cfg.tile_mode
+        if cfg.tile_mode in ("small_m", "l2_sweep", "l2_sweep_192")
+        else ("small_m" if cfg.keep_h_in_lds else "l2_sweep")
+    )
     lds_cfg = Gemm1Config(
         model_dim=cfg.model_dim,
         inter_dim_loc=cfg.inter_dim_loc,
@@ -1576,15 +1606,15 @@ def emit_gemm1_single_tile_lds_8w(
         w1_dtype=cfg.w1_dtype,
         h_dtype=cfg.h_dtype,
         act=cfg.act,
-        tile_mode="l2_sweep",
+        tile_mode=eff_mode,
         mfma_shape=cfg.mfma_shape,
         is_guinterleave=cfg.is_guinterleave,
         keep_h_in_lds=True,
         hss_preshuffled=cfg.hss_preshuffled,
     )
     tp = resolve_tile_params(lds_cfg)
-    BM_TOTAL = 64
-    BM_HALF = 32
+    BM_TOTAL = tp["bm_total"]
+    BM_HALF = BM_TOTAL // 2
     BN_I = tp["bn_i"]
     W1_AUX = tp["w1_aux"]
 
@@ -1871,10 +1901,8 @@ def emit_gemm1_single_tile_lds_8w(
                     )
                     xs_vals.append(_lds_ld_u8(sxs_base, xs_off))
 
-                rocdl.sched_barrier(0)
-                isa.s_setprio(1)
-                for j in range_constexpr(NR):
-                    t_local = w_in_grp * fx.Int32(NR) + fx.Int32(j)
+                def _load_w_pair_lds(j_idx: int) -> tuple[fx.Vector, fx.Vector]:
+                    t_local = w_in_grp * fx.Int32(NR) + fx.Int32(j_idx)
                     g_off = sw_base + t_local * fx.Int32(16 * KH_W)
                     u_off = (
                         sw_base
@@ -1886,23 +1914,34 @@ def emit_gemm1_single_tile_lds_8w(
                             16
                         )
                         hi_off = lo_off + fx.Int32(1024)
-                        wg_f = _lds_ld_v4i32(g_off, lo_off).shuffle(
-                            _lds_ld_v4i32(g_off, hi_off), list(range(8))
+                        return (
+                            _lds_ld_v4i32(g_off, lo_off).shuffle(
+                                _lds_ld_v4i32(g_off, hi_off), list(range(8))
+                            ),
+                            _lds_ld_v4i32(u_off, lo_off).shuffle(
+                                _lds_ld_v4i32(u_off, hi_off), list(range(8))
+                            ),
                         )
-                        wu_f = _lds_ld_v4i32(u_off, lo_off).shuffle(
-                            _lds_ld_v4i32(u_off, hi_off), list(range(8))
-                        )
-                    else:
-                        c_off = lane_div_16 * fx.Int32(256) + lane_mod_16 * fx.Int32(16)
-                        wg_f = _lds_ld_v4i32(g_off, c_off)
-                        wu_f = _lds_ld_v4i32(u_off, c_off)
+                    c_off = lane_div_16 * fx.Int32(256) + lane_mod_16 * fx.Int32(16)
+                    return (
+                        _lds_ld_v4i32(g_off, c_off),
+                        _lds_ld_v4i32(u_off, c_off),
+                    )
+
+                wg_cur, wu_cur = _load_w_pair_lds(0)
+                isa.wait_lgkmcnt(0)
+                rocdl.sched_barrier(0)
+                isa.s_setprio(1)
+                for j in range_constexpr(NR):
+                    if const_expr(j + 1 < NR):
+                        wg_nxt, wu_nxt = _load_w_pair_lds(j + 1)
                     op_g = k_half_c * 2
                     op_u = k_half_c * 2 + (1 if cfg.is_guinterleave else 0)
                     for gi in range_constexpr(M_CHUNKS):
                         if (row_valid_mask & fx.Int32(1 << gi)) != fx.Int32(0):
                             acc_g[gi][j].store(
                                 isa.mfma_scale_16x16x128(
-                                    wg_f,
+                                    wg_cur,
                                     a_frags[gi],
                                     acc_g[gi][j].load(),
                                     ws_g[j],
@@ -1915,7 +1954,7 @@ def emit_gemm1_single_tile_lds_8w(
                             )
                             acc_u[gi][j].store(
                                 isa.mfma_scale_16x16x128(
-                                    wu_f,
+                                    wu_cur,
                                     a_frags[gi],
                                     acc_u[gi][j].load(),
                                     ws_u[j],
@@ -1926,6 +1965,8 @@ def emit_gemm1_single_tile_lds_8w(
                                     opsel_x=0,
                                 )
                             )
+                    if const_expr(j + 1 < NR):
+                        wg_cur, wu_cur = wg_nxt, wu_nxt
                     rocdl.sched_barrier(0)
                 isa.s_setprio(0)
                 rocdl.sched_barrier(0)
@@ -1948,6 +1989,7 @@ def emit_gemm1_single_tile_lds_8w(
             _issue_w1_dma_grp(fx.Int32(0), 0, grp)
             ws_g_cur, ws_u_cur = _load_w1_scales(fx.Int32(0))
             isa.wait_vmcnt_barrier(0)
+            isa.wait_vmcnt(0)
 
             if grp == fx.Int32(0):
                 k_base = fx.Int32(0)
@@ -1982,6 +2024,7 @@ def emit_gemm1_single_tile_lds_8w(
                                     _issue_xs_dma(k_nxt >> fx.Int32(2), xs_nxt)
                             ws_g_cur, ws_u_cur = _load_w1_scales(k_nxt)
                         isa.wait_vmcnt_barrier(0)
+                        isa.wait_vmcnt(0)
                     k_base = k_base + fx.Int32(2)
                     xs_cur = (k_base >> fx.Int32(2)) & fx.Int32(1)
             else:
@@ -2019,6 +2062,7 @@ def emit_gemm1_single_tile_lds_8w(
                         )
                         ws_g_cur, ws_u_cur = ws_g_nxt, ws_u_nxt
                         isa.wait_vmcnt_barrier(0)
+                        isa.wait_vmcnt(0)
                     k_base = k_base + fx.Int32(2)
                     xs_cur = (k_base >> fx.Int32(2)) & fx.Int32(1)
 
