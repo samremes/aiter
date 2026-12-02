@@ -72,8 +72,13 @@ def _compile_wait_ipc_kernel(
     phase: int,
     sub_idx: int,
     include_self: bool = False,
+    epoch_delta: int = 0,
 ):
-    kname = f"gm_wait_ipc_W{world}_P{phase}_S{sub_idx}_self{int(include_self)}"
+    kname = f"gm_wait_ipc_W{world}_P{phase}_S{sub_idx}_self{int(include_self)}" + (
+        f"_edm{-epoch_delta}"
+        if epoch_delta < 0
+        else (f"_ed{epoch_delta}" if epoch_delta > 0 else "")
+    )
 
     @flyc.kernel(name=kname, known_block_size=[64, 1, 1])
     def _wait_kernel(
@@ -83,7 +88,7 @@ def _compile_wait_ipc_kernel(
         rank_i32: fx.Int32,
     ):
         lane = fx.Int32(gpu.thread_id("x"))
-        epoch_i32 = isa._uni_i32(isa.agent_ld_u32(epoch_va))
+        epoch_i32 = isa._uni_i32(isa.agent_ld_u32(epoch_va)) + fx.Int32(epoch_delta)
         sdma.wait_ipc_flags_sys(
             ipc_me_va,
             phase,
@@ -324,9 +329,14 @@ def _compile_disp_unpack_meta_kernel(
     topk: int,
     disp_slot0_off: int,
     disp_slot_bytes: int,
+    mode: str = "all",
 ):
     """Unpack (xq, xs, ids, weights) from disp_inbox[slot] -> cached recv bufs + mask padding."""
-    kname = f"gm_disp_unpack_meta_W{world}_k{topk}"
+    if mode not in ("all", "meta_only", "xq_xs_only"):
+        raise ValueError(f"Unsupported disp_unpack mode={mode!r}")
+    do_xq_xs = mode in ("all", "xq_xs_only")
+    do_meta = mode in ("all", "meta_only")
+    kname = f"gm_disp_unpack_meta_W{world}_k{topk}_{mode}"
 
     @flyc.kernel(name=kname, known_block_size=[cl.BLOCK_THREADS, 1, 1])
     def _unpack_kernel(
@@ -366,78 +376,86 @@ def _compile_disp_unpack_meta_kernel(
         ro_src_base = w_src_base + w_l_rows * fx.Int64(w_b)
 
         # Copy XQ and XS from uncached disp_inbox -> cached MALL-resident recv buffers (AUX_SC1)
-        xq_v4 = xq_b >> fx.Int32(4)
-        total_xq_v4 = total_rows * xq_v4
-        xq_src_rsrc = isa.buf_rsrc(disp_slot_va, w_l_rows * fx.Int64(xq_b))
-        xq_dst_rsrc = isa.buf_rsrc(xq_out_va, w_l_rows * fx.Int64(xq_b))
-        k_xq = g_tid
-        while k_xq < total_xq_v4:
-            row_xq = k_xq // xq_v4
-            b_xq = row_xq // l_rows_i32
-            r_xq = row_xq % l_rows_i32
-            lim_xq = valid_rows_per_rank_i32
-            if disp_peer_counts_va != fx.Int64(0):
-                lim_xq = isa.agent_ld_u32(
-                    disp_peer_counts_va + fx.Int64(b_xq) * fx.Int64(4)
-                )
-            if r_xq < lim_xq:
-                v4_xq = isa.buf_load_v4i32(
-                    xq_src_rsrc, k_xq * fx.Int32(16), 0, aux=isa.AUX_SYS
-                )
-                isa.buf_store_v4i32(
-                    v4_xq, xq_dst_rsrc, k_xq * fx.Int32(16), 0, aux=isa.AUX_SC1
-                )
-            k_xq = k_xq + g_stride
+        if fx.const_expr(do_xq_xs):
+            xq_v4 = xq_b >> fx.Int32(4)
+            total_xq_v4 = total_rows * xq_v4
+            xq_src_rsrc = isa.buf_rsrc(disp_slot_va, w_l_rows * fx.Int64(xq_b))
+            xq_dst_rsrc = isa.buf_rsrc(xq_out_va, w_l_rows * fx.Int64(xq_b))
+            k_xq = g_tid
+            while k_xq < total_xq_v4:
+                row_xq = k_xq // xq_v4
+                b_xq = row_xq // l_rows_i32
+                r_xq = row_xq % l_rows_i32
+                lim_xq = valid_rows_per_rank_i32
+                if disp_peer_counts_va != fx.Int64(0):
+                    lim_xq = isa.agent_ld_u32(
+                        disp_peer_counts_va + fx.Int64(b_xq) * fx.Int64(4)
+                    )
+                if r_xq < lim_xq:
+                    v4_xq = isa.buf_load_v4i32(
+                        xq_src_rsrc, k_xq * fx.Int32(16), 0, aux=isa.AUX_SYS
+                    )
+                    isa.buf_store_v4i32(
+                        v4_xq, xq_dst_rsrc, k_xq * fx.Int32(16), 0, aux=isa.AUX_SC1
+                    )
+                k_xq = k_xq + g_stride
 
-        xs_v4 = xs_b >> fx.Int32(4)
-        total_xs_v4 = total_rows * xs_v4
-        xs_src_rsrc = isa.buf_rsrc(xs_src_base, w_l_rows * fx.Int64(xs_b))
-        xs_dst_rsrc = isa.buf_rsrc(xs_out_va, w_l_rows * fx.Int64(xs_b))
-        k_xs = g_tid
-        while k_xs < total_xs_v4:
-            row_xs = k_xs // xs_v4
-            b_xs = row_xs // l_rows_i32
-            r_xs = row_xs % l_rows_i32
-            lim_xs = valid_rows_per_rank_i32
-            if disp_peer_counts_va != fx.Int64(0):
-                lim_xs = isa.agent_ld_u32(
-                    disp_peer_counts_va + fx.Int64(b_xs) * fx.Int64(4)
-                )
-            if r_xs < lim_xs:
-                v4_xs = isa.buf_load_v4i32(
-                    xs_src_rsrc, k_xs * fx.Int32(16), 0, aux=isa.AUX_SYS
-                )
-                isa.buf_store_v4i32(
-                    v4_xs, xs_dst_rsrc, k_xs * fx.Int32(16), 0, aux=isa.AUX_SC1
-                )
-            k_xs = k_xs + g_stride
+            xs_v4 = xs_b >> fx.Int32(4)
+            total_xs_v4 = total_rows * xs_v4
+            xs_src_rsrc = isa.buf_rsrc(xs_src_base, w_l_rows * fx.Int64(xs_b))
+            xs_dst_rsrc = isa.buf_rsrc(xs_out_va, w_l_rows * fx.Int64(xs_b))
+            k_xs = g_tid
+            while k_xs < total_xs_v4:
+                row_xs = k_xs // xs_v4
+                b_xs = row_xs // l_rows_i32
+                r_xs = row_xs % l_rows_i32
+                lim_xs = valid_rows_per_rank_i32
+                if disp_peer_counts_va != fx.Int64(0):
+                    lim_xs = isa.agent_ld_u32(
+                        disp_peer_counts_va + fx.Int64(b_xs) * fx.Int64(4)
+                    )
+                if r_xs < lim_xs:
+                    v4_xs = isa.buf_load_v4i32(
+                        xs_src_rsrc, k_xs * fx.Int32(16), 0, aux=isa.AUX_SYS
+                    )
+                    isa.buf_store_v4i32(
+                        v4_xs, xs_dst_rsrc, k_xs * fx.Int32(16), 0, aux=isa.AUX_SC1
+                    )
+                k_xs = k_xs + g_stride
 
-        row = g_tid
-        while row < total_rows:
-            b = row // l_rows_i32
-            r_in_b = row % l_rows_i32
-            lim = valid_rows_per_rank_i32
-            if disp_peer_counts_va != fx.Int64(0):
-                lim = isa.agent_ld_u32(disp_peer_counts_va + fx.Int64(b) * fx.Int64(4))
-                ro_loc = isa.sys_ld_u32(ro_src_base + fx.Int64(row) * fx.Int64(4))
-                isa.agent_st_u32(
-                    disp_recv_order_va + fx.Int64(row) * fx.Int64(4),
-                    b * l_rows_i32 + ro_loc,
-                )
-            is_valid = r_in_b < lim
-            for s in fx.range_constexpr(topk):
-                elem_off = (fx.Int64(row) * fx.Int64(topk) + fx.Int64(s)) * fx.Int64(4)
-                id_val = (
-                    isa.sys_ld_u32(ids_src_base + elem_off)
-                    if is_valid
-                    else fx.Int32(-1)
-                )
-                w_val = (
-                    isa.sys_ld_u32(w_src_base + elem_off) if is_valid else fx.Int32(0)
-                )
-                isa.agent_st_u32(ids_out_va + elem_off, id_val)
-                isa.agent_st_u32(w_out_va + elem_off, w_val)
-            row = row + g_stride
+        if fx.const_expr(do_meta):
+            row = g_tid
+            while row < total_rows:
+                b = row // l_rows_i32
+                r_in_b = row % l_rows_i32
+                lim = valid_rows_per_rank_i32
+                if disp_peer_counts_va != fx.Int64(0):
+                    lim = isa.agent_ld_u32(
+                        disp_peer_counts_va + fx.Int64(b) * fx.Int64(4)
+                    )
+                    ro_loc = isa.sys_ld_u32(ro_src_base + fx.Int64(row) * fx.Int64(4))
+                    isa.agent_st_u32(
+                        disp_recv_order_va + fx.Int64(row) * fx.Int64(4),
+                        b * l_rows_i32 + ro_loc,
+                    )
+                is_valid = r_in_b < lim
+                for s in fx.range_constexpr(topk):
+                    elem_off = (
+                        fx.Int64(row) * fx.Int64(topk) + fx.Int64(s)
+                    ) * fx.Int64(4)
+                    id_val = (
+                        isa.sys_ld_u32(ids_src_base + elem_off)
+                        if is_valid
+                        else fx.Int32(-1)
+                    )
+                    w_val = (
+                        isa.sys_ld_u32(w_src_base + elem_off)
+                        if is_valid
+                        else fx.Int32(0)
+                    )
+                    isa.agent_st_u32(ids_out_va + elem_off, id_val)
+                    isa.agent_st_u32(w_out_va + elem_off, w_val)
+                row = row + g_stride
         isa.wait_vmcnt(0)
 
     @flyc.jit
@@ -697,51 +715,7 @@ def _compile_ep_send_sdma_kernel(
                 rank_row_off = fx.Int64(rank_i32) * fx.Int64(l_rows_i32)
                 peer_row_off = fx.Int64(peer) * fx.Int64(l_rows_i32)
 
-                # 1. Send (xq, xs) per expert group g = 0 .. g_exp - 1 FIRST on q_row = peer
-                row_off = fx.Int32(0)
-                for g in fx.range_constexpr(g_exp):
-                    cnt_pg = isa.agent_ld_u32(
-                        send_grp_cnts_va
-                        + (fx.Int64(peer) * fx.Int64(16) + fx.Int64(g)) * fx.Int64(4)
-                    )
-                    grp_flag_va = (
-                        peer_ipc_va
-                        + fx.Int64(cl.flag_byte_offset(cl.PH_DISP_DATA, g, 0))
-                        + fx.Int64(rank_i32) * fx.Int64(8)
-                    )
-                    if cnt_pg > fx.Int32(0):
-                        src_r = peer_row_off + fx.Int64(row_off)
-                        dst_r = rank_row_off + fx.Int64(row_off)
-                        sdma.sdma_put_batched_1d(
-                            handles_va,
-                            peer,
-                            [
-                                (
-                                    send_buf_va + src_r * fx.Int64(xq_b),
-                                    disp_slot_va + dst_r * fx.Int64(xq_b),
-                                    cnt_pg * xq_b,
-                                ),
-                                (
-                                    send_buf_va + xs_base_off + src_r * fx.Int64(xs_b),
-                                    disp_slot_va + xs_base_off + dst_r * fx.Int64(xs_b),
-                                    cnt_pg * xs_b,
-                                ),
-                            ],
-                            grp_flag_va,
-                            epoch_u64,
-                            mp=False,
-                        )
-                    else:
-                        sdma.sdma_signal_only(
-                            handles_va,
-                            peer,
-                            grp_flag_va,
-                            epoch_u64,
-                            mp=False,
-                        )
-                    row_off = row_off + cnt_pg
-
-                # 2. Send (ids, weights, recv_order) metadata on sub_idx = g_exp LAST on q_row = peer
+                # 1. Send (ids, weights, recv_order) metadata on sub_idx = g_exp FIRST on q_row = peer
                 meta_flag_va = (
                     peer_ipc_va
                     + fx.Int64(cl.flag_byte_offset(cl.PH_DISP_DATA, g_exp, 0))
@@ -786,6 +760,50 @@ def _compile_ep_send_sdma_kernel(
                         epoch_u64,
                         mp=False,
                     )
+
+                # 2. Send (xq, xs) per expert group g = 0 .. g_exp - 1 AFTER meta on q_row = peer
+                row_off = fx.Int32(0)
+                for g in fx.range_constexpr(g_exp):
+                    cnt_pg = isa.agent_ld_u32(
+                        send_grp_cnts_va
+                        + (fx.Int64(peer) * fx.Int64(16) + fx.Int64(g)) * fx.Int64(4)
+                    )
+                    grp_flag_va = (
+                        peer_ipc_va
+                        + fx.Int64(cl.flag_byte_offset(cl.PH_DISP_DATA, g, 0))
+                        + fx.Int64(rank_i32) * fx.Int64(8)
+                    )
+                    if cnt_pg > fx.Int32(0):
+                        src_r = peer_row_off + fx.Int64(row_off)
+                        dst_r = rank_row_off + fx.Int64(row_off)
+                        sdma.sdma_put_batched_1d(
+                            handles_va,
+                            peer,
+                            [
+                                (
+                                    send_buf_va + src_r * fx.Int64(xq_b),
+                                    disp_slot_va + dst_r * fx.Int64(xq_b),
+                                    cnt_pg * xq_b,
+                                ),
+                                (
+                                    send_buf_va + xs_base_off + src_r * fx.Int64(xs_b),
+                                    disp_slot_va + xs_base_off + dst_r * fx.Int64(xs_b),
+                                    cnt_pg * xs_b,
+                                ),
+                            ],
+                            grp_flag_va,
+                            epoch_u64,
+                            mp=False,
+                        )
+                    else:
+                        sdma.sdma_signal_only(
+                            handles_va,
+                            peer,
+                            grp_flag_va,
+                            epoch_u64,
+                            mp=False,
+                        )
+                    row_off = row_off + cnt_pg
 
     @flyc.jit
     def _launch(
@@ -1108,7 +1126,7 @@ def _compute_fused_lds_h_layout(
         w1_dtype=g1_cfg.w1_dtype,
         h_dtype=g1_cfg.h_dtype,
         act=g1_cfg.act,
-        tile_mode="l2_sweep",
+        tile_mode=g1_cfg.tile_mode,
         mfma_shape=g1_cfg.mfma_shape,
         is_guinterleave=g1_cfg.is_guinterleave,
         keep_h_in_lds=False,
@@ -1117,12 +1135,13 @@ def _compute_fused_lds_h_layout(
     g1_scratch = g1.compute_gemm1_lds_bytes(g1_no_h)
     g2_scratch = g2.compute_lds_bytes(g2_cfg, h_from_lds=True)
     scratch_bytes = ((max(g1_scratch, g2_scratch) + 255) // 256) * 256
+    bm = g1.resolve_tile_params(g1_cfg)["bm_total"]
     h_row_bytes = (
         g1_cfg.inter_dim_loc if g1_cfg.h_dtype == "fp8" else g1_cfg.inter_dim_loc // 2
     )
-    h_bytes = 64 * h_row_bytes
+    h_bytes = bm * h_row_bytes
     sn8_d = ((g1_cfg.inter_dim_loc // 32) + 7) // 8
-    hss_bytes = 2 * sn8_d * 256
+    hss_bytes = ((bm + 31) // 32) * sn8_d * 256
     total_bytes = scratch_bytes + h_bytes + hss_bytes + 64
     return total_bytes, scratch_bytes, h_bytes, hss_bytes
 
@@ -1140,10 +1159,11 @@ def _compile_fused_g1_g2_lds_h_wrapper(
         g1_cfg, g2_cfg
     )
     lds_dwords = total_lds_bytes // 4
+    bm_fused = g1.resolve_tile_params(g1_cfg)["bm_total"]
     xq_b = g1_cfg.model_dim if g1_cfg.a_dtype == "fp8" else g1_cfg.model_dim // 2
     kname = (
         f"gm_pipe_fused_g1g2_D{g1_cfg.model_dim}_I{g1_cfg.inter_dim_loc}"
-        f"_E{g1_cfg.num_experts_loc}_{g1_cfg.a_dtype}{g1_cfg.w1_dtype}_{g1_cfg.h_dtype}"
+        f"_E{g1_cfg.num_experts_loc}_bm{bm_fused}_{g1_cfg.a_dtype}{g1_cfg.w1_dtype}_{g1_cfg.h_dtype}"
         f"_{g1_cfg.act}_{g2_cfg.p_dtype}_di{int(use_disp_inbox)}_gs{int(g1_cfg.disp_group_sync)}"
     )
 
@@ -1217,7 +1237,7 @@ def _compile_fused_g1_g2_lds_h_wrapper(
             eff_xs_va = xs_va
 
         n_valid_ids = isa._uni_i32(isa.agent_ld_u32(num_valid_ids_va))
-        n_tiles = (n_valid_ids + fx.Int32(63)).shrui(fx.Int32(6))
+        n_tiles = (n_valid_ids + fx.Int32(bm_fused - 1)) // fx.Int32(bm_fused)
         n_tiles = (n_tiles < max_tiles_i32).select(n_tiles, max_tiles_i32)
         tiles_per_xcd = (n_tiles + fx.Int32(7)).shrui(fx.Int32(3))
 
@@ -1617,7 +1637,7 @@ def _compile_persistent_phase2_wrapper(
     comb_slot0_off: int,
     comb_slot_bytes: int,
     *,
-    k_gemm2: int = 24,
+    k_gemm2: int = 28,
 ):
     """Single-launch persistent Phase-2: GEMM2 (producer WGs) || ksum+SDMA (consumer WGs)."""
     lds_bytes = max(g2.compute_lds_bytes(gemm2_cfg), ce.combine_epi_lds_bytes(comb_cfg))
@@ -1627,7 +1647,7 @@ def _compile_persistent_phase2_wrapper(
         f"gm_pipe_p2_{mode}_D{gemm2_cfg.model_dim}_I{gemm2_cfg.inter_dim_loc}"
         f"_BD{gemm2_cfg.bd_win}_W{comb_cfg.world}_{gemm2_cfg.h_dtype}{gemm2_cfg.w2_dtype}"
         f"_{gemm2_cfg.p_dtype}_{comb_cfg.wire_format}_bm{gemm2_cfg.bm_total}"
-        f"_cp{int(gemm2_cfg.compact_partials)}_isp{int(comb_cfg.input_sp)}_r{comb_cfg.tp2_relays}"
+        f"_k{k_gemm2}_cp{int(gemm2_cfg.compact_partials)}_isp{int(comb_cfg.input_sp)}_r{comb_cfg.tp2_relays}"
     )
     n_prod = k_gemm2 * cl.XCD_COUNT
     n_cons = (cl.CUS_PER_XCD - k_gemm2) * cl.XCD_COUNT
@@ -1719,11 +1739,12 @@ def _compile_persistent_phase2_wrapper(
             )
             # Final-window producer drain: all 256 WGs participate in ksum+SDMA on w = n_win - 1
             w_fin = fx.Int32(comb_cfg.n_win - 1)
+            need_rdy_fin = fx.Int32(cl.NUM_CUS if comb_cfg.n_win == 1 else n_prod)
             if tid == fx.Int32(0):
                 win_rdy_fin_va = ctrl_slot_va + fx.Int64(
                     (cl.CTRL_WIN_READY_BASE + comb_cfg.n_win - 1) * 4
                 )
-                while isa.agent_ld_u32(win_rdy_fin_va) < fx.Int32(n_prod):
+                while isa.agent_ld_u32(win_rdy_fin_va) < need_rdy_fin:
                     rocdl.s_sleep(1)
             isa.s_barrier()
             is_even_fin = (w_fin & fx.Int32(1)) == fx.Int32(0)
@@ -1761,13 +1782,43 @@ def _compile_persistent_phase2_wrapper(
             )
             isa.wait_vmcnt_barrier(0)
         else:
+            # Window-0 consumer work-stealing: all 256 CUs participate in GEMM2(w=0)
+            g2.emit_gemm2_win_8w_body(
+                lds_base,
+                _cptr(0),
+                _cptr(1),
+                w2_va,
+                w2s_va,
+                _cptr(2),
+                _cptr(3),
+                sorted_eids_va,
+                exp_tile_offs_va,
+                active_exps_va,
+                num_active_exps_va,
+                _cptr(5) if use_route_i32 != fx.Int32(0) else fx.Int64(0),
+                p_out_0_va,
+                s8_out_0_va,
+                ctrl_slot_va,
+                fx.Int32(0),
+                fx.Int32(0),
+                m_partial_rows_i32,
+                t_in_i32,
+                cfg=gemm2_cfg,
+                publish_win_ready=True,
+                use_g2_mgroup_tab=True,
+                g2_mgroup_tab_va=_cptr(19),
+                total_g2_tiles_va=_cptr(20),
+            )
             w = fx.Int32(0)
             while w < fx.Int32(comb_cfg.n_win):
+                need_rdy = (w == fx.Int32(0)).select(
+                    fx.Int32(cl.NUM_CUS), fx.Int32(n_prod)
+                )
                 if tid == fx.Int32(0):
                     win_rdy_va = ctrl_slot_va + fx.Int64(
                         (cl.CTRL_WIN_READY_BASE + w) * 4
                     )
-                    while isa.agent_ld_u32(win_rdy_va) < fx.Int32(n_prod):
+                    while isa.agent_ld_u32(win_rdy_va) < need_rdy:
                         rocdl.s_sleep(1)
                 isa.s_barrier()
                 is_even = (w & fx.Int32(1)) == fx.Int32(0)
@@ -1970,6 +2021,17 @@ def _compile_combine_epi_wrapper(
                     ctrl_slot_va + fx.Int64(cl.CTRL_ALL_DONE * 4), fx.Int32(1)
                 )
                 if (wg_done + fx.Int32(1)) == grid_x:
+                    if fx.const_expr(cfg.world > 1):
+                        epoch_u64 = fx.Int64(fx.Uint32(epoch_i32))
+                        flag_off = fx.Int64(
+                            cl.flag_byte_offset(cl.PH_DISP_CNT, 1, 0)
+                        ) + fx.Int64(rank_i32) * fx.Int64(8)
+                        for p in fx.range_constexpr(cfg.world):
+                            if fx.Int32(p) != rank_i32:
+                                p_ipc_va = isa.agent_ld_u64(
+                                    peer_ipc_tab_va + fx.Int64(p) * fx.Int64(8)
+                                )
+                                isa.sys_st_u64(p_ipc_va + flag_off, epoch_u64)
                     isa.agent_st_u32(epoch_va, epoch_i32 + fx.Int32(1))
                     isa.wait_vmcnt(0)
 
@@ -2590,21 +2652,25 @@ def _compile_build_tile_meta_kernel(
 ):
     """1-WG (512-thread) FlyDSL kernel building mgroup_tab, total_m_tiles, and GEMM2 metadata."""
     kname = f"gm_build_tile_meta_E{e_loc}_bs{block_m_sort}_g1{bm_gemm1}_g2{gemm2_bm}"
-    mg_per_sort = block_m_sort // bm_gemm1
+    mg_rep = max(1, bm_gemm1 // block_m_sort)
+    mg_per_sort = max(1, block_m_sort // bm_gemm1)
     g2_rep = max(1, gemm2_bm // block_m_sort)
     g2_per_sort = max(1, block_m_sort // gemm2_bm)
     e_chunks = (e_loc + 511) // 512
 
     off_counts = 0
     off_offs = e_loc * 4
-    off_offs_g2 = off_offs + (e_loc + 1) * 4
+    off_offs_g1 = off_offs + (e_loc + 1) * 4
+    off_offs_g2 = off_offs_g1 + (e_loc + 1) * 4
     off_act = off_offs_g2 + (e_loc + 1) * 4
     off_scan_w = off_act + e_loc * 4
     off_scan_a = off_scan_w + 32
-    off_scan_g2 = off_scan_a + 32
+    off_scan_g1 = off_scan_a + 32
+    off_scan_g2 = off_scan_g1 + 32
     off_tot_c = off_scan_g2 + 32
     off_tot_a = off_tot_c + 4
-    off_tot_g2 = off_tot_a + 4
+    off_tot_g1 = off_tot_a + 4
+    off_tot_g2 = off_tot_g1 + 4
     lds_bytes = off_tot_g2 + 16
 
     @fx.struct
@@ -2656,6 +2722,7 @@ def _compile_build_tile_meta_kernel(
         # 3. Exclusive prefix sum of counts & active-expert compaction
         carry_c = fx.Int32(0)
         carry_a = fx.Int32(0)
+        carry_g1 = fx.Int32(0)
         carry_g2 = fx.Int32(0)
         for ch in fx.range_constexpr(e_chunks):
             e_idx = fx.Int32(ch * cl.BLOCK_THREADS) + tid
@@ -2666,6 +2733,11 @@ def _compile_build_tile_meta_kernel(
                 else fx.Int32(0)
             )
             a_val = (c_val > fx.Int32(0)).select(fx.Int32(1), fx.Int32(0))
+            g1_val = (
+                ((c_val + fx.Int32(mg_rep - 1)) // fx.Int32(mg_rep))
+                if fx.const_expr(bm_gemm1 > block_m_sort)
+                else (c_val * fx.Int32(mg_per_sort))
+            )
             g2_val = (
                 ((c_val + fx.Int32(g2_rep - 1)) // fx.Int32(g2_rep))
                 if fx.const_expr(gemm2_bm > block_m_sort)
@@ -2673,6 +2745,7 @@ def _compile_build_tile_meta_kernel(
             )
             c_incl = _wave_incl_scan_i32(c_val)
             a_incl = _wave_incl_scan_i32(a_val)
+            g1_incl = _wave_incl_scan_i32(g1_val)
             g2_incl = _wave_incl_scan_i32(g2_val)
             if lane == fx.Int32(63):
                 ce._lds_store_i32(
@@ -2680,6 +2753,9 @@ def _compile_build_tile_meta_kernel(
                 )
                 ce._lds_store_i32(
                     lds_base + fx.Int32(off_scan_a) + wave * fx.Int32(4), a_incl
+                )
+                ce._lds_store_i32(
+                    lds_base + fx.Int32(off_scan_g1) + wave * fx.Int32(4), g1_incl
                 )
                 ce._lds_store_i32(
                     lds_base + fx.Int32(off_scan_g2) + wave * fx.Int32(4), g2_incl
@@ -2700,6 +2776,13 @@ def _compile_build_tile_meta_kernel(
                     if lane < fx.Int32(8)
                     else fx.Int32(0)
                 )
+                wg1 = (
+                    ce._lds_load_i32(
+                        lds_base + fx.Int32(off_scan_g1) + lane * fx.Int32(4)
+                    )
+                    if lane < fx.Int32(8)
+                    else fx.Int32(0)
+                )
                 wg2 = (
                     ce._lds_load_i32(
                         lds_base + fx.Int32(off_scan_g2) + lane * fx.Int32(4)
@@ -2709,6 +2792,7 @@ def _compile_build_tile_meta_kernel(
                 )
                 wc_i = _wave_incl_scan_i32(wc)
                 wa_i = _wave_incl_scan_i32(wa)
+                wg1_i = _wave_incl_scan_i32(wg1)
                 wg2_i = _wave_incl_scan_i32(wg2)
                 if lane < fx.Int32(8):
                     ce._lds_store_i32(
@@ -2718,12 +2802,17 @@ def _compile_build_tile_meta_kernel(
                         lds_base + fx.Int32(off_scan_a) + lane * fx.Int32(4), wa_i - wa
                     )
                     ce._lds_store_i32(
+                        lds_base + fx.Int32(off_scan_g1) + lane * fx.Int32(4),
+                        wg1_i - wg1,
+                    )
+                    ce._lds_store_i32(
                         lds_base + fx.Int32(off_scan_g2) + lane * fx.Int32(4),
                         wg2_i - wg2,
                     )
                 if lane == fx.Int32(7):
                     ce._lds_store_i32(lds_base + fx.Int32(off_tot_c), wc_i)
                     ce._lds_store_i32(lds_base + fx.Int32(off_tot_a), wa_i)
+                    ce._lds_store_i32(lds_base + fx.Int32(off_tot_g1), wg1_i)
                     ce._lds_store_i32(lds_base + fx.Int32(off_tot_g2), wg2_i)
             isa.s_barrier()
             w_off_c = ce._lds_load_i32(
@@ -2732,15 +2821,22 @@ def _compile_build_tile_meta_kernel(
             w_off_a = ce._lds_load_i32(
                 lds_base + fx.Int32(off_scan_a) + wave * fx.Int32(4)
             )
+            w_off_g1 = ce._lds_load_i32(
+                lds_base + fx.Int32(off_scan_g1) + wave * fx.Int32(4)
+            )
             w_off_g2 = ce._lds_load_i32(
                 lds_base + fx.Int32(off_scan_g2) + wave * fx.Int32(4)
             )
             c_excl = (c_incl - c_val) + w_off_c + carry_c
             a_excl = (a_incl - a_val) + w_off_a + carry_a
+            g1_excl = (g1_incl - g1_val) + w_off_g1 + carry_g1
             g2_excl = (g2_incl - g2_val) + w_off_g2 + carry_g2
             if in_e:
                 ce._lds_store_i32(
                     lds_base + fx.Int32(off_offs) + e_idx * fx.Int32(4), c_excl
+                )
+                ce._lds_store_i32(
+                    lds_base + fx.Int32(off_offs_g1) + e_idx * fx.Int32(4), g1_excl
                 )
                 ce._lds_store_i32(
                     lds_base + fx.Int32(off_offs_g2) + e_idx * fx.Int32(4), g2_excl
@@ -2751,6 +2847,7 @@ def _compile_build_tile_meta_kernel(
                     )
             carry_c = carry_c + ce._lds_load_i32(lds_base + fx.Int32(off_tot_c))
             carry_a = carry_a + ce._lds_load_i32(lds_base + fx.Int32(off_tot_a))
+            carry_g1 = carry_g1 + ce._lds_load_i32(lds_base + fx.Int32(off_tot_g1))
             carry_g2 = carry_g2 + ce._lds_load_i32(lds_base + fx.Int32(off_tot_g2))
             isa.s_barrier()
 
@@ -2759,10 +2856,13 @@ def _compile_build_tile_meta_kernel(
                 lds_base + fx.Int32(off_offs) + fx.Int32(e_loc * 4), carry_c
             )
             ce._lds_store_i32(
+                lds_base + fx.Int32(off_offs_g1) + fx.Int32(e_loc * 4), carry_g1
+            )
+            ce._lds_store_i32(
                 lds_base + fx.Int32(off_offs_g2) + fx.Int32(e_loc * 4), carry_g2
             )
             isa.agent_st_u32(num_active_exps_g2_va, carry_a)
-            isa.agent_st_u32(total_m_tiles_va, carry_c * fx.Int32(mg_per_sort))
+            isa.agent_st_u32(total_m_tiles_va, carry_g1)
             isa.agent_st_u32(total_g2_tiles_va, carry_g2)
         isa.s_barrier()
 
@@ -2793,8 +2893,11 @@ def _compile_build_tile_meta_kernel(
             )
             m_row_start = t0 * fx.Int32(block_m_sort)
             row_end = t1 * fx.Int32(block_m_sort)
-            mg0 = t0 * fx.Int32(mg_per_sort)
-            n_mg = (t1 - t0) * fx.Int32(mg_per_sort)
+            mg0 = ce._lds_load_i32(lds_base + fx.Int32(off_offs_g1) + e * fx.Int32(4))
+            mg1 = ce._lds_load_i32(
+                lds_base + fx.Int32(off_offs_g1) + (e + fx.Int32(1)) * fx.Int32(4)
+            )
+            n_mg = mg1 - mg0
             g_loc = fx.Int32(0)
             while g_loc < n_mg:
                 v4 = fx.Vector.from_elements(
@@ -3118,7 +3221,7 @@ def _can_use_fused_lds_h(
         w1_dtype=w1_dtype,
         h_dtype=h_dtype,
         act=act,
-        tile_mode="l2_sweep",
+        tile_mode="small_m",
         world=world,
     )
     g2_cfg = g2.Gemm2Config(
@@ -3131,7 +3234,7 @@ def _can_use_fused_lds_h(
         w2_dtype=w2_dtype,
         p_dtype=p_dtype,
         mode="long_k_pingpong",
-        bm_total=64,
+        bm_total=32,
     )
     total_lds, _, _, _ = _compute_fused_lds_h_layout(g1_cfg, g2_cfg)
     return total_lds <= cl.MAX_LDS_BYTES
@@ -3152,9 +3255,7 @@ def get_compiled_pipeline(key: PipelineKey) -> dict:
         inter_dim_loc=key.inter_dim_loc,
     )
 
-    disp_group_sync = (
-        world > 1 and (not key.dense_mode) and key.input_sp and key.g_exp > 1
-    )
+    disp_group_sync = False
     experts_per_disp_group = (e_loc + key.g_exp - 1) // key.g_exp
     use_disp_inbox = False
 
@@ -3168,12 +3269,8 @@ def get_compiled_pipeline(key: PipelineKey) -> dict:
         act=key.act,
         tile_mode=(
             "small_m"
-            if (
-                key.small_t_fused
-                and (not key.small_t_fused_lds_h)
-                and key.inter_dim_loc <= 384
-            )
-            else "l2_sweep"
+            if key.small_t_fused
+            else ("auto" if key.inter_dim_loc >= 768 else "l2_sweep")
         ),
         disp_group_sync=disp_group_sync,
         experts_per_disp_group=experts_per_disp_group,
@@ -3181,12 +3278,8 @@ def get_compiled_pipeline(key: PipelineKey) -> dict:
     )
     tp1 = g1.resolve_tile_params(gemm1_cfg)
     bm_gemm1 = tp1["bm_total"]
-    block_m_sort = 64
-    gemm2_bm = (
-        (128 if (key.w2_dtype == "fp8" or key.p_dtype == "bf16") else 256)
-        if (not key.small_t_fused and key.inter_dim_loc >= 640)
-        else 64
-    )
+    block_m_sort = 32 if key.small_t_fused else 64
+    gemm2_bm = 32 if key.small_t_fused else (128 if key.inter_dim_loc >= 640 else 64)
 
     gemm2_cfg = g2.Gemm2Config(
         model_dim=key.model_dim,
@@ -3220,6 +3313,7 @@ def get_compiled_pipeline(key: PipelineKey) -> dict:
         tp2_relays=key.tp2_relays,
         input_sp=key.input_sp,
         compress_ag_int4=key.compress_ag_int4,
+        p_streaming_nt=gemm2_cfg.p_streaming_nt,
     )
 
     bundle = {
@@ -3265,8 +3359,13 @@ def get_compiled_pipeline(key: PipelineKey) -> dict:
             disp_slot_bytes=key.disp_slot_bytes,
         )
         if (not key.small_t_fused) and world > 1:
+            k_g2 = 26 if (key.ep_size >= 4 or key.wire_format != "int4") else 28
             bundle["persistent_p2"] = _compile_persistent_phase2_wrapper(
-                gemm2_cfg, comb_cfg, key.comb_slot0_off, key.comb_slot_bytes
+                gemm2_cfg,
+                comb_cfg,
+                key.comb_slot0_off,
+                key.comb_slot_bytes,
+                k_gemm2=k_g2,
             )
         else:
             bundle["gemm2_win"] = _compile_gemm2_win_wrapper(gemm2_cfg)
@@ -3277,10 +3376,14 @@ def get_compiled_pipeline(key: PipelineKey) -> dict:
         )
 
     if world > 1 and key.input_sp:
-        bundle["disp_unpack_meta"] = _compile_disp_unpack_meta_kernel(
-            world, key.topk, key.disp_slot0_off, key.disp_slot_bytes
-        )
+        if key.output_sp:
+            bundle["wait_prev_epoch"] = _compile_wait_ipc_kernel(
+                world, cl.PH_DISP_CNT, 1, include_self=False, epoch_delta=-1
+            )
         if key.dense_mode:
+            bundle["disp_unpack_meta"] = _compile_disp_unpack_meta_kernel(
+                world, key.topk, key.disp_slot0_off, key.disp_slot_bytes, mode="all"
+            )
             bundle["disp_ag"] = _compile_dispatch_ag_kernel(
                 world, key.disp_slot0_off, key.disp_slot_bytes
             )
@@ -3288,6 +3391,20 @@ def get_compiled_pipeline(key: PipelineKey) -> dict:
                 world, cl.PH_DISP_DATA, 0, include_self=False
             )
         else:
+            bundle["disp_unpack_meta"] = _compile_disp_unpack_meta_kernel(
+                world,
+                key.topk,
+                key.disp_slot0_off,
+                key.disp_slot_bytes,
+                mode="meta_only",
+            )
+            bundle["disp_unpack_xq_xs"] = _compile_disp_unpack_meta_kernel(
+                world,
+                key.topk,
+                key.disp_slot0_off,
+                key.disp_slot_bytes,
+                mode="xq_xs_only",
+            )
             bundle["ep_pack"] = _compile_sparse_ep_pack_kernel(
                 world, key.g_exp, key.topk, experts_per_disp_group, key.tp_size, e_loc
             )
@@ -3297,6 +3414,9 @@ def get_compiled_pipeline(key: PipelineKey) -> dict:
             )
             bundle["wait_disp_meta"] = _compile_wait_ipc_kernel(
                 world, cl.PH_DISP_DATA, key.g_exp, include_self=False
+            )
+            bundle["wait_disp_data"] = _compile_wait_ipc_kernel(
+                world, cl.PH_DISP_DATA, key.g_exp - 1, include_self=False
             )
 
     if world == 2 and key.tp2_relays > 0:
@@ -3895,14 +4015,7 @@ def run_grand_moe_pipeline(
         world,
     )
 
-    compress_ag_int4 = (
-        (not output_sp)
-        and world > 1
-        and wire_format == "int4"
-        and out_dtype == "bf16"
-        and epi_mode in ("rmsnorm_only", "raw_bf16")
-        and t_global >= 2048
-    )
+    compress_ag_int4 = False
 
     key = PipelineKey(
         model_dim=ctx.model_dim,
@@ -3953,6 +4066,14 @@ def run_grand_moe_pipeline(
         w_gemm1 = topk_w_f32
         t_in_gemm1 = t_global
     elif dense_mode and input_sp:
+        if output_sp:
+            bundle["wait_prev_epoch"](
+                ctx.ipc_me_va,
+                ctx.err_va,
+                ctx.epoch_buf.data_ptr(),
+                rank,
+                stream=cur_stream,
+            )
         xq_b = xq_local.shape[1]
         xs_b = xs_local.shape[1]
         ids_b = ctx.topk * 4
@@ -4005,6 +4126,14 @@ def run_grand_moe_pipeline(
         xs_gemm1 = ctx.xs_recv_buf
         t_in_gemm1 = w_l_rows
     else:
+        if output_sp:
+            bundle["wait_prev_epoch"](
+                ctx.ipc_me_va,
+                ctx.err_va,
+                ctx.epoch_buf.data_ptr(),
+                rank,
+                stream=cur_stream,
+            )
         ids_gemm1, w_gemm1, t_in_gemm1 = _prepare_sparse_ep_dispatch(
             ctx,
             bundle,
@@ -4060,7 +4189,10 @@ def run_grand_moe_pipeline(
     sorted_eids_g1 = sorted_eids
     sorted_eids_g2 = sorted_eids
 
-    max_tiles_64 = (max_m_padded + 63) // 64
+    bm_gemm1 = bundle["bm_gemm1"]
+    max_tiles_g1 = (max_m_padded + min(block_m_sort, bm_gemm1) - 1) // min(
+        block_m_sort, bm_gemm1
+    )
 
     if ctx.ep_size > 1:
         bundle["compact_ep_route"](
@@ -4078,6 +4210,30 @@ def run_grand_moe_pipeline(
     else:
         tok_part_off_va = 0
         route_dst_row_va = 0
+
+    if world > 1 and input_sp and (not dense_mode):
+        bundle["wait_disp_data"](
+            ctx.ipc_me_va,
+            ctx.err_va,
+            ctx.epoch_buf.data_ptr(),
+            rank,
+            stream=cur_stream,
+        )
+        bundle["disp_unpack_xq_xs"](
+            ctx.ipc_me_va,
+            ctx.disp_peer_counts.data_ptr(),
+            0,
+            ctx.xq_recv_buf.data_ptr(),
+            ctx.xs_recv_buf.data_ptr(),
+            0,
+            0,
+            ctx.epoch_buf.data_ptr(),
+            xq_local.shape[1],
+            xs_local.shape[1],
+            l_rows,
+            l_rows,
+            stream=cur_stream,
+        )
 
     m_partial_rows = t_in_gemm1 * ctx.topk
     relay_bounce_tab_va = (
@@ -4134,7 +4290,7 @@ def run_grand_moe_pipeline(
             t_in_gemm1,
             l_rows,
             m_partial_rows,
-            max_tiles_64,
+            max_tiles_g1,
             rank,
             1 if ctx.ep_size > 1 else 0,
             1 if p_dtype == "fp8" else 0,
@@ -4184,7 +4340,7 @@ def run_grand_moe_pipeline(
             ctx.epoch_buf.data_ptr(),
             t_in_gemm1,
             l_rows,
-            max_tiles_64,
+            max_tiles_g1,
             rank,
             float(situ_beta1),
             float(situ_beta2),

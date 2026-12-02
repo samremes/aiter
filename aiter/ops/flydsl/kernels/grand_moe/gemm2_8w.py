@@ -731,7 +731,7 @@ def _emit_mode_c1(
             )
             isa.buf_store_v4i32(s8_v4, s8_rsrc, s8_voff, 0, aux=p_aux)
 
-    use_w2_prefetch = (not w_fp8) and (I_loc <= 384)
+    use_w2_prefetch = False  # (not w_fp8) and (I_loc <= 384)
 
     def _emit_c1_expert_tail(
         t_start: fx.Int32,
