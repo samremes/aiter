@@ -97,7 +97,8 @@ def compute_lds_bytes(cfg: Gemm2Config, *, h_from_lds: bool = False) -> int:
             h_slot = cfg.bm_total * n_kb * (128 // h_pack)
         relay_pitch = 256 + 16 if cfg.p_dtype == "fp8" else 512 + 16
         relay_slot = 64 * relay_pitch
-        off_s8 = 2 * relay_slot
+        n_relay_slots = 4 if (cfg.p_dtype == "fp8" or cfg.inter_dim_loc <= 384) else 2
+        off_s8 = n_relay_slots * relay_slot
         off_h = off_s8 + (6144 if cfg.p_dtype == "fp8" else 0)
         off_dst = off_h + 2 * h_slot
         total = off_dst + 256 + 16
@@ -355,12 +356,19 @@ def _emit_mode_c1(
     p_elem_bytes = 1 if cfg.p_dtype == "fp8" else 2
     s8_stride = cl.s8_row_stride(BD)  # 16 B
 
-    # LDS layout
+    # LDS layout (double-buffer relay per half-group when it fits in 160KB to eliminate intra-half wave race)
     relay_pitch = 256 + 16 if cfg.p_dtype == "fp8" else 512 + 16
     relay_slot = 64 * relay_pitch
-    off_relay_0 = lds_base_i32
-    off_relay_1 = off_relay_0 + fx.Int32(relay_slot)
-    off_s8_0 = off_relay_1 + fx.Int32(relay_slot)
+    double_relay = (cfg.p_dtype == "fp8") or (I_loc <= 384)
+    off_relay_0_0 = lds_base_i32
+    off_relay_0_1 = (
+        off_relay_0_0 + fx.Int32(relay_slot) if double_relay else off_relay_0_0
+    )
+    off_relay_1_0 = off_relay_0_1 + fx.Int32(relay_slot)
+    off_relay_1_1 = (
+        off_relay_1_0 + fx.Int32(relay_slot) if double_relay else off_relay_1_0
+    )
+    off_s8_0 = off_relay_1_1 + fx.Int32(relay_slot)
     off_s8_1 = off_s8_0 + fx.Int32(2048 if cfg.p_dtype == "fp8" else 0)
     off_s8_2 = off_s8_1 + fx.Int32(2048 if cfg.p_dtype == "fp8" else 0)
     off_h_0 = off_s8_2 + fx.Int32(2048 if cfg.p_dtype == "fp8" else 0)
@@ -404,20 +412,20 @@ def _emit_mode_c1(
         fx.PointerType.get(T.i32, fx.AddressSpace.Global, 4), active_exps_va
     )
 
-    # Precompute invariant LDS addresses
-    my_relay_base = (half_grp == fx.Int32(0)).select(off_relay_0, off_relay_1)
+    # Precompute invariant LDS addresses (rel_wr_0 / rel_rd_0 only; slot 1 is +relay_slot)
+    my_relay_0 = (half_grp == fx.Int32(0)).select(off_relay_0_0, off_relay_1_0)
     # In CShuffle: wave w_rel writes its 4 tiles (64 cols) at w_rel * 64 * p_elem_bytes
     # For each gi in 0..3, tt in 0..3: row = gi*16 + lane16, cols = w_rel*64 + tt*16 + 4*kgrp + [0..3]
-    rel_wr_base = (
-        my_relay_base
+    rel_wr_0 = (
+        my_relay_0
         + lane16 * fx.Int32(relay_pitch)
         + w_rel * fx.Int32(64 * p_elem_bytes)
         + kgrp * fx.Int32(4 * p_elem_bytes)
     )
     # Merge read: w_rel owns 16 rows [w_rel*16 .. w_rel*16+15], m in 0..3 reads row 4*m + kgrp
     n_vecs_per_row = 1 if cfg.p_dtype == "fp8" else 2
-    rel_rd_base = (
-        my_relay_base
+    rel_rd_0 = (
+        my_relay_0
         + (w_rel * fx.Int32(16) + kgrp) * fx.Int32(relay_pitch)
         + lane16 * fx.Int32(16 * n_vecs_per_row)
     )
@@ -625,7 +633,13 @@ def _emit_mode_c1(
         return y_acc
 
     # Helper to write C1 epilogue into LDS (scalar rw mul + permlane amax + CShuffle write)
-    def _write_c1_lds(y_acc, rw_list, s8_lds_slot: fx.Int32):
+    def _write_c1_lds(y_acc, rw_list, s8_lds_slot: fx.Int32, relay_par: fx.Int32):
+        rel_wr_base = (
+            rel_wr_0
+            + (relay_par == fx.Int32(0)).select(fx.Int32(0), fx.Int32(relay_slot))
+            if double_relay
+            else rel_wr_0
+        )
         # 1. Multiply by routing weight using scalar v_mul_f32 (0 v_pk_*_f32 in MFMA shadow!)
         for gi in range_constexpr(4):
             rw_gi = fx.Float32(rw_list[gi])
@@ -694,7 +708,13 @@ def _emit_mode_c1(
         isa.wait_lgkmcnt(0)
 
     # Helper to read CShuffle LDS and issue P8/P16 stores via DPP row_share:0..3
-    def _issue_c1_p_stores(dst_r: fx.Int32):
+    def _issue_c1_p_stores(dst_r: fx.Int32, relay_par: fx.Int32):
+        rel_rd_base = (
+            rel_rd_0
+            + (relay_par == fx.Int32(0)).select(fx.Int32(0), fx.Int32(relay_slot))
+            if double_relay
+            else rel_rd_0
+        )
         row_bytes = BD * p_elem_bytes
         base_b = dst_r * fx.Int32(row_bytes) + half_grp * fx.Int32(256 * p_elem_bytes)
         for m in range_constexpr(4):
@@ -731,13 +751,14 @@ def _emit_mode_c1(
             )
             isa.buf_store_v4i32(s8_v4, s8_rsrc, s8_voff, 0, aux=p_aux)
 
-    use_w2_prefetch = (not w_fp8) and (I_loc <= 256)
+    use_w2_prefetch = (not w_fp8) and (I_loc <= 384)
 
     def _emit_c1_expert_tail(
         t_start: fx.Int32,
         t_end: fx.Int32,
         s8_idx: fx.Int32,
         dst_prev: fx.Int32,
+        relay_par_prev: fx.Int32,
         *,
         sync_vmcnt: bool,
     ):
@@ -745,7 +766,7 @@ def _emit_mode_c1(
             isa.s_barrier()
         isa.s_barrier()
         # Issue final tile t_end - 1's P8/P16 stores & flush remaining S8 tiles
-        _issue_c1_p_stores(dst_prev)
+        _issue_c1_p_stores(dst_prev, relay_par_prev)
         if t_end - t_start >= fx.Int32(2):
             s8_m2_fin_idx = (s8_idx + fx.Int32(1)) % fx.Int32(3)
             s8_m2_fin_slot = (s8_m2_fin_idx == fx.Int32(0)).select(
@@ -827,23 +848,21 @@ def _emit_mode_c1(
 
                         t_nxt = t_m + fx.Int32(1)
                         has_nxt = t_nxt < t_end
-                        hs_nxt, rw_nxt, dst_nxt = hs_cur, rw_cur, dst_cur
+                        t_load = has_nxt.select(t_nxt, t_m)
                         # Loads-before-stores: issue t_nxt loads BEFORE t_m - 1 P8/P16 stores!
-                        if has_nxt:
-                            if half_grp == fx.Int32(0):
-                                _load_h_tile_to_lds_and_meta(t_nxt, h_nxt_slot)
-                            hs_nxt, rw_nxt, dst_nxt = _load_hss_rw_dst(t_nxt)
+                        if has_nxt and half_grp == fx.Int32(0):
+                            _load_h_tile_to_lds_and_meta(t_nxt, h_nxt_slot)
+                        hs_nxt, rw_nxt, dst_nxt = _load_hss_rw_dst(t_load)
 
                         # Issue t_m - 1 P8/P16 stores (from OFF_RELAY written before the barrier!)
                         if t_m > t_start:
-                            _issue_c1_p_stores(dst_prev)
+                            _issue_c1_p_stores(dst_prev, slot_par ^ fx.Int32(1))
 
                         # Write t_m's CShuffle + S8 into LDS (safe after _issue_c1_p_stores read OFF_RELAY)
-                        _write_c1_lds(y_acc, rw_cur, s8_cur_slot)
+                        _write_c1_lds(y_acc, rw_cur, s8_cur_slot, slot_par)
 
                         # Drain t_nxt loads (vmcnt(0) because stores and loads can complete OOO)
-                        if has_nxt:
-                            isa.wait_vmcnt(0)
+                        isa.wait_vmcnt(0)
 
                         # Issue W2[e_nxt] on the final M-tile (zero claim/barrier inside stagger)
                         if (not has_nxt) and a_nxt >= fx.Int32(0):
@@ -856,7 +875,12 @@ def _emit_mode_c1(
                         s8_idx = (s8_idx + fx.Int32(1)) % fx.Int32(3)
 
                     _emit_c1_expert_tail(
-                        t_start, t_end, s8_idx, dst_prev, sync_vmcnt=True
+                        t_start,
+                        t_end,
+                        s8_idx,
+                        dst_prev,
+                        slot_par ^ fx.Int32(1),
+                        sync_vmcnt=True,
                     )
                 else:
                     if a_nxt >= fx.Int32(0):
@@ -919,10 +943,10 @@ def _emit_mode_c1(
 
                     # Issue t_m - 1 P8/P16 stores (from OFF_RELAY written before the barrier!)
                     if t_m > t_start:
-                        _issue_c1_p_stores(dst_prev)
+                        _issue_c1_p_stores(dst_prev, slot_par ^ fx.Int32(1))
 
                     # Write t_m's CShuffle + S8 into LDS (safe after _issue_c1_p_stores read OFF_RELAY)
-                    _write_c1_lds(y_acc, rw_cur, s8_cur_slot)
+                    _write_c1_lds(y_acc, rw_cur, s8_cur_slot, slot_par)
 
                     # Drain t_nxt loads (vmcnt(0) because loads/stores can complete OOO)
                     isa.wait_vmcnt(0)
@@ -933,7 +957,14 @@ def _emit_mode_c1(
                     slot_par = slot_par ^ fx.Int32(1)
                     s8_idx = (s8_idx + fx.Int32(1)) % fx.Int32(3)
 
-                _emit_c1_expert_tail(t_start, t_end, s8_idx, dst_prev, sync_vmcnt=True)
+                _emit_c1_expert_tail(
+                    t_start,
+                    t_end,
+                    s8_idx,
+                    dst_prev,
+                    slot_par ^ fx.Int32(1),
+                    sync_vmcnt=True,
+                )
 
             a_idx = _claim_next_active_expert(
                 ctrl_slot_va,
