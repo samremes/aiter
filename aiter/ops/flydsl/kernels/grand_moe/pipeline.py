@@ -3447,7 +3447,14 @@ def get_compiled_pipeline(key: PipelineKey) -> dict:
                 disp_slot_bytes=key.disp_slot_bytes,
             )
         if (not key.small_t_fused) and world > 1:
-            k_g2 = 26 if (key.ep_size >= 4 or key.wire_format != "int4") else 28
+            if key.ep_size >= 4:
+                k_g2 = 26
+            elif key.ep_size == 2:
+                k_g2 = 24
+            elif key.topk >= 12:
+                k_g2 = 20
+            else:
+                k_g2 = 22
             bundle["persistent_p2"] = _compile_persistent_phase2_wrapper(
                 gemm2_cfg,
                 comb_cfg,
@@ -4115,6 +4122,7 @@ def run_grand_moe_pipeline(
         (not small_t_fused)
         and (world > 1)
         and (ctx.i_loc <= 384)
+        and (ctx.e_loc <= 64)
         and (n_win_chk >= 2)
         and (a_dtype == "fp8")
         and (w1_dtype == "fp4")
