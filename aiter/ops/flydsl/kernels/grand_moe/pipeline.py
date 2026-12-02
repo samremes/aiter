@@ -1588,7 +1588,12 @@ def _compile_ksum_win_wrapper(
     comb_slot0_off: int,
     comb_slot_bytes: int,
 ):
-    lds_bytes = ce.combine_epi_lds_bytes(cfg)
+    lds_bytes = max(
+        16,
+        cl.WAVES_PER_WG * ce._INT4_LDS_STRIDE_PER_WAVE
+        if cfg.wire_format == "int4"
+        else 0,
+    )
     lds_words = (lds_bytes + 3) // 4
     kname = (
         f"gm_pipe_ksum_D{cfg.model_dim}_B{cfg.bd_win}_W{cfg.world}_k{cfg.topk}_"
@@ -1707,7 +1712,11 @@ def _compile_ksum_win_wrapper(
             l_rows_i32,
             valid_rows_per_rank_i32,
             rank_i32,
-        ).launch(grid=(cl.NUM_CUS, 1, 1), block=(cl.BLOCK_THREADS, 1, 1), stream=stream)
+        ).launch(
+            grid=(cl.NUM_CUS * 2, 1, 1),
+            block=(cl.BLOCK_THREADS, 1, 1),
+            stream=stream,
+        )
 
     return isa.fast_launcher(_launch)
 
@@ -1776,7 +1785,8 @@ def _compile_persistent_phase2_wrapper(
         )
         lds_base = fx.Int32(fx.ptrtoint(fx.get_iter(lds)))
         tid = fx.Int32(gpu.thread_id("x"))
-        slot_in_xcd = fx.Int32(gpu.block_id("x")) // fx.Int32(cl.XCD_COUNT)
+        wg_x = fx.Int32(gpu.block_id("x"))
+        slot_in_xcd = wg_x // fx.Int32(cl.XCD_COUNT)
         epoch_i32 = isa._uni_i32(isa.agent_ld_u32(epoch_va))
         slot = epoch_i32 & fx.Int32(1)
         ctrl_slot_va = ctrl_va + fx.Int64(slot) * fx.Int64(cl.CTRL_WORDS_PER_SLOT * 4)
@@ -1891,6 +1901,8 @@ def _compile_persistent_phase2_wrapper(
                 relay_bounce_tab_va=relay_bounce_tab_va,
                 relay_poll_tab_va=relay_poll_tab_va,
                 bd_win_i32=bd_fin,
+                active_wg_id_i32=wg_x,
+                active_num_wgs_i32=fx.Int32(cl.NUM_CUS),
             )
             isa.wait_vmcnt_barrier(0)
         else:
@@ -1922,6 +1934,7 @@ def _compile_persistent_phase2_wrapper(
                     g2_mgroup_tab_va=_cptr(19),
                     total_g2_tiles_va=_cptr(20),
                     bd_win_i32=fx.Int32(win_widths[0]),
+                    active_wgs_per_xcd=fx.Int32(cl.CUS_PER_XCD),
                 )
             w = fx.Int32(0)
             while w < fx.Int32(comb_cfg.n_win):
@@ -1942,6 +1955,10 @@ def _compile_persistent_phase2_wrapper(
                 send_buf_w_va = send_buf_va + fx.Int64(w) * fx.Int64(
                     comb_cfg.world
                 ) * fx.Int64(l_rows_u) * fx.Int64(comb_cfg.rect_x)
+                is_fin = w == fx.Int32(comb_cfg.n_win - 1)
+                cons_wg = (slot_in_xcd - fx.Int32(k_gemm2)) * fx.Int32(
+                    cl.XCD_COUNT
+                ) + (wg_x & fx.Int32(7))
                 ce.emit_ksum_and_send_win_8w(
                     lds_base,
                     p_win_va,
@@ -1968,6 +1985,10 @@ def _compile_persistent_phase2_wrapper(
                     relay_bounce_tab_va=relay_bounce_tab_va,
                     relay_poll_tab_va=relay_poll_tab_va,
                     bd_win_i32=bd_w,
+                    active_wg_id_i32=is_fin.select(wg_x, cons_wg),
+                    active_num_wgs_i32=is_fin.select(
+                        fx.Int32(cl.NUM_CUS), fx.Int32(n_cons)
+                    ),
                 )
                 isa.wait_vmcnt_barrier(0)
                 if tid == fx.Int32(0):
@@ -2700,12 +2721,15 @@ def _compile_combine_epi_wrapper(
             next_ctrl_va = ctrl_va + fx.Int64(next_slot) * fx.Int64(
                 cl.CTRL_WORDS_PER_SLOT * 4
             )
+            clear_vecs = cl.CTRL_FULL_CLEAR_WORDS // 4
+            next_ctrl_rsrc = isa.buf_rsrc(next_ctrl_va, cl.CTRL_FULL_CLEAR_WORDS * 4)
+            z4 = fx.full(4, 0, fx.Int32)
             g_tid = wg_x * fx.Int32(cl.BLOCK_THREADS) + tid
             g_stride = grid_x * fx.Int32(cl.BLOCK_THREADS)
             idx = g_tid
-            while idx < fx.Int32(cl.CTRL_FULL_CLEAR_WORDS):
-                isa.agent_st_u32(
-                    next_ctrl_va + fx.Int64(idx) * fx.Int64(4), fx.Int32(0)
+            while idx < fx.Int32(clear_vecs):
+                isa.buf_store_v4i32(
+                    z4, next_ctrl_rsrc, idx * fx.Int32(16), 0, aux=isa.AUX_SC1
                 )
                 idx = idx + g_stride
             isa.wait_vmcnt(0)
@@ -2730,12 +2754,15 @@ def _compile_combine_epi_wrapper(
             next_ctrl_va = ctrl_va + fx.Int64(next_slot) * fx.Int64(
                 cl.CTRL_WORDS_PER_SLOT * 4
             )
+            clear_vecs = cl.CTRL_FULL_CLEAR_WORDS // 4
+            next_ctrl_rsrc = isa.buf_rsrc(next_ctrl_va, cl.CTRL_FULL_CLEAR_WORDS * 4)
+            z4 = fx.full(4, 0, fx.Int32)
             g_tid = wg_x * fx.Int32(cl.BLOCK_THREADS) + tid
             g_stride = grid_x * fx.Int32(cl.BLOCK_THREADS)
             idx = g_tid
-            while idx < fx.Int32(cl.CTRL_FULL_CLEAR_WORDS):
-                isa.agent_st_u32(
-                    next_ctrl_va + fx.Int64(idx) * fx.Int64(4), fx.Int32(0)
+            while idx < fx.Int32(clear_vecs):
+                isa.buf_store_v4i32(
+                    z4, next_ctrl_rsrc, idx * fx.Int32(16), 0, aux=isa.AUX_SC1
                 )
                 idx = idx + g_stride
 
@@ -2782,6 +2809,7 @@ def _compile_combine_epi_wrapper(
         valid_rows_per_rank_i32: fx.Int32,
         rank_i32: fx.Int32,
         eps_f32: fx.Float32,
+        grid_x_i32: fx.Int32,
         stream: fx.Stream = _DEFAULT_STREAM,
     ):
         _epi_kernel(
@@ -2806,7 +2834,7 @@ def _compile_combine_epi_wrapper(
             valid_rows_per_rank_i32,
             rank_i32,
             eps_f32,
-        ).launch(grid=(cl.NUM_CUS, 1, 1), block=(cl.BLOCK_THREADS, 1, 1), stream=stream)
+        ).launch(grid=(grid_x_i32, 1, 1), block=(cl.BLOCK_THREADS, 1, 1), stream=stream)
 
     return isa.fast_launcher(_launch)
 
@@ -3281,11 +3309,16 @@ def _compile_output_ag_wrapper(
         next_ctrl_va = ctrl_va + fx.Int64(next_slot) * fx.Int64(
             cl.CTRL_WORDS_PER_SLOT * 4
         )
+        clear_vecs = cl.CTRL_FULL_CLEAR_WORDS // 4
+        next_ctrl_rsrc = isa.buf_rsrc(next_ctrl_va, cl.CTRL_FULL_CLEAR_WORDS * 4)
+        z4 = fx.full(4, 0, fx.Int32)
         g_tid = wg_x * fx.Int32(cl.BLOCK_THREADS) + tid
         g_stride = grid_x * fx.Int32(cl.BLOCK_THREADS)
         idx = g_tid
-        while idx < fx.Int32(cl.CTRL_FULL_CLEAR_WORDS):
-            isa.agent_st_u32(next_ctrl_va + fx.Int64(idx) * fx.Int64(4), fx.Int32(0))
+        while idx < fx.Int32(clear_vecs):
+            isa.buf_store_v4i32(
+                z4, next_ctrl_rsrc, idx * fx.Int32(16), 0, aux=isa.AUX_SC1
+            )
             idx = idx + g_stride
 
         isa.wait_vmcnt(0)
@@ -4119,7 +4152,10 @@ def get_compiled_pipeline(key: PipelineKey) -> dict:
         mode="long_k_pingpong" if key.small_t_fused_lds_h else "auto",
         bm_total=gemm2_bm,
         compact_partials=(key.ep_size > 1),
-        p_streaming_nt=(key.ep_size <= 2 and not key.small_t_fused),
+        p_streaming_nt=(
+            (world > 1 and not key.small_t_fused)
+            or (key.ep_size <= 2 and not key.small_t_fused)
+        ),
     )
 
     comb_cfg = ce.CombineEpiConfig(
@@ -4179,6 +4215,7 @@ def get_compiled_pipeline(key: PipelineKey) -> dict:
             key.ag_slot_bytes,
             pipelined_owner_reduce=pipelined_owner_reduce,
         ),
+        "pipelined_owner_reduce": pipelined_owner_reduce,
     }
 
     if key.ep_size > 1:
@@ -5385,6 +5422,21 @@ def run_grand_moe_pipeline(
                 )
 
     # 7. 1-hop Combine + single-pass Epilogue (+ fused 2nd-hop AG) + ctrl clear + epoch++
+    comb_cfg_epi = bundle["comb_cfg"]
+    use_coop8_p2 = (
+        comb_cfg_epi.dense_combine
+        and comb_cfg_epi.wire_format == "int4"
+        and comb_cfg_epi.epi_mode == "rmsnorm_only"
+        and comb_cfg_epi.out_dtype == "bf16"
+        and (not comb_cfg_epi.compress_ag_int4)
+        and (not bundle.get("pipelined_owner_reduce", False))
+        and (comb_cfg_epi.world * 3 <= 63)
+    )
+    p2_grid_x = (
+        max(1, min(valid_owner_rows, cl.NUM_CUS * 2))
+        if (use_coop8_p2 and valid_owner_rows > 0)
+        else cl.NUM_CUS
+    )
     bundle["combine_epi"](
         ctx.ipc_me_va,
         ctx.peer_ipc_tab.data_ptr(),
@@ -5407,6 +5459,7 @@ def run_grand_moe_pipeline(
         valid_rows_per_rank,
         rank,
         float(eps),
+        p2_grid_x,
         stream=cur_stream,
     )
 

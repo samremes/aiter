@@ -113,7 +113,16 @@ def compute_lds_bytes(cfg: Gemm2Config, *, h_from_lds: bool = False) -> int:
     relay_pitch = 256 + 16 if cfg.p_dtype == "fp8" else 512 + 16
     epi_lds = cfg.bm_total * relay_pitch
     s8_bytes = cfg.bm_total * 32 if cfg.p_dtype == "fp8" else 0
-    total = max(k_loop_lds, epi_lds) + 256 + s8_bytes
+    no_alias_relay = (
+        (not h_from_lds)
+        and (k_stages_c2 == 3)
+        and (k_loop_lds + epi_lds + 256 + s8_bytes <= 159_744)
+    )
+    total = (
+        (k_loop_lds + epi_lds if no_alias_relay else max(k_loop_lds, epi_lds))
+        + 256
+        + s8_bytes
+    )
     return ((total + 255) // 256) * 256
 
 
@@ -205,12 +214,58 @@ def _resolve_dst_row(
 ) -> fx.Int32:
     """Resolve destination row index in P8/P16 buffer (-1 if padded/invalid)."""
     if const_expr(use_route_tbl):
-        return isa.buf_load_i32(route_rsrc, s_pos * fx.Int32(4), 0, aux=isa.AUX_SC1)
-    sid = isa.buf_load_i32(sid_rsrc, s_pos * fx.Int32(4), 0, aux=isa.AUX_SC1)
+        return isa.buf_load_i32(route_rsrc, s_pos * fx.Int32(4), 0, aux=isa.AUX_NONE)
+    sid = isa.buf_load_i32(sid_rsrc, s_pos * fx.Int32(4), 0, aux=isa.AUX_NONE)
     tok = sid & fx.Int32(0xFFFFFF)
     slot = sid.shrui(fx.Int32(24))
     valid = fx.Uint32(tok) < fx.Uint32(t_valid_i32)
     return valid.select(tok * fx.Int32(topk) + slot, fx.Int32(-1))
+
+
+@flyc.jit
+def _find_expert_for_tile(
+    exp_offs_ptr,
+    num_experts_loc: int,
+    t_idx: fx.Int32,
+) -> fx.Int32:
+    """Binary search exp_tile_offs[0..E_loc] for e with exp_offs[e] <= t_idx < exp_offs[e+1]."""
+    lo = fx.Int32(0)
+    hi = fx.Int32(num_experts_loc)
+    while lo + fx.Int32(1) < hi:
+        mid = (lo + hi).shrui(fx.Int32(1))
+        m_off = isa._uni_i32(fx.Int32(exp_offs_ptr[mid]))
+        if m_off <= t_idx:
+            lo = mid
+        else:
+            hi = mid
+    return lo
+
+
+@flyc.jit
+def _claim_first_active_expert(
+    num_active_exps_i32: fx.Int32,
+    active_wgs_per_xcd: fx.Int32 | int | None = None,
+) -> fx.Int32:
+    """Lock-free static first-item assignment for (xcd_static, slot_in_xcd).
+
+    Each WG in a grid_x (multiple of 8) claims item (v_start + slot_in_xcd) of its
+    own XCD slice with zero atomics, zero global loads, and zero barriers.
+    """
+    wg_x = fx.Int32(gpu.block_id("x"))
+    xcd_s = wg_x & fx.Int32(7)
+    slot_s = wg_x.shrui(fx.Int32(3))
+    q = fx.Uint32(num_active_exps_i32) // fx.Uint32(8)
+    rem = fx.Uint32(num_active_exps_i32) % fx.Uint32(8)
+    v_len = fx.Int32(q) + (fx.Uint32(xcd_s) < rem).select(fx.Int32(1), fx.Int32(0))
+    v_start = fx.Int32(q) * xcd_s + (fx.Uint32(xcd_s) < rem).select(
+        xcd_s, fx.Int32(rem)
+    )
+    if const_expr(active_wgs_per_xcd is None):
+        cond = slot_s < v_len
+    else:
+        eff_per_xcd = fx.Int32(active_wgs_per_xcd)
+        cond = (slot_s < v_len) & (slot_s < eff_per_xcd)
+    return isa._uni_i32(cond.select(v_start + slot_s, fx.Int32(-1)))
 
 
 @flyc.jit
@@ -222,35 +277,46 @@ def _claim_next_active_expert(
     lds_claim_addr: fx.Int32,
     wave_i32: fx.Int32,
     lane_i32: fx.Int32,
+    *,
+    static_base_per_xcd: fx.Int32 | int = 0,
 ) -> fx.Int32:
     """Claim next active expert index via local XCD cursor + ring-order stealing.
 
+    When static_base_per_xcd > 0, indices [0, static_base_per_xcd) of each XCD slice
+    were already statically assigned, so dynamic claiming covers [static_base_per_xcd, v_len).
     Returns a wave-uniform active_expert index in [0, num_active_exps), or -1 if done.
     """
-    if wave_i32 == fx.Int32(0) and lane_i32 == fx.Int32(0):
-        q = fx.Uint32(num_active_exps_i32) // fx.Uint32(8)
-        rem = fx.Uint32(num_active_exps_i32) % fx.Uint32(8)
-        found = fx.Int32(-1)
-        d = fx.Int32(0)
-        while d < fx.Int32(8) and found == fx.Int32(-1):
-            vic = (xcd_i32 + d) & fx.Int32(7)
-            v_len = fx.Int32(q) + (fx.Uint32(vic) < rem).select(
-                fx.Int32(1), fx.Int32(0)
-            )
-            v_start = fx.Int32(q) * vic + (fx.Uint32(vic) < rem).select(
-                vic, fx.Int32(rem)
-            )
-            cur_addr = ctrl_slot_va + fx.Int64(
-                (ctrl_cur_off_words + fx.Int32(32) * vic) * fx.Int32(4)
-            )
-            idx = isa.agent_atomic_add_i32(cur_addr, fx.Int32(1))
-            if idx < v_len:
-                found = v_start + idx
-            d = d + fx.Int32(1)
-        _lds_store_i32(lds_claim_addr, found)
-    isa.wait_lgkmcnt(0)
-    isa.s_barrier()
-    return isa._uni_i32(_lds_load_i32(lds_claim_addr))
+    base_i32 = fx.Int32(static_base_per_xcd)
+    res = fx.Int32(-1)
+    if num_active_exps_i32 > base_i32 * fx.Int32(8):
+        if wave_i32 == fx.Int32(0) and lane_i32 == fx.Int32(0):
+            q = fx.Uint32(num_active_exps_i32) // fx.Uint32(8)
+            rem = fx.Uint32(num_active_exps_i32) % fx.Uint32(8)
+            found = fx.Int32(-1)
+            d = fx.Int32(0)
+            while d < fx.Int32(8) and found == fx.Int32(-1):
+                vic = (xcd_i32 + d) & fx.Int32(7)
+                v_len = fx.Int32(q) + (fx.Uint32(vic) < rem).select(
+                    fx.Int32(1), fx.Int32(0)
+                )
+                v_start = fx.Int32(q) * vic + (fx.Uint32(vic) < rem).select(
+                    vic, fx.Int32(rem)
+                )
+                dyn_len = v_len - base_i32
+                if dyn_len > fx.Int32(0):
+                    cur_addr = ctrl_slot_va + fx.Int64(
+                        (ctrl_cur_off_words + fx.Int32(32) * vic) * fx.Int32(4)
+                    )
+                    if isa.agent_ld_u32(cur_addr) < dyn_len:
+                        idx = isa.agent_atomic_add_i32(cur_addr, fx.Int32(1))
+                        if idx < dyn_len:
+                            found = v_start + base_i32 + idx
+                d = d + fx.Int32(1)
+            _lds_store_i32(lds_claim_addr, found)
+        isa.wait_lgkmcnt(0)
+        isa.s_barrier()
+        res = isa._uni_i32(_lds_load_i32(lds_claim_addr))
+    return res
 
 
 def _emit_16x16_step(
@@ -331,6 +397,7 @@ def _emit_mode_c1(
     h_from_lds: bool,
     h_lds_off_i32: fx.Int32,
     hss_lds_off_i32: fx.Int32,
+    active_wgs_per_xcd: fx.Int32 | int | None = None,
 ) -> None:
     tid = fx.Int32(gpu.thread_id("x"))
     wave = tid.shrui(fx.Int32(6))
@@ -353,7 +420,7 @@ def _emit_mode_c1(
     n_kb = (I_loc // 64) if use_32x32 else ((I_loc + 127) // 128)
     has_tail64 = (not use_32x32) and (I_loc % 128 == 64)
 
-    p_aux = isa.AUX_SC1_NT if cfg.p_streaming_nt else isa.AUX_SC1
+    p_aux = isa.AUX_SC1_NT if cfg.p_streaming_nt else isa.AUX_NT
     p_elem_bytes = 1 if cfg.p_dtype == "fp8" else 2
     s8_stride = cl.s8_row_stride(BD)  # 16 B
 
@@ -393,18 +460,36 @@ def _emit_mode_c1(
     s8_num_rec = fx.Int64(m_partial_rows_i32) * fx.Int64(s8_stride)
     s8_rsrc = isa.buf_rsrc(s8_out_va, s8_num_rec) if cfg.p_dtype == "fp8" else p_rsrc
 
-    xcd = isa.hw_xcc_id()
-    # Work-claiming loop over active experts
-    a_idx = _claim_next_active_expert(
-        ctrl_slot_va,
-        cl.CTRL_GEMM2_XCD_CUR_BASE
-        + (win_idx_i32 & fx.Int32(cl.CTRL_MAX_WINS - 1)) * 256,
-        num_active_exps_i32,
-        xcd,
-        off_claim,
-        wave,
-        lane,
-    )
+    if const_expr(active_wgs_per_xcd is None):
+        grid_x_c1 = fx.Int32(gpu.grid_dim.x)
+        use_static_first_c1 = (grid_x_c1 & fx.Int32(7)) == fx.Int32(0)
+        per_xcd_c1 = use_static_first_c1.select(
+            grid_x_c1.shrui(fx.Int32(3)), fx.Int32(0)
+        )
+        xcd = use_static_first_c1.select(
+            fx.Int32(gpu.block_id("x")) & fx.Int32(7), isa.hw_xcc_id()
+        )
+    else:
+        use_static_first_c1 = fx.Boolean(True)
+        per_xcd_c1 = fx.Int32(active_wgs_per_xcd)
+        xcd = fx.Int32(gpu.block_id("x")) & fx.Int32(7)
+    # Work-claiming loop over active experts (lock-free static first item when grid_x % 8 == 0)
+    a_idx = fx.Int32(-1)
+    if use_static_first_c1:
+        a_idx = _claim_first_active_expert(
+            num_active_exps_i32, active_wgs_per_xcd=active_wgs_per_xcd
+        )
+    else:
+        a_idx = _claim_next_active_expert(
+            ctrl_slot_va,
+            cl.CTRL_GEMM2_XCD_CUR_BASE
+            + (win_idx_i32 & fx.Int32(cl.CTRL_MAX_WINS - 1)) * 256,
+            num_active_exps_i32,
+            xcd,
+            off_claim,
+            wave,
+            lane,
+        )
 
     exp_offs_ptr = fx.inttoptr(
         fx.PointerType.get(T.i32, fx.AddressSpace.Global, 4), exp_tile_offs_va
@@ -438,6 +523,19 @@ def _emit_mode_c1(
 
     # Note on buf_dma_lds_16b: raw_ptr_buffer_load_async_lds takes wave-uniform lds_ptr + lane*16!
     # Group 0 (4 waves = 256 threads = 4096B/chunk) loads the 64-row H tile into h_lds_slot.
+    use_h_swz_c1 = (
+        (not h_from_lds)
+        and (not h_fp8)
+        and (not has_tail64)
+        and (not use_32x32)
+        and (I_h_bytes % 64 == 0)
+    )
+    kgrp_h_swz_off = (
+        (kgrp ^ ((lane16 & fx.Int32(8)) >> fx.Int32(2))) * fx.Int32(16)
+        if use_h_swz_c1
+        else kgrp * fx.Int32(16)
+    )
+
     def _load_h_tile_to_lds_and_meta(t_idx: fx.Int32, h_lds_slot: fx.Int32):
         row0 = t_idx * fx.Int32(64)
         total_bytes = 64 * I_h_bytes
@@ -449,11 +547,13 @@ def _emit_mode_c1(
             t_byte = fx.Int32(wave_byte_off) + tid_g0 * fx.Int32(16)
             r_loc = t_byte // fx.Int32(I_h_bytes)
             c_byte = t_byte % fx.Int32(I_h_bytes)
+            if const_expr(use_h_swz_c1):
+                c_byte = c_byte ^ ((r_loc & fx.Int32(8)) << fx.Int32(2))
             in_bounds = t_byte < fx.Int32(total_bytes)
             g_voff = in_bounds.select(
                 (row0 + r_loc) * fx.Int32(I_h_bytes) + c_byte, fx.Int32(cl.DROP_OFF)
             )
-            isa.buf_dma_lds_16b(lds_dst_w, hq_rsrc, g_voff, 0, aux=isa.AUX_SC1)
+            isa.buf_dma_lds_16b(lds_dst_w, hq_rsrc, g_voff, 0, aux=isa.AUX_NONE)
 
     # Helper to load hss [2*sn8_d], rw [4], dst_row [1] into Vectors/Int32
     def _load_hss_rw_dst(t_idx: fx.Int32):
@@ -475,7 +575,7 @@ def _emit_mode_c1(
                     ) * fx.Int32(256)
                     hs_flat.append(
                         isa.buf_load_i32(
-                            hss_rsrc, lane * fx.Int32(4), soff, aux=isa.AUX_SC1
+                            hss_rsrc, lane * fx.Int32(4), soff, aux=isa.AUX_NONE
                         )
                     )
 
@@ -487,7 +587,7 @@ def _emit_mode_c1(
                     rw_rsrc,
                     (row0 + fx.Int32(gi * 16) + lane16) * fx.Int32(4),
                     0,
-                    aux=isa.AUX_SC1,
+                    aux=isa.AUX_NONE,
                 ).bitcast(fx.Float32)
             )
         dst_r = _resolve_dst_row(
@@ -527,7 +627,7 @@ def _emit_mode_c1(
                     sn8_d * 256
                 ) + fx.Int32(c * 256)
                 q_list.append(
-                    isa.buf_load_i32(w2s_rsrc, lane * fx.Int32(4), soff, aux=isa.AUX_NT)
+                    isa.buf_load_i32(w2s_rsrc, lane * fx.Int32(4), soff, aux=isa.AUX_NONE)
                 )
             ws_list.append(q_list)
 
@@ -577,60 +677,90 @@ def _emit_mode_c1(
             for _ in range_constexpr(4)
         ]
         h_base = h_lds_off_i32 if const_expr(h_from_lds) else h_lds_slot
+        h_base_lane = h_base + lane16 * fx.Int32(I_h_bytes) + kgrp_h_swz_off
         gi_batch = 1 if (h_fp8 or (use_w2_prefetch and I_loc > 256)) else 4
-        for kb in range_constexpr(n_kb):
-            is_tail = has_tail64 and (kb == n_kb - 1)
-            kb_byte_off = kb * (64 // h_pack if use_32x32 else 128 // h_pack)
-            for gi_base in range_constexpr(0, 4, gi_batch):
-                h_frags = []
-                for gi_off in range_constexpr(gi_batch):
-                    gi = gi_base + gi_off
-                    # Read H fragment [16 rows x BK] from LDS
-                    if const_expr(not h_fp8):
-                        r_h = fx.Int32(gi * 16) + lane16
-                        c_h = fx.Int32(kb_byte_off) + kgrp * fx.Int32(16)
-                        if const_expr(is_tail):
-                            h_v4 = (lane < fx.Int32(32)).select(
-                                _lds_load_v4i32(
-                                    h_base + r_h * fx.Int32(I_h_bytes) + c_h
-                                ),
-                                fx.full(4, 0, fx.Int32),
-                            )
-                        else:
-                            h_v4 = _lds_load_v4i32(
-                                h_base + r_h * fx.Int32(I_h_bytes) + c_h
-                            )
-                        h_frags.append(h_v4)
-                    else:
-                        r_h = fx.Int32(gi * 16) + lane16
-                        c_h0 = fx.Int32(kb_byte_off) + kgrp * fx.Int32(16)
-                        v0 = _lds_load_v4i32(h_base + r_h * fx.Int32(I_h_bytes) + c_h0)
-                        if const_expr(is_tail):
-                            v1 = fx.full(4, 0, fx.Int32)
-                        else:
-                            v1 = _lds_load_v4i32(
-                                h_base + r_h * fx.Int32(I_h_bytes) + c_h0 + fx.Int32(64)
-                            )
-                        h_frags.append(v0.shuffle(v1, list(range(8))))
 
-                isa.wait_lgkmcnt(0)
-                for gi_off in range_constexpr(gi_batch):
-                    gi = gi_base + gi_off
-                    hs_i32 = fx.Int32(hs_list[(gi // 2) * sn8_d + (kb // 2)])
-                    for tt in range_constexpr(n_t):
-                        osa = (kb % 2) * 2 + (tt % 2)
-                        osb = (kb % 2) * 2 + (gi % 2)
-                        y_acc[gi][tt] = _emit_16x16_step(
-                            w_list[kb][tt],
-                            h_frags[gi_off],
-                            y_acc[gi][tt],
-                            ws_list[tt // 2][kb // 2],
-                            hs_i32,
-                            w_fp8=w_fp8,
-                            h_fp8=h_fp8,
-                            opsel_w=osa,
-                            opsel_h=osb,
-                        )
+        def _load_c1_h_frag(kb_v: int, gi_v: int):
+            is_tail_v = has_tail64 and (kb_v == n_kb - 1)
+            kb_byte_off_v = kb_v * (64 // h_pack if use_32x32 else 128 // h_pack)
+            if const_expr(not h_fp8):
+                imm_off = fx.Int32(gi_v * 16 * I_h_bytes + kb_byte_off_v)
+                if const_expr(is_tail_v):
+                    return (lane < fx.Int32(32)).select(
+                        _lds_load_v4i32(h_base_lane + imm_off),
+                        fx.full(4, 0, fx.Int32),
+                    )
+                return _lds_load_v4i32(h_base_lane + imm_off)
+            r_h = fx.Int32(gi_v * 16) + lane16
+            c_h0 = fx.Int32(kb_byte_off_v) + kgrp * fx.Int32(16)
+            v0 = _lds_load_v4i32(h_base + r_h * fx.Int32(I_h_bytes) + c_h0)
+            if const_expr(is_tail_v):
+                v1 = fx.full(4, 0, fx.Int32)
+            else:
+                v1 = _lds_load_v4i32(
+                    h_base + r_h * fx.Int32(I_h_bytes) + c_h0 + fx.Int32(64)
+                )
+            return v0.shuffle(v1, list(range(8)))
+
+        if const_expr(gi_batch == 1):
+            steps = [(kb_i, gi_i) for kb_i in range(n_kb) for gi_i in range(4)]
+            h_cur = _load_c1_h_frag(steps[0][0], steps[0][1])
+            for s_i in range_constexpr(len(steps)):
+                kb, gi = steps[s_i]
+                if const_expr(s_i + 1 < len(steps)):
+                    kb_n, gi_n = steps[s_i + 1]
+                    is_tail_n = has_tail64 and (kb_n == n_kb - 1)
+                    n_lds_n = 2 if (h_fp8 and not is_tail_n) else 1
+                    h_nxt = _load_c1_h_frag(kb_n, gi_n)
+                    isa.rocdl.sched_barrier(0)
+                    isa.wait_lgkmcnt(n_lds_n)
+                    isa.rocdl.sched_barrier(0)
+                else:
+                    isa.rocdl.sched_barrier(0)
+                    isa.wait_lgkmcnt(0)
+                    isa.rocdl.sched_barrier(0)
+                hs_i32 = fx.Int32(hs_list[(gi // 2) * sn8_d + (kb // 2)])
+                for tt in range_constexpr(n_t):
+                    osa = (kb % 2) * 2 + (tt % 2)
+                    osb = (kb % 2) * 2 + (gi % 2)
+                    y_acc[gi][tt] = _emit_16x16_step(
+                        w_list[kb][tt],
+                        h_cur,
+                        y_acc[gi][tt],
+                        ws_list[tt // 2][kb // 2],
+                        hs_i32,
+                        w_fp8=w_fp8,
+                        h_fp8=h_fp8,
+                        opsel_w=osa,
+                        opsel_h=osb,
+                    )
+                if const_expr(s_i + 1 < len(steps)):
+                    h_cur = h_nxt
+        else:
+            for kb in range_constexpr(n_kb):
+                for gi_base in range_constexpr(0, 4, gi_batch):
+                    h_frags = [
+                        _load_c1_h_frag(kb, gi_base + gi_off)
+                        for gi_off in range_constexpr(gi_batch)
+                    ]
+                    isa.wait_lgkmcnt(0)
+                    for gi_off in range_constexpr(gi_batch):
+                        gi = gi_base + gi_off
+                        hs_i32 = fx.Int32(hs_list[(gi // 2) * sn8_d + (kb // 2)])
+                        for tt in range_constexpr(n_t):
+                            osa = (kb % 2) * 2 + (tt % 2)
+                            osb = (kb % 2) * 2 + (gi % 2)
+                            y_acc[gi][tt] = _emit_16x16_step(
+                                w_list[kb][tt],
+                                h_frags[gi_off],
+                                y_acc[gi][tt],
+                                ws_list[tt // 2][kb // 2],
+                                hs_i32,
+                                w_fp8=w_fp8,
+                                h_fp8=h_fp8,
+                                opsel_w=osa,
+                                opsel_h=osb,
+                            )
         return y_acc
 
     # Helper to write C1 epilogue into LDS (scalar rw mul + permlane amax + CShuffle write)
@@ -652,15 +782,25 @@ def _emit_mode_c1(
                 y_acc[gi][tt] = fx.Vector.from_elements(elems, fx.Float32)
 
         # 2. Quantize & write CShuffle LDS (+ S8 LDS for fp8)
+        s8_col2 = w_rel * fx.Int32(2) + half_grp * fx.Int32(8)
+        s8_wr_base = s8_lds_slot + lane16 * fx.Int32(32) + s8_col2
         for gi in range_constexpr(4):
             if const_expr(cfg.p_dtype == "fp8"):
+                e8_pair = []
                 for q in range_constexpr(2):
-                    amax_loc = fx.Float32(0.0)
-                    for j in range_constexpr(2):
-                        for v in range_constexpr(4):
-                            amax_loc = amax_loc.maximumf(
-                                fmath.absf(fx.Float32(y_acc[gi][2 * q + j][v]))
-                            )
+                    a0 = fmath.absf(fx.Float32(y_acc[gi][2 * q][0])).maximumf(
+                        fmath.absf(fx.Float32(y_acc[gi][2 * q][1]))
+                    )
+                    a1 = fmath.absf(fx.Float32(y_acc[gi][2 * q][2])).maximumf(
+                        fmath.absf(fx.Float32(y_acc[gi][2 * q][3]))
+                    )
+                    a2 = fmath.absf(fx.Float32(y_acc[gi][2 * q + 1][0])).maximumf(
+                        fmath.absf(fx.Float32(y_acc[gi][2 * q + 1][1]))
+                    )
+                    a3 = fmath.absf(fx.Float32(y_acc[gi][2 * q + 1][2])).maximumf(
+                        fmath.absf(fx.Float32(y_acc[gi][2 * q + 1][3]))
+                    )
+                    amax_loc = a0.maximumf(a1).maximumf(a2.maximumf(a3))
                     am_i = amax_loc.bitcast(fx.Int32)
                     p16_a, p16_b = isa.permlane16_swap_b32(am_i, am_i)
                     am16 = (
@@ -673,12 +813,7 @@ def _emit_mode_c1(
                         p32_b.bitcast(fx.Float32)
                     )
                     e8, qscale = isa.e8m0_from_amax_fp8(amax32)
-                    s8_row = fx.Int32(gi * 16) + lane16
-                    s8_col = w_rel * fx.Int32(2) + fx.Int32(q) + half_grp * fx.Int32(8)
-                    s8_col_all = (kgrp == fx.Int32(0)).select(s8_col, fx.Int32(16))
-                    _lds_store_i8(
-                        s8_lds_slot + s8_row * fx.Int32(32) + s8_col_all, fx.Int8(e8)
-                    )
+                    e8_pair.append(e8)
                     for j in range_constexpr(2):
                         pk4 = isa.pack_fp8x4_f32(
                             [
@@ -691,6 +826,13 @@ def _emit_mode_c1(
                         _lds_store_i32(
                             rel_wr_base + fx.Int32(gi * 16 * relay_pitch + c_off), pk4
                         )
+                if kgrp == fx.Int32(0):
+                    e8_pk16 = (e8_pair[0] & fx.Int32(0xFF)) | (
+                        (e8_pair[1] & fx.Int32(0xFF)) << fx.Int32(8)
+                    )
+                    _lds_store_i16(
+                        s8_wr_base + fx.Int32(gi * 16 * 32), fx.Int16(e8_pk16)
+                    )
             else:
                 for tt in range_constexpr(n_t):
                     b0 = _f32_to_bf16_bits(fx.Float32(y_acc[gi][tt][0]))
@@ -718,19 +860,33 @@ def _emit_mode_c1(
         )
         row_bytes = BD * p_elem_bytes
         base_b = dst_r * fx.Int32(row_bytes) + half_grp * fx.Int32(256 * p_elem_bytes)
-        for m in range_constexpr(4):
+        pairs = [
+            (m_i, s_i)
+            for m_i in range(4)
+            for s_i in range(n_vecs_per_row)
+        ]
+        v4_cur = _lds_load_v4i32(
+            rel_rd_base + fx.Int32(pairs[0][0] * 4 * relay_pitch + pairs[0][1] * 16)
+        )
+        for p_i in range_constexpr(len(pairs)):
+            m, s_idx = pairs[p_i]
+            if const_expr(p_i + 1 < len(pairs)):
+                m_n, s_n = pairs[p_i + 1]
+                v4_nxt = _lds_load_v4i32(
+                    rel_rd_base + fx.Int32(m_n * 4 * relay_pitch + s_n * 16)
+                )
+                isa.wait_lgkmcnt(1)
+            else:
+                isa.wait_lgkmcnt(0)
             r_m = isa.dpp_row_share_b32(dst_r, m)
             b_m = isa.dpp_row_share_b32(base_b, m) + lane16 * fx.Int32(
                 16 * n_vecs_per_row
             )
             valid_r = (r_m >= fx.Int32(0)) & (r_m < m_partial_rows_i32)
-            for s_idx in range_constexpr(n_vecs_per_row):
-                v4 = _lds_load_v4i32(
-                    rel_rd_base + fx.Int32(m * 4 * relay_pitch + s_idx * 16)
-                )
-                isa.wait_lgkmcnt(0)
-                voff = valid_r.select(b_m + fx.Int32(s_idx * 16), fx.Int32(cl.DROP_OFF))
-                isa.buf_store_v4i32(v4, p_rsrc, voff, 0, aux=p_aux)
+            voff = valid_r.select(b_m + fx.Int32(s_idx * 16), fx.Int32(cl.DROP_OFF))
+            isa.buf_store_v4i32(v4_cur, p_rsrc, voff, 0, aux=p_aux)
+            if const_expr(p_i + 1 < len(pairs)):
+                v4_cur = v4_nxt
 
     def _flush_c1_s8(t_flush: fx.Int32, s8_lds_slot: fx.Int32):
         if (
@@ -793,6 +949,12 @@ def _emit_mode_c1(
                 e_idx = isa._uni_i32(fx.Int32(active_exps_ptr[a_idx]))
                 t_start = isa._uni_i32(fx.Int32(exp_offs_ptr[e_idx]))
                 t_end = isa._uni_i32(fx.Int32(exp_offs_ptr[e_idx + fx.Int32(1)]))
+                # Hoist H[t_start] DMA + hss/rw/dst BEFORE _claim_next_active_expert so they overlap atomic claim + barrier
+                has_tiles = t_start < t_end
+                if has_tiles and half_grp == fx.Int32(0):
+                    _load_h_tile_to_lds_and_meta(t_start, off_h_0)
+                t_start_safe = has_tiles.select(t_start, fx.Int32(0))
+                hs_cur, rw_cur, dst_cur = _load_hss_rw_dst(t_start_safe)
                 # Claim next active expert while all 8 waves are in lockstep (before stagger)
                 a_nxt = _claim_next_active_expert(
                     ctrl_slot_va,
@@ -803,16 +965,14 @@ def _emit_mode_c1(
                     off_claim,
                     wave,
                     lane,
+                    static_base_per_xcd=per_xcd_c1,
                 )
                 e_nxt = fx.Int32(-1)
                 if a_nxt >= fx.Int32(0):
                     e_nxt = isa._uni_i32(fx.Int32(active_exps_ptr[a_nxt]))
                 w_nxt, ws_nxt = w_cur, ws_cur
 
-                if t_start < t_end:
-                    if half_grp == fx.Int32(0):
-                        _load_h_tile_to_lds_and_meta(t_start, off_h_0)
-                    hs_cur, rw_cur, dst_cur = _load_hss_rw_dst(t_start)
+                if has_tiles:
                     isa.wait_vmcnt(0)
                     isa.s_barrier()
 
@@ -824,7 +984,7 @@ def _emit_mode_c1(
                     slot_par = fx.Int32(0)
                     s8_idx = fx.Int32(0)
                     dst_prev = dst_cur
-                    while t_m < t_end:
+                    while (t_m + fx.Int32(1)) < t_end:
                         h_cur_slot = (slot_par == fx.Int32(0)).select(off_h_0, off_h_1)
                         h_nxt_slot = (slot_par == fx.Int32(0)).select(off_h_1, off_h_0)
                         s8_cur_slot = (s8_idx == fx.Int32(0)).select(
@@ -848,12 +1008,10 @@ def _emit_mode_c1(
                             _flush_c1_s8(t_m - fx.Int32(2), s8_m2_slot)
 
                         t_nxt = t_m + fx.Int32(1)
-                        has_nxt = t_nxt < t_end
-                        t_load = has_nxt.select(t_nxt, t_m)
                         # Loads-before-stores: issue t_nxt loads BEFORE t_m - 1 P8/P16 stores!
-                        if has_nxt and half_grp == fx.Int32(0):
+                        if half_grp == fx.Int32(0):
                             _load_h_tile_to_lds_and_meta(t_nxt, h_nxt_slot)
-                        hs_nxt, rw_nxt, dst_nxt = _load_hss_rw_dst(t_load)
+                        hs_nxt, rw_nxt, dst_nxt = _load_hss_rw_dst(t_nxt)
 
                         # Issue t_m - 1 P8/P16 stores (from OFF_RELAY written before the barrier!)
                         if t_m > t_start:
@@ -865,15 +1023,36 @@ def _emit_mode_c1(
                         # Drain t_nxt loads (vmcnt(0) because stores and loads can complete OOO)
                         isa.wait_vmcnt(0)
 
-                        # Issue W2[e_nxt] on the final M-tile (zero claim/barrier inside stagger)
-                        if (not has_nxt) and a_nxt >= fx.Int32(0):
-                            w_nxt, ws_nxt = _load_w2_vgpr(e_nxt)
-
                         dst_prev = dst_cur
                         hs_cur, rw_cur, dst_cur = hs_nxt, rw_nxt, dst_nxt
                         t_m = t_nxt
                         slot_par = slot_par ^ fx.Int32(1)
                         s8_idx = (s8_idx + fx.Int32(1)) % fx.Int32(3)
+
+                    # Peeled final M-tile (t_m == t_end - 1): skip dead _load_hss_rw_dst and wait_vmcnt(0) before W2[e_nxt]
+                    h_cur_slot = (slot_par == fx.Int32(0)).select(off_h_0, off_h_1)
+                    s8_cur_slot = (s8_idx == fx.Int32(0)).select(
+                        off_s8_0, (s8_idx == fx.Int32(1)).select(off_s8_1, off_s8_2)
+                    )
+                    s8_m2_idx = (s8_idx + fx.Int32(1)) % fx.Int32(3)
+                    s8_m2_slot = (s8_m2_idx == fx.Int32(0)).select(
+                        off_s8_0,
+                        (s8_m2_idx == fx.Int32(1)).select(off_s8_1, off_s8_2),
+                    )
+                    isa.s_setprio(1)
+                    y_acc = _run_c1_mfma(w_cur, ws_cur, hs_cur, h_cur_slot)
+                    isa.s_setprio(0)
+                    isa.s_barrier()
+                    if t_m >= t_start + fx.Int32(2):
+                        _flush_c1_s8(t_m - fx.Int32(2), s8_m2_slot)
+                    if t_m > t_start:
+                        _issue_c1_p_stores(dst_prev, slot_par ^ fx.Int32(1))
+                    _write_c1_lds(y_acc, rw_cur, s8_cur_slot, slot_par)
+                    if a_nxt >= fx.Int32(0):
+                        w_nxt, ws_nxt = _load_w2_vgpr(e_nxt)
+                    dst_prev = dst_cur
+                    slot_par = slot_par ^ fx.Int32(1)
+                    s8_idx = (s8_idx + fx.Int32(1)) % fx.Int32(3)
 
                     _emit_c1_expert_tail(
                         t_start,
@@ -881,7 +1060,7 @@ def _emit_mode_c1(
                         s8_idx,
                         dst_prev,
                         slot_par ^ fx.Int32(1),
-                        sync_vmcnt=True,
+                        sync_vmcnt=False,
                     )
                 else:
                     if a_nxt >= fx.Int32(0):
@@ -889,6 +1068,7 @@ def _emit_mode_c1(
 
                 a_idx = a_nxt
                 w_cur, ws_cur = w_nxt, ws_nxt
+            isa.wait_vmcnt(0)
     else:
         while a_idx >= fx.Int32(0):
             e_idx = isa._uni_i32(fx.Int32(active_exps_ptr[a_idx]))
@@ -976,6 +1156,7 @@ def _emit_mode_c1(
                 off_claim,
                 wave,
                 lane,
+                static_base_per_xcd=per_xcd_c1,
             )
 
 
@@ -1013,6 +1194,7 @@ def _emit_mode_c2_or_c3(
     g2_mgroup_tab_va: fx.Int64 | int = 0,
     total_g2_tiles_va: fx.Int64 | int = 0,
     bd_win_i32: fx.Int32 | int | None = None,
+    active_wgs_per_xcd: fx.Int32 | int | None = None,
 ) -> None:
     tid = fx.Int32(gpu.thread_id("x"))
     wave = tid.shrui(fx.Int32(6))
@@ -1046,7 +1228,7 @@ def _emit_mode_c2_or_c3(
     bk_h_bytes = bk // h_pack
     bk_w_bytes = bk // w_pack
 
-    p_aux = isa.AUX_SC1_NT if cfg.p_streaming_nt else isa.AUX_SC1
+    p_aux = isa.AUX_SC1_NT if cfg.p_streaming_nt else isa.AUX_NT
     p_elem_bytes = 1 if cfg.p_dtype == "fp8" else 2
     s8_stride_rt = (
         ((bd_rt // fx.Int32(cl.MX_SCALE_GROUP)) + fx.Int32(15))
@@ -1064,10 +1246,19 @@ def _emit_mode_c2_or_c3(
     off_h_0 = off_w_0 + fx.Int32(k_stages_c2 * w_slot_bytes)
 
     relay_pitch = 256 + 16 if cfg.p_dtype == "fp8" else 512 + 16
-    off_relay = lds_base_i32
     k_loop_bytes = (
         0 if h_from_lds else k_stages_c2 * h_slot_bytes
     ) + k_stages_c2 * w_slot_bytes
+    epi_lds_bytes = BM_total * relay_pitch
+    s8_lds_bytes = BM_total * 32 if cfg.p_dtype == "fp8" else 0
+    no_alias_relay_c2 = (
+        (not h_from_lds)
+        and (k_stages_c2 == 3)
+        and (k_loop_bytes + epi_lds_bytes + 256 + s8_lds_bytes <= 159_744)
+    )
+    off_relay = (
+        lds_base_i32 + fx.Int32(k_loop_bytes) if no_alias_relay_c2 else lds_base_i32
+    )
 
     # Global SRDs (bounded <= 0x7FFFF000 so DROP_OFF = 0x7FFFFFF0 is hardware-OOB)
     hq_rsrc = isa.buf_rsrc(hq_va, 0x7FFFF000)
@@ -1116,13 +1307,25 @@ def _emit_mode_c2_or_c3(
                 g_voff_seq = is_tail_oop.select(fx.Int32(cl.DROP_OFF), g_voff_base)
             else:
                 g_voff_seq = g_voff_base
-            isa.buf_dma_lds_16b(lds_dst_w, w2_rsrc, g_voff_seq, 0, aux=isa.AUX_NT)
+            isa.buf_dma_lds_16b(lds_dst_w, w2_rsrc, g_voff_seq, 0, aux=isa.AUX_NONE)
 
         for ch in range_constexpr(half_chunks):
             wave_off = chunk_base + ch * 4096
             _emit_w2_chunk(
                 fx.Int32(wave_off), lds_wb + fx.Int32(w_slot_off) + fx.Int32(wave_off)
             )
+
+    use_h_swz_c2 = (
+        (not h_from_lds)
+        and (not h_fp8)
+        and (not has_tail64)
+        and (bk_h_bytes == 64)
+    )
+    kgrp_h_swz_off_c2 = (
+        (kgrp ^ ((lane16 & fx.Int32(8)) >> fx.Int32(2))) * fx.Int32(16)
+        if use_h_swz_c2
+        else kgrp * fx.Int32(16)
+    )
 
     def _load_h_to_lds_half(
         row0: fx.Int32,
@@ -1143,13 +1346,15 @@ def _emit_mode_c2_or_c3(
                 t_byte = wave_off_v + tid_g * fx.Int32(16)
                 r_loc = t_byte // fx.Int32(bk_h_bytes)
                 c_loc = t_byte % fx.Int32(bk_h_bytes)
+                if const_expr(use_h_swz_c2):
+                    c_loc = c_loc ^ ((r_loc & fx.Int32(8)) << fx.Int32(2))
                 r_abs = row_half_base + r_loc
                 in_b = (t_byte < fx.Int32(half_bytes)) & (r_abs < row_end)
                 g_voff = in_b.select(
                     r_abs * fx.Int32(I_h_bytes) + kb_idx * fx.Int32(bk_h_bytes) + c_loc,
                     fx.Int32(cl.DROP_OFF),
                 )
-                isa.buf_dma_lds_16b(lds_dst_w, hq_rsrc, g_voff, 0, aux=isa.AUX_SC1)
+                isa.buf_dma_lds_16b(lds_dst_w, hq_rsrc, g_voff, 0, aux=isa.AUX_NONE)
 
             for ch in range_constexpr(n_chunks):
                 wave_off = ch * 4096
@@ -1187,7 +1392,7 @@ def _emit_mode_c2_or_c3(
             )
             ws_list.append(
                 isa.buf_load_i32(
-                    w2s_e_rsrc, lane * fx.Int32(4) + soff, 0, aux=isa.AUX_NT
+                    w2s_e_rsrc, lane * fx.Int32(4) + soff, 0, aux=isa.AUX_NONE
                 )
             )
 
@@ -1212,7 +1417,7 @@ def _emit_mode_c2_or_c3(
                 hss_voff = (r_hss < row_end).select(
                     lane * fx.Int32(4) + soff, fx.Int32(cl.DROP_OFF)
                 )
-                hs_list.append(isa.buf_load_i32(hss_rsrc, hss_voff, 0, aux=isa.AUX_SC1))
+                hs_list.append(isa.buf_load_i32(hss_rsrc, hss_voff, 0, aux=isa.AUX_NONE))
         return ws_list, hs_list
 
     def _resolve_dst_row_c2(s_pos: fx.Int32) -> fx.Int32:
@@ -1244,6 +1449,70 @@ def _emit_mode_c2_or_c3(
         gi_batch = (
             1 if (h_fp8 and m_chunks >= 8) else (2 if m_chunks >= 8 else m_chunks)
         )
+        half_bytes_c2 = BM_half * bk_h_bytes
+        use_3stage_c2_tile = (
+            (k_stages_c2 == 3)
+            and (not h_from_lds)
+            and (n_kb >= 4)
+            and (n_kb % 2 == 0)
+            and (half_bytes_c2 % 4096 == 0)
+        )
+        cross_sub_prefetch_c2 = use_3stage_c2_tile and no_alias_relay_c2
+        n_hs_c2 = max(1, BM_half // 32)
+        rw_rsrc = isa.buf_rsrc(sorted_weights_va, 0x7FFFF000)
+        half_row_base = m_half * fx.Int32(BM_half)
+        lds_wb_tile = isa._uni_i32(lds_base_i32 + w_rel * fx.Int32(1024))
+        h_arena_off_tile = k_stages_c2 * w_slot_bytes
+
+        # Hoist tile-invariant rw_vals + initial n_sub_rt=0 slot 0 DMA/scales before N-subtile loop
+        rw_tile_vals = []
+        ws_c0 = fx.Int32(0)
+        ws_c1 = fx.Int32(0)
+        hs_c0 = fx.Int32(0)
+        hs_c1 = fx.Int32(0)
+        if const_expr(cross_sub_prefetch_c2):
+            for gi_rw in range_constexpr(m_chunks):
+                r_rw = row0 + half_row_base + fx.Int32(gi_rw * 16) + lane16
+                rw_voff = (r_rw < row_end).select(
+                    r_rw * fx.Int32(4), fx.Int32(cl.DROP_OFF)
+                )
+                rw_tile_vals.append(
+                    isa.buf_load_i32(
+                        rw_rsrc, rw_voff, 0, aux=isa.AUX_NONE
+                    ).bitcast(fx.Float32)
+                )
+            if n_subtiles_rt > fx.Int32(0):
+                if m_half == fx.Int32(0):
+                    _load_w2_to_lds_half(
+                        w2_e_rsrc, fx.Int32(0), 0, 0, col_off_i32, lds_wb_tile
+                    )
+                    _load_h_to_lds_half(
+                        row0, row_end, fx.Int32(0), h_arena_off_tile, 0, lds_wb_tile
+                    )
+                    ws_i0, hs_i0 = _load_scales_c2(
+                        w2s_e_rsrc, fx.Int32(0), row0, row_end, 0, col_off_i32
+                    )
+                    ws_c0 = ws_i0[0]
+                    ws_c1 = ws_i0[1]
+                    hs_c0 = hs_i0[0]
+                    if const_expr(n_hs_c2 > 1):
+                        hs_c1 = hs_i0[1]
+                else:
+                    _load_w2_to_lds_half(
+                        w2_e_rsrc, fx.Int32(0), 0, 1, col_off_i32, lds_wb_tile
+                    )
+                    _load_h_to_lds_half(
+                        row0, row_end, fx.Int32(0), h_arena_off_tile, 1, lds_wb_tile
+                    )
+                    ws_i0, hs_i0 = _load_scales_c2(
+                        w2s_e_rsrc, fx.Int32(0), row0, row_end, 1, col_off_i32
+                    )
+                    ws_c0 = ws_i0[0]
+                    ws_c1 = ws_i0[1]
+                    hs_c0 = hs_i0[0]
+                    if const_expr(n_hs_c2 > 1):
+                        hs_c1 = hs_i0[1]
+
         n_sub_rt = fx.Int32(0)
         while n_sub_rt < n_subtiles_rt:
             n_col_abs = col_off_i32 + n_sub_rt * fx.Int32(BN_D)
@@ -1258,16 +1527,13 @@ def _emit_mode_c2_or_c3(
                 half_idx: int,
                 n_col_h: fx.Int32 = n_col_abs,
                 y_h=y_rmem,
+                ws0_in: fx.Int32 = ws_c0,
+                ws1_in: fx.Int32 = ws_c1,
+                hs0_in: fx.Int32 = hs_c0,
+                hs1_in: fx.Int32 = hs_c1,
             ):
                 lds_wb_h = isa._uni_i32(lds_base_i32 + w_rel * fx.Int32(1024))
-                half_bytes_c2 = BM_half * bk_h_bytes
-                use_3stage_c2 = (
-                    (k_stages_c2 == 3)
-                    and (not h_from_lds)
-                    and (n_kb >= 4)
-                    and (n_kb % 2 == 0)
-                    and (half_bytes_c2 % 4096 == 0)
-                )
+                use_3stage_c2 = use_3stage_c2_tile
                 h_arena_off = k_stages_c2 * w_slot_bytes
 
                 def _run_c2_mfma_half(
@@ -1277,47 +1543,55 @@ def _emit_mode_c2_or_c3(
                     slot_c: fx.Int32 | int,
                     ws_in,
                     hs_in,
+                    *,
+                    dma_kb: fx.Int32 | None = None,
+                    dma_slot: fx.Int32 | int | None = None,
+                    scale_kb: fx.Int32 | None = None,
+                    use_prio: bool = True,
+                    dma_after: bool = False,
                 ):
                     w_cur_off = fx.Int32(slot_c) * fx.Int32(w_slot_bytes)
                     h_cur_off = fx.Int32(h_arena_off) + fx.Int32(slot_c) * fx.Int32(
                         h_slot_bytes
+                    )
+                    ws_out = None
+                    hs_out = None
+                    w_base_lane = (
+                        lds_base_i32
+                        + w_rel * fx.Int32(n_t * 16 * bk_w_bytes)
+                        + w_cur_off
+                        + lane * fx.Int32(16)
+                    )
+                    h_base_lane_c2 = (
+                        lds_base_i32
+                        + (fx.Int32(half_idx * BM_half) + lane16)
+                        * fx.Int32(bk_h_bytes)
+                        + h_cur_off
+                        + kgrp_h_swz_off_c2
                     )
 
                     def _load_w_q(q_t_val: int):
                         w_q = []
                         for j_t in range_constexpr(2):
                             tt = q_t_val * 2 + j_t
-                            n_tile_base = (
-                                lds_base_i32
-                                + (w_rel * fx.Int32(n_t) + fx.Int32(tt))
-                                * fx.Int32(16 * bk_w_bytes)
-                                + w_cur_off
-                            )
+                            tt_imm = fx.Int32(tt * 16 * bk_w_bytes)
                             if const_expr(not w_fp8):
                                 w_v4 = (
                                     (lane < fx.Int32(32)).select(
-                                        _lds_load_v4i32(
-                                            n_tile_base + lane * fx.Int32(16)
-                                        ),
+                                        _lds_load_v4i32(w_base_lane + tt_imm),
                                         fx.full(4, 0, fx.Int32),
                                     )
                                     if is_tail_c
-                                    else _lds_load_v4i32(
-                                        n_tile_base + lane * fx.Int32(16)
-                                    )
+                                    else _lds_load_v4i32(w_base_lane + tt_imm)
                                 )
                                 w_q.append(w_v4)
                             else:
-                                v0 = _lds_load_v4i32(
-                                    n_tile_base + lane * fx.Int32(16)
-                                )
+                                v0 = _lds_load_v4i32(w_base_lane + tt_imm)
                                 v1 = (
                                     fx.full(4, 0, fx.Int32)
                                     if is_tail_c
                                     else _lds_load_v4i32(
-                                        n_tile_base
-                                        + fx.Int32(1024)
-                                        + lane * fx.Int32(16)
+                                        w_base_lane + tt_imm + fx.Int32(1024)
                                     )
                                 )
                                 w_q.append(v0.shuffle(v1, list(range(8))))
@@ -1327,77 +1601,170 @@ def _emit_mode_c2_or_c3(
                         h_b = []
                         for gi_off in range_constexpr(count):
                             gi = gi_start + gi_off
-                            h_row = fx.Int32(half_idx * BM_half + gi * 16) + lane16
-                            if const_expr(h_from_lds):
-                                h_base_gi = (
-                                    h_lds_off_i32
-                                    + h_row * fx.Int32(I_h_bytes)
-                                    + kb_val * fx.Int32(bk_h_bytes)
-                                )
-                            else:
-                                h_base_gi = (
-                                    lds_base_i32
-                                    + h_row * fx.Int32(bk_h_bytes)
-                                    + h_cur_off
-                                )
-                            if const_expr(not h_fp8):
+                            if const_expr((not h_from_lds) and (not h_fp8)):
+                                gi_imm = fx.Int32(gi * 16 * bk_h_bytes)
                                 h_frag = (
                                     (lane < fx.Int32(32)).select(
-                                        _lds_load_v4i32(
-                                            h_base_gi + kgrp * fx.Int32(16)
-                                        ),
+                                        _lds_load_v4i32(h_base_lane_c2 + gi_imm),
                                         fx.full(4, 0, fx.Int32),
                                     )
                                     if is_tail_c
-                                    else _lds_load_v4i32(
-                                        h_base_gi + kgrp * fx.Int32(16)
-                                    )
+                                    else _lds_load_v4i32(h_base_lane_c2 + gi_imm)
                                 )
                             else:
-                                hv0 = _lds_load_v4i32(h_base_gi + kgrp * fx.Int32(16))
-                                hv1 = (
-                                    fx.full(4, 0, fx.Int32)
-                                    if is_tail_c
-                                    else _lds_load_v4i32(
-                                        h_base_gi
-                                        + kgrp * fx.Int32(16)
-                                        + fx.Int32(64)
+                                h_row = fx.Int32(half_idx * BM_half + gi * 16) + lane16
+                                if const_expr(h_from_lds):
+                                    h_base_gi = (
+                                        h_lds_off_i32
+                                        + h_row * fx.Int32(I_h_bytes)
+                                        + kb_val * fx.Int32(bk_h_bytes)
                                     )
-                                )
-                                h_frag = hv0.shuffle(hv1, list(range(8)))
+                                else:
+                                    h_base_gi = (
+                                        lds_base_i32
+                                        + h_row * fx.Int32(bk_h_bytes)
+                                        + h_cur_off
+                                    )
+                                if const_expr(not h_fp8):
+                                    h_frag = (
+                                        (lane < fx.Int32(32)).select(
+                                            _lds_load_v4i32(
+                                                h_base_gi + kgrp_h_swz_off_c2
+                                            ),
+                                            fx.full(4, 0, fx.Int32),
+                                        )
+                                        if is_tail_c
+                                        else _lds_load_v4i32(
+                                            h_base_gi + kgrp_h_swz_off_c2
+                                        )
+                                    )
+                                else:
+                                    hv0 = _lds_load_v4i32(
+                                        h_base_gi + kgrp * fx.Int32(16)
+                                    )
+                                    hv1 = (
+                                        fx.full(4, 0, fx.Int32)
+                                        if is_tail_c
+                                        else _lds_load_v4i32(
+                                            h_base_gi
+                                            + kgrp * fx.Int32(16)
+                                            + fx.Int32(64)
+                                        )
+                                    )
+                                    h_frag = hv0.shuffle(hv1, list(range(8)))
                             h_b.append(h_frag)
                         return h_b
 
-                    isa.s_setprio(1)
                     if const_expr(gi_batch == m_chunks):
-                        # Load all H chunks + q_t=0 W2 once, then pipeline q_t=1 W2 under q_t=0 MFMAs
-                        h_loc = _load_h_batch(0, m_chunks)
-                        w_q0 = _load_w_q(0)
-                        isa.wait_lgkmcnt(0)
-                        w_q1 = _load_w_q(1)
-                        for gi in range_constexpr(m_chunks):
-                            hs_i32 = hs_in[gi // 2] if BM_half >= 32 else hs_in[0]
-                            opsel_h_val = (
-                                kb_par_c * 2 + (gi % 2)
-                                if BM_half >= 32
-                                else kb_par_c * 2 + half_idx
-                            )
-                            for j_t in range_constexpr(2):
-                                idx_y = gi * n_t + j_t
-                                y_h[idx_y].store(
-                                    _emit_16x16_step(
-                                        w_q0[j_t],
-                                        h_loc[gi],
-                                        y_h[idx_y].load(),
-                                        ws_in[0],
-                                        hs_i32,
-                                        w_fp8=w_fp8,
-                                        h_fp8=h_fp8,
-                                        opsel_w=kb_par_c * 2 + (j_t % 2),
-                                        opsel_h=opsel_h_val,
+                        if const_expr(
+                            (not h_fp8)
+                            and (not w_fp8)
+                            and (not is_tail_c)
+                            and m_chunks >= 2
+                        ):
+                            # 4+4 wave-specialized ping-pong:
+                            # dma_after=True  (half_idx==0): prio=1 MFMAs first, then prio=0 DMA/scales
+                            # dma_after=False (half_idx==1): h[0]+w_q0 + prio=0 DMA/scales first, then prio=1 MFMAs
+                            h_loc = [None] * m_chunks
+                            if const_expr(dma_after and use_prio):
+                                isa.s_setprio(1)
+                                isa.rocdl.sched_barrier(0)
+                            h_loc[0] = _load_h_batch(0, 1)[0]
+                            w_q0 = _load_w_q(0)
+                            if const_expr(not dma_after):
+                                if const_expr(dma_kb is not None):
+                                    _issue_slot_dma(dma_kb, dma_slot)
+                                if const_expr(scale_kb is not None):
+                                    ws_out, hs_out = _load_scales_c2(
+                                        w2s_e_rsrc,
+                                        scale_kb,
+                                        row0,
+                                        row_end,
+                                        half_idx,
+                                        n_col_h,
                                     )
+                                if const_expr(use_prio):
+                                    isa.s_setprio(1)
+                                    isa.rocdl.sched_barrier(0)
+                            h_loc[1] = _load_h_batch(1, 1)[0]
+                            isa.rocdl.sched_barrier(0)
+                            isa.wait_lgkmcnt(1)
+                            isa.rocdl.sched_barrier(0)
+                            for gi in range_constexpr(m_chunks):
+                                if const_expr(gi + 2 < m_chunks):
+                                    h_loc[gi + 2] = _load_h_batch(gi + 2, 1)[0]
+                                elif const_expr(gi + 2 == m_chunks):
+                                    w_q1 = _load_w_q(1)
+                                hs_i32 = hs_in[gi // 2] if BM_half >= 32 else hs_in[0]
+                                opsel_h_val = (
+                                    kb_par_c * 2 + (gi % 2)
+                                    if BM_half >= 32
+                                    else kb_par_c * 2 + half_idx
                                 )
-                        isa.wait_lgkmcnt(0)
+                                for j_t in range_constexpr(2):
+                                    idx_y = gi * n_t + j_t
+                                    y_h[idx_y].store(
+                                        _emit_16x16_step(
+                                            w_q0[j_t],
+                                            h_loc[gi],
+                                            y_h[idx_y].load(),
+                                            ws_in[0],
+                                            hs_i32,
+                                            w_fp8=w_fp8,
+                                            h_fp8=h_fp8,
+                                            opsel_w=kb_par_c * 2 + (j_t % 2),
+                                            opsel_h=opsel_h_val,
+                                        )
+                                    )
+                                if const_expr(gi + 2 < m_chunks):
+                                    isa.rocdl.sched_mfma(1)
+                                    isa.rocdl.sched_dsrd(1)
+                                    isa.rocdl.sched_mfma(1)
+                                    isa.rocdl.sched_barrier(0)
+                                    isa.wait_lgkmcnt(1)
+                                    isa.rocdl.sched_barrier(0)
+                                elif const_expr(gi + 2 == m_chunks):
+                                    isa.rocdl.sched_mfma(1)
+                                    isa.rocdl.sched_dsrd(2)
+                                    isa.rocdl.sched_mfma(1)
+                                    isa.rocdl.sched_barrier(0)
+                                    isa.wait_lgkmcnt(2)
+                                    isa.rocdl.sched_barrier(0)
+                                else:
+                                    isa.rocdl.sched_barrier(0)
+                                    isa.wait_lgkmcnt(0)
+                                    isa.rocdl.sched_barrier(0)
+                        else:
+                            if const_expr(use_prio):
+                                isa.s_setprio(1)
+                            # Load all H chunks + q_t=0 W2 once, then pipeline q_t=1 W2 under q_t=0 MFMAs
+                            h_loc = _load_h_batch(0, m_chunks)
+                            w_q0 = _load_w_q(0)
+                            isa.wait_lgkmcnt(0)
+                            w_q1 = _load_w_q(1)
+                            for gi in range_constexpr(m_chunks):
+                                hs_i32 = hs_in[gi // 2] if BM_half >= 32 else hs_in[0]
+                                opsel_h_val = (
+                                    kb_par_c * 2 + (gi % 2)
+                                    if BM_half >= 32
+                                    else kb_par_c * 2 + half_idx
+                                )
+                                for j_t in range_constexpr(2):
+                                    idx_y = gi * n_t + j_t
+                                    y_h[idx_y].store(
+                                        _emit_16x16_step(
+                                            w_q0[j_t],
+                                            h_loc[gi],
+                                            y_h[idx_y].load(),
+                                            ws_in[0],
+                                            hs_i32,
+                                            w_fp8=w_fp8,
+                                            h_fp8=h_fp8,
+                                            opsel_w=kb_par_c * 2 + (j_t % 2),
+                                            opsel_h=opsel_h_val,
+                                        )
+                                    )
+                            isa.wait_lgkmcnt(0)
                         for gi in range_constexpr(m_chunks):
                             hs_i32 = hs_in[gi // 2] if BM_half >= 32 else hs_in[0]
                             opsel_h_val = (
@@ -1421,12 +1788,44 @@ def _emit_mode_c2_or_c3(
                                         opsel_h=opsel_h_val,
                                     )
                                 )
+                        if const_expr(use_prio):
+                            isa.rocdl.sched_barrier(0)
+                            isa.s_setprio(0)
+                        if const_expr(
+                            dma_after
+                            and (not h_fp8)
+                            and (not w_fp8)
+                            and (not is_tail_c)
+                            and m_chunks >= 2
+                        ):
+                            if const_expr(dma_kb is not None):
+                                _issue_slot_dma(dma_kb, dma_slot)
+                            if const_expr(scale_kb is not None):
+                                ws_out, hs_out = _load_scales_c2(
+                                    w2s_e_rsrc,
+                                    scale_kb,
+                                    row0,
+                                    row_end,
+                                    half_idx,
+                                    n_col_h,
+                                )
                     else:
+                        if const_expr(use_prio):
+                            isa.s_setprio(1)
                         for q_t in range_constexpr(2):
                             w_loc = _load_w_q(q_t)
-                            for gi_base in range_constexpr(0, m_chunks, gi_batch):
-                                h_loc = _load_h_batch(gi_base, gi_batch)
-                                isa.wait_lgkmcnt(0)
+                            gi_bases = list(range(0, m_chunks, gi_batch))
+                            h_cur = _load_h_batch(gi_bases[0], gi_batch)
+                            n_lds_h = gi_batch * (
+                                2 if (h_fp8 and not is_tail_c) else 1
+                            )
+                            for b_i in range_constexpr(len(gi_bases)):
+                                gi_base = gi_bases[b_i]
+                                if const_expr(b_i + 1 < len(gi_bases)):
+                                    h_nxt = _load_h_batch(gi_bases[b_i + 1], gi_batch)
+                                    isa.wait_lgkmcnt(n_lds_h)
+                                else:
+                                    isa.wait_lgkmcnt(0)
                                 for gi_off in range_constexpr(gi_batch):
                                     gi = gi_base + gi_off
                                     hs_i32 = (
@@ -1443,7 +1842,7 @@ def _emit_mode_c2_or_c3(
                                         y_h[idx_y].store(
                                             _emit_16x16_step(
                                                 w_loc[j_t],
-                                                h_loc[gi_off],
+                                                h_cur[gi_off],
                                                 y_h[idx_y].load(),
                                                 ws_in[tt // 2],
                                                 hs_i32,
@@ -1453,8 +1852,11 @@ def _emit_mode_c2_or_c3(
                                                 opsel_h=opsel_h_val,
                                             )
                                         )
-                    isa.s_setprio(0)
-                    isa.wait_lgkmcnt(0)
+                                if const_expr(b_i + 1 < len(gi_bases)):
+                                    h_cur = h_nxt
+                        if const_expr(use_prio):
+                            isa.s_setprio(0)
+                    return ws_out, hs_out
 
                 def _issue_slot_dma(kb_v: fx.Int32, slot_v: fx.Int32 | int):
                     w_off = fx.Int32(slot_v) * fx.Int32(w_slot_bytes)
@@ -1478,10 +1880,13 @@ def _emit_mode_c2_or_c3(
                     vmcnt_keep_dma = n_w2_vmem + n_h_vmem_min
                     vmcnt_keep_dma_s = n_w2_vmem + n_h_vmem_min + n_s_vmem_c2
 
-                    _issue_slot_dma(fx.Int32(0), 0)
-                    ws_cur_h, hs_cur_h = _load_scales_c2(
-                        w2s_e_rsrc, fx.Int32(0), row0, row_end, half_idx, n_col_h
-                    )
+                    ws_cur_h = [ws0_in, ws1_in]
+                    hs_cur_h = [hs0_in, hs1_in] if const_expr(n_hs_c2 > 1) else [hs0_in]
+                    if const_expr(not cross_sub_prefetch_c2):
+                        _issue_slot_dma(fx.Int32(0), 0)
+                        ws_cur_h, hs_cur_h = _load_scales_c2(
+                            w2s_e_rsrc, fx.Int32(0), row0, row_end, half_idx, n_col_h
+                        )
                     _issue_slot_dma(fx.Int32(1), 1)
                     isa.wait_vmcnt_barrier(vmcnt_keep_dma)
 
@@ -1491,31 +1896,29 @@ def _emit_mode_c2_or_c3(
                         slot_1 = _next_slot3_c2(slot_0)
                         slot_2 = _next_slot3_c2(slot_1)
 
-                        # kb_par_c == 0: prefetch kb_rt + 2 -> slot_2 + scales
-                        _issue_slot_dma(kb_rt + fx.Int32(2), slot_2)
-                        ws_nxt_h, hs_nxt_h = _load_scales_c2(
-                            w2s_e_rsrc,
-                            kb_rt + fx.Int32(2),
-                            row0,
-                            row_end,
-                            half_idx,
-                            n_col_h,
-                        )
-                        if const_expr(half_idx == 0):
-                            _run_c2_mfma_half(
-                                kb_rt, 0, False, slot_0, ws_cur_h, hs_cur_h
+                        # kb_par_c == 0: 4+4 wave-specialized ping-pong (half_idx==0 MFMAs first, half_idx==1 DMA/scales first)
+                        if const_expr(
+                            (gi_batch == m_chunks)
+                            and (not h_fp8)
+                            and (not w_fp8)
+                            and (m_chunks >= 2)
+                        ):
+                            ws_nxt_h, hs_nxt_h = _run_c2_mfma_half(
+                                kb_rt,
+                                0,
+                                False,
+                                slot_0,
+                                ws_cur_h,
+                                hs_cur_h,
+                                dma_kb=kb_rt + fx.Int32(2),
+                                dma_slot=slot_2,
+                                scale_kb=kb_rt + fx.Int32(2),
+                                use_prio=True,
+                                dma_after=(half_idx == 0),
                             )
-                            isa.s_barrier()
-                        else:
-                            isa.s_barrier()
-                            _run_c2_mfma_half(
-                                kb_rt, 0, False, slot_0, ws_cur_h, hs_cur_h
-                            )
-                        isa.wait_vmcnt_barrier(vmcnt_keep_dma_s)
+                            isa.wait_vmcnt_barrier(vmcnt_keep_dma_s)
 
-                        # kb_par_c == 1: prefetch kb_rt + 3 -> slot_0 (no scales load)
-                        _issue_slot_dma(kb_rt + fx.Int32(3), slot_0)
-                        if const_expr(half_idx == 0):
+                            # kb_par_c == 1: 4+4 wave-specialized ping-pong
                             _run_c2_mfma_half(
                                 kb_rt + fx.Int32(1),
                                 1,
@@ -1523,10 +1926,32 @@ def _emit_mode_c2_or_c3(
                                 slot_1,
                                 ws_cur_h,
                                 hs_cur_h,
+                                dma_kb=kb_rt + fx.Int32(3),
+                                dma_slot=slot_0,
+                                use_prio=True,
+                                dma_after=(half_idx == 0),
                             )
-                            isa.s_barrier()
                         else:
-                            isa.s_barrier()
+                            _issue_slot_dma(kb_rt + fx.Int32(2), slot_2)
+                            ws_nxt_h, hs_nxt_h = _load_scales_c2(
+                                w2s_e_rsrc,
+                                kb_rt + fx.Int32(2),
+                                row0,
+                                row_end,
+                                half_idx,
+                                n_col_h,
+                            )
+                            _run_c2_mfma_half(
+                                kb_rt,
+                                0,
+                                False,
+                                slot_0,
+                                ws_cur_h,
+                                hs_cur_h,
+                                use_prio=False,
+                            )
+                            isa.wait_vmcnt_barrier(vmcnt_keep_dma_s)
+                            _issue_slot_dma(kb_rt + fx.Int32(3), slot_0)
                             _run_c2_mfma_half(
                                 kb_rt + fx.Int32(1),
                                 1,
@@ -1534,6 +1959,7 @@ def _emit_mode_c2_or_c3(
                                 slot_1,
                                 ws_cur_h,
                                 hs_cur_h,
+                                use_prio=False,
                             )
                         ws_cur_h, hs_cur_h = ws_nxt_h, hs_nxt_h
                         isa.wait_vmcnt_barrier(vmcnt_keep_dma)
@@ -1543,38 +1969,27 @@ def _emit_mode_c2_or_c3(
 
                     # Tail: n_kb - 2 and n_kb - 1
                     slot_1 = _next_slot3_c2(slot_0)
-                    if const_expr(half_idx == 0):
-                        _run_c2_mfma_half(
-                            fx.Int32(n_kb - 2), 0, False, slot_0, ws_cur_h, hs_cur_h
-                        )
-                        isa.s_barrier()
-                    else:
-                        isa.s_barrier()
-                        _run_c2_mfma_half(
-                            fx.Int32(n_kb - 2), 0, False, slot_0, ws_cur_h, hs_cur_h
-                        )
+                    _run_c2_mfma_half(
+                        fx.Int32(n_kb - 2),
+                        0,
+                        False,
+                        slot_0,
+                        ws_cur_h,
+                        hs_cur_h,
+                        use_prio=False,
+                    )
                     isa.wait_vmcnt_barrier(0)
-                    if const_expr(half_idx == 0):
-                        _run_c2_mfma_half(
-                            fx.Int32(n_kb - 1),
-                            1,
-                            has_tail64,
-                            slot_1,
-                            ws_cur_h,
-                            hs_cur_h,
-                        )
+                    _run_c2_mfma_half(
+                        fx.Int32(n_kb - 1),
+                        1,
+                        has_tail64,
+                        slot_1,
+                        ws_cur_h,
+                        hs_cur_h,
+                        use_prio=False,
+                    )
+                    if const_expr(not cross_sub_prefetch_c2):
                         isa.s_barrier()
-                    else:
-                        isa.s_barrier()
-                        _run_c2_mfma_half(
-                            fx.Int32(n_kb - 1),
-                            1,
-                            has_tail64,
-                            slot_1,
-                            ws_cur_h,
-                            hs_cur_h,
-                        )
-                    isa.wait_vmcnt_barrier(0)
                 else:
                     _issue_slot_dma(fx.Int32(0), 0)
                     ws_cur_h, hs_cur_h = _load_scales_c2(
@@ -1646,37 +2061,45 @@ def _emit_mode_c2_or_c3(
             else:
                 _emit_kb_loop_for_half(1)
 
-            # Epilogue for this N-subtile (all 8 waves synchronous; LDS relay aliases K-loop!)
-            half_row_base = m_half * fx.Int32(BM_half)
-            off_s8_half = lds_base_i32 + fx.Int32(
-                max(k_loop_bytes, BM_total * relay_pitch) + 64
+            # Epilogue for this N-subtile (all 8 waves synchronous; non-aliasing relay when it fits)
+            off_s8_half = (
+                off_relay + fx.Int32(epi_lds_bytes + 64)
+                if no_alias_relay_c2
+                else lds_base_i32 + fx.Int32(max(k_loop_bytes, BM_total * relay_pitch) + 64)
             )
             p_num_rec = fx.Int64(m_partial_rows_i32) * fx.Int64(
                 bd_rt * fx.Int32(p_elem_bytes)
             )
             s8_num_rec = fx.Int64(m_partial_rows_i32) * fx.Int64(s8_stride_rt)
-            rw_ptr = fx.inttoptr(
-                fx.PointerType.get(T.f32, fx.AddressSpace.Global, 4), sorted_weights_va
-            )
             p_rsrc = isa.buf_rsrc(p_out_va, p_num_rec)
             s8_rsrc = (
                 isa.buf_rsrc(s8_out_va, s8_num_rec) if cfg.p_dtype == "fp8" else p_rsrc
             )
             row_bytes = bd_rt * fx.Int32(p_elem_bytes)
             n_vecs_per_row = 1 if cfg.p_dtype == "fp8" else 2
+            if const_expr(cross_sub_prefetch_c2):
+                rw_vals = rw_tile_vals
+            else:
+                rw_vals = []
+                for gi in range_constexpr(m_chunks):
+                    r_rw = row0 + half_row_base + fx.Int32(gi * 16) + lane16
+                    rw_voff = (r_rw < row_end).select(
+                        r_rw * fx.Int32(4), fx.Int32(cl.DROP_OFF)
+                    )
+                    rw_vals.append(
+                        isa.buf_load_i32(rw_rsrc, rw_voff, 0, aux=isa.AUX_NONE).bitcast(
+                            fx.Float32
+                        )
+                    )
             for gi in range_constexpr(m_chunks):
-                r_rw = row0 + half_row_base + fx.Int32(gi * 16) + lane16
-                rw_gi = fx.Float32(0.0)
-                if r_rw < row_end:
-                    rw_gi = fx.Float32(rw_ptr[r_rw])
+                rw_gi = rw_vals[gi]
                 y_gi = []
+                rw_v4 = fx.Vector.from_elements(
+                    [rw_gi, rw_gi, rw_gi, rw_gi], fx.Float32
+                )
                 for tt in range_constexpr(n_t):
                     yv = y_rmem[gi * n_t + tt].load()
-                    elems = [
-                        isa.v_mul_f32_scalar(fx.Float32(yv[v]), rw_gi)
-                        for v in range_constexpr(4)
-                    ]
-                    y_gi.append(fx.Vector.from_elements(elems, fx.Float32))
+                    y_gi.append(yv * rw_v4)
 
                 # Write CShuffle to off_relay + (half_row_base + gi*16 + lane16) * relay_pitch
                 wr_base = (
@@ -1687,13 +2110,21 @@ def _emit_mode_c2_or_c3(
                     + kgrp * fx.Int32(4 * p_elem_bytes)
                 )
                 if const_expr(cfg.p_dtype == "fp8"):
+                    e8_pair_c2 = []
                     for q in range_constexpr(2):
-                        amax_loc = fx.Float32(0.0)
-                        for j in range_constexpr(2):
-                            for v in range_constexpr(4):
-                                amax_loc = amax_loc.maximumf(
-                                    fmath.absf(fx.Float32(y_gi[2 * q + j][v]))
-                                )
+                        a0 = fmath.absf(fx.Float32(y_gi[2 * q][0])).maximumf(
+                            fmath.absf(fx.Float32(y_gi[2 * q][1]))
+                        )
+                        a1 = fmath.absf(fx.Float32(y_gi[2 * q][2])).maximumf(
+                            fmath.absf(fx.Float32(y_gi[2 * q][3]))
+                        )
+                        a2 = fmath.absf(fx.Float32(y_gi[2 * q + 1][0])).maximumf(
+                            fmath.absf(fx.Float32(y_gi[2 * q + 1][1]))
+                        )
+                        a3 = fmath.absf(fx.Float32(y_gi[2 * q + 1][2])).maximumf(
+                            fmath.absf(fx.Float32(y_gi[2 * q + 1][3]))
+                        )
+                        amax_loc = a0.maximumf(a1).maximumf(a2.maximumf(a3))
                         am_i = amax_loc.bitcast(fx.Int32)
                         p16_a, p16_b = isa.permlane16_swap_b32(am_i, am_i)
                         am16 = (
@@ -1706,16 +2137,7 @@ def _emit_mode_c2_or_c3(
                             p32_b.bitcast(fx.Float32)
                         )
                         e8, qscale = isa.e8m0_from_amax_fp8(amax32)
-                        s8_r = half_row_base + fx.Int32(gi * 16) + lane16
-                        s8_c = (
-                            (n_sub_rt & fx.Int32(1)) * fx.Int32(8)
-                            + w_rel * fx.Int32(2)
-                            + fx.Int32(q)
-                        )
-                        s8_c_all = (kgrp == fx.Int32(0)).select(s8_c, fx.Int32(16))
-                        _lds_store_i8(
-                            off_s8_half + s8_r * fx.Int32(32) + s8_c_all, fx.Int8(e8)
-                        )
+                        e8_pair_c2.append(e8)
                         for j in range_constexpr(2):
                             pk4 = isa.pack_fp8x4_f32(
                                 [
@@ -1725,6 +2147,19 @@ def _emit_mode_c2_or_c3(
                                 qscale,
                             )
                             _lds_store_i32(wr_base + fx.Int32((2 * q + j) * 16), pk4)
+                    if kgrp == fx.Int32(0):
+                        s8_r = half_row_base + fx.Int32(gi * 16) + lane16
+                        s8_c0 = (
+                            (n_sub_rt & fx.Int32(1)) * fx.Int32(8)
+                            + w_rel * fx.Int32(2)
+                        )
+                        e8_pk16_c2 = (e8_pair_c2[0] & fx.Int32(0xFF)) | (
+                            (e8_pair_c2[1] & fx.Int32(0xFF)) << fx.Int32(8)
+                        )
+                        _lds_store_i16(
+                            off_s8_half + s8_r * fx.Int32(32) + s8_c0,
+                            fx.Int16(e8_pk16_c2),
+                        )
                 else:
                     for tt in range_constexpr(n_t):
                         b0 = _f32_to_bf16_bits(fx.Float32(y_gi[tt][0]))
@@ -1738,6 +2173,41 @@ def _emit_mode_c2_or_c3(
 
             isa.wait_lgkmcnt(0)
             isa.s_barrier()
+
+            # Cross-N-subtile prologue prefetch: issue next subtile's slot 0 DMA + scales BEFORE P stores
+            if const_expr(cross_sub_prefetch_c2):
+                if n_sub_rt + fx.Int32(1) < n_subtiles_rt:
+                    n_col_nxt_sub = col_off_i32 + (n_sub_rt + fx.Int32(1)) * fx.Int32(BN_D)
+                    if m_half == fx.Int32(0):
+                        _load_w2_to_lds_half(
+                            w2_e_rsrc, fx.Int32(0), 0, 0, n_col_nxt_sub, lds_wb_tile
+                        )
+                        _load_h_to_lds_half(
+                            row0, row_end, fx.Int32(0), h_arena_off_tile, 0, lds_wb_tile
+                        )
+                        ws_ns, hs_ns = _load_scales_c2(
+                            w2s_e_rsrc, fx.Int32(0), row0, row_end, 0, n_col_nxt_sub
+                        )
+                        ws_c0 = ws_ns[0]
+                        ws_c1 = ws_ns[1]
+                        hs_c0 = hs_ns[0]
+                        if const_expr(n_hs_c2 > 1):
+                            hs_c1 = hs_ns[1]
+                    else:
+                        _load_w2_to_lds_half(
+                            w2_e_rsrc, fx.Int32(0), 0, 1, n_col_nxt_sub, lds_wb_tile
+                        )
+                        _load_h_to_lds_half(
+                            row0, row_end, fx.Int32(0), h_arena_off_tile, 1, lds_wb_tile
+                        )
+                        ws_ns, hs_ns = _load_scales_c2(
+                            w2s_e_rsrc, fx.Int32(0), row0, row_end, 1, n_col_nxt_sub
+                        )
+                        ws_c0 = ws_ns[0]
+                        ws_c1 = ws_ns[1]
+                        hs_c0 = hs_ns[0]
+                        if const_expr(n_hs_c2 > 1):
+                            hs_c1 = hs_ns[1]
 
             # Read CShuffle & store via DPP row_share:0..m_quads_per_wave-1
             n_row_quads = max(1, rows_per_wave // 16)
@@ -1755,12 +2225,8 @@ def _emit_mode_c2_or_c3(
                 base_b = dst_r * fx.Int32(row_bytes) + n_sub_rt * fx.Int32(
                     BN_D * p_elem_bytes
                 )
+                v4_c2 = []
                 for m in range_constexpr(m_quads_per_wave):
-                    r_m = isa.dpp_row_share_b32(dst_r, m)
-                    b_m = isa.dpp_row_share_b32(base_b, m) + lane16 * fx.Int32(
-                        16 * n_vecs_per_row
-                    )
-                    valid_r = (r_m >= fx.Int32(0)) & (r_m < m_partial_rows_i32)
                     lds_r = (
                         half_row_base
                         + w_rel * fx.Int32(rows_per_wave)
@@ -1768,25 +2234,35 @@ def _emit_mode_c2_or_c3(
                         + kgrp
                     )
                     for s_idx in range_constexpr(n_vecs_per_row):
-                        v4 = _lds_load_v4i32(
-                            off_relay
-                            + lds_r * fx.Int32(relay_pitch)
-                            + lane16 * fx.Int32(16 * n_vecs_per_row)
-                            + fx.Int32(s_idx * 16)
+                        v4_c2.append(
+                            _lds_load_v4i32(
+                                off_relay
+                                + lds_r * fx.Int32(relay_pitch)
+                                + lane16 * fx.Int32(16 * n_vecs_per_row)
+                                + fx.Int32(s_idx * 16)
+                            )
                         )
-                        isa.wait_lgkmcnt(0)
+                tot_c2 = m_quads_per_wave * n_vecs_per_row
+                for m in range_constexpr(m_quads_per_wave):
+                    r_m = isa.dpp_row_share_b32(dst_r, m)
+                    b_m = isa.dpp_row_share_b32(base_b, m) + lane16 * fx.Int32(
+                        16 * n_vecs_per_row
+                    )
+                    valid_r = (r_m >= fx.Int32(0)) & (r_m < m_partial_rows_i32)
+                    for s_idx in range_constexpr(n_vecs_per_row):
+                        idx_c2 = m * n_vecs_per_row + s_idx
+                        isa.wait_lgkmcnt(tot_c2 - 1 - idx_c2)
                         voff = valid_r.select(
                             b_m + fx.Int32(s_idx * 16), fx.Int32(cl.DROP_OFF)
                         )
-                        isa.buf_store_v4i32(v4, p_rsrc, voff, 0, aux=p_aux)
+                        isa.buf_store_v4i32(v4_c2[idx_c2], p_rsrc, voff, 0, aux=p_aux)
 
             # Flush S8 in 16B chunks (every 2 N-subtiles = 16 B, or final subtile)
+            # off_s8_half was already synchronized by the CShuffle barrier above.
             if const_expr(cfg.p_dtype == "fp8") and (
                 ((n_sub_rt & fx.Int32(1)) == fx.Int32(1))
                 | (n_sub_rt == (n_subtiles_rt - fx.Int32(1)))
             ):
-                isa.wait_lgkmcnt(0)
-                isa.s_barrier()
                 s8_rows_per_wave = max(1, BM_total // 8)
                 if wave * fx.Int32(s8_rows_per_wave) + lane < fx.Int32(
                     BM_total
@@ -1808,7 +2284,10 @@ def _emit_mode_c2_or_c3(
                     )
                     isa.buf_store_v4i32(s8_v4, s8_rsrc, s8_voff, 0, aux=p_aux)
 
-            isa.wait_vmcnt_barrier(0)
+            if const_expr(not cross_sub_prefetch_c2):
+                isa.s_barrier()
+            elif n_sub_rt + fx.Int32(1) >= n_subtiles_rt:
+                isa.s_barrier()
             n_sub_rt = n_sub_rt + fx.Int32(1)
 
     exp_offs_ptr = fx.inttoptr(
@@ -1835,23 +2314,45 @@ def _emit_mode_c2_or_c3(
                 _process_tile_c2(e_idx_fb, r0_s_fb, r0_s_fb + fx.Int32(BM_total))
         return
 
-    xcd = isa.hw_xcc_id()
-    off_claim = off_h_0 + fx.Int32(0 if h_from_lds else k_stages_c2 * h_slot_bytes)
+    if const_expr(active_wgs_per_xcd is None):
+        grid_x_c2 = fx.Int32(gpu.grid_dim.x)
+        use_static_first_c2 = (grid_x_c2 & fx.Int32(7)) == fx.Int32(0)
+        per_xcd_c2 = use_static_first_c2.select(
+            grid_x_c2.shrui(fx.Int32(3)), fx.Int32(0)
+        )
+        xcd = use_static_first_c2.select(
+            fx.Int32(gpu.block_id("x")) & fx.Int32(7), isa.hw_xcc_id()
+        )
+    else:
+        use_static_first_c2 = fx.Boolean(True)
+        per_xcd_c2 = fx.Int32(active_wgs_per_xcd)
+        xcd = fx.Int32(gpu.block_id("x")) & fx.Int32(7)
+    off_claim = (
+        off_relay + fx.Int32(epi_lds_bytes)
+        if no_alias_relay_c2
+        else off_h_0 + fx.Int32(0 if h_from_lds else k_stages_c2 * h_slot_bytes)
+    )
     if const_expr(use_g2_mgroup_tab):
         tot_g2_ptr = fx.inttoptr(
             fx.PointerType.get(T.i32, fx.AddressSpace.Global, 4), total_g2_tiles_va
         )
         total_g2_tiles_i32 = isa._uni_i32(fx.Int32(tot_g2_ptr[fx.Int32(0)]))
-        g2_idx = _claim_next_active_expert(
-            ctrl_slot_va,
-            cl.CTRL_GEMM2_XCD_CUR_BASE
-            + (win_idx_i32 & fx.Int32(cl.CTRL_MAX_WINS - 1)) * 256,
-            total_g2_tiles_i32,
-            xcd,
-            off_claim,
-            wave,
-            lane,
-        )
+        g2_idx = fx.Int32(-1)
+        if use_static_first_c2:
+            g2_idx = _claim_first_active_expert(
+                total_g2_tiles_i32, active_wgs_per_xcd=active_wgs_per_xcd
+            )
+        else:
+            g2_idx = _claim_next_active_expert(
+                ctrl_slot_va,
+                cl.CTRL_GEMM2_XCD_CUR_BASE
+                + (win_idx_i32 & fx.Int32(cl.CTRL_MAX_WINS - 1)) * 256,
+                total_g2_tiles_i32,
+                xcd,
+                off_claim,
+                wave,
+                lane,
+            )
         while g2_idx >= fx.Int32(0):
             g2_mg_base = fx.Int64(g2_mgroup_tab_va) + fx.Int64(g2_idx) * fx.Int64(16)
             e_idx = isa._uni_i32(isa.agent_ld_u32(g2_mg_base))
@@ -1867,37 +2368,41 @@ def _emit_mode_c2_or_c3(
                 off_claim,
                 wave,
                 lane,
+                static_base_per_xcd=per_xcd_c2,
             )
         return
 
-    a_idx = _claim_next_active_expert(
-        ctrl_slot_va,
-        cl.CTRL_GEMM2_XCD_CUR_BASE
-        + (win_idx_i32 & fx.Int32(cl.CTRL_MAX_WINS - 1)) * 256,
-        num_active_exps_i32,
-        xcd,
-        off_claim,
-        wave,
-        lane,
-    )
-    while a_idx >= fx.Int32(0):
-        e_idx = isa._uni_i32(fx.Int32(active_exps_ptr[a_idx]))
-        t_start = isa._uni_i32(fx.Int32(exp_offs_ptr[e_idx]))
-        t_end = isa._uni_i32(fx.Int32(exp_offs_ptr[e_idx + fx.Int32(1)]))
-        t_m = t_start
-        while t_m < t_end:
-            r0_m = t_m * fx.Int32(BM_total)
-            _process_tile_c2(e_idx, r0_m, r0_m + fx.Int32(BM_total))
-            t_m = t_m + fx.Int32(1)
-        a_idx = _claim_next_active_expert(
+    total_m_tiles = isa._uni_i32(fx.Int32(exp_offs_ptr[fx.Int32(cfg.num_experts_loc)]))
+    t_m = fx.Int32(-1)
+    if use_static_first_c2:
+        t_m = _claim_first_active_expert(
+            total_m_tiles, active_wgs_per_xcd=active_wgs_per_xcd
+        )
+    else:
+        t_m = _claim_next_active_expert(
             ctrl_slot_va,
             cl.CTRL_GEMM2_XCD_CUR_BASE
             + (win_idx_i32 & fx.Int32(cl.CTRL_MAX_WINS - 1)) * 256,
-            num_active_exps_i32,
+            total_m_tiles,
             xcd,
             off_claim,
             wave,
             lane,
+        )
+    while t_m >= fx.Int32(0):
+        e_idx = _find_expert_for_tile(exp_offs_ptr, cfg.num_experts_loc, t_m)
+        r0_m = t_m * fx.Int32(BM_total)
+        _process_tile_c2(e_idx, r0_m, r0_m + fx.Int32(BM_total))
+        t_m = _claim_next_active_expert(
+            ctrl_slot_va,
+            cl.CTRL_GEMM2_XCD_CUR_BASE
+            + (win_idx_i32 & fx.Int32(cl.CTRL_MAX_WINS - 1)) * 256,
+            total_m_tiles,
+            xcd,
+            off_claim,
+            wave,
+            lane,
+            static_base_per_xcd=per_xcd_c2,
         )
 
 
@@ -1936,6 +2441,7 @@ def emit_gemm2_win_8w_body(
     g2_mgroup_tab_va: fx.Int64 | int = 0,
     total_g2_tiles_va: fx.Int64 | int = 0,
     bd_win_i32: fx.Int32 | int | None = None,
+    active_wgs_per_xcd: fx.Int32 | int | None = None,
 ) -> None:
     """Emit 1x8-wave GEMM2 window body (Mode C1, C2, or C3)."""
     _ = sorted_eids_va
@@ -1973,6 +2479,7 @@ def emit_gemm2_win_8w_body(
                     h_from_lds=h_from_lds,
                     h_lds_off_i32=fx.Int32(h_lds_off_i32),
                     hss_lds_off_i32=fx.Int32(hss_lds_off_i32),
+                    active_wgs_per_xcd=active_wgs_per_xcd,
                 )
             else:
                 _emit_mode_c2_or_c3(
@@ -2004,6 +2511,7 @@ def emit_gemm2_win_8w_body(
                     g2_mgroup_tab_va=g2_mgroup_tab_va,
                     total_g2_tiles_va=total_g2_tiles_va,
                     bd_win_i32=bd_win_i32,
+                    active_wgs_per_xcd=active_wgs_per_xcd,
                 )
 
         if const_expr(publish_win_ready):
@@ -2158,6 +2666,9 @@ def emit_gemm2_persistent_wins_8w(
                     col_off_w = is_w.select(fx.Int32(cur_off), col_off_w)
                     bd_w = is_w.select(fx.Int32(w_val), bd_w)
                     cur_off += w_val
+            eff_wgs_per_xcd = (
+                (w == fx.Int32(0)) & (fx.Int32(1 if start_win == 0 else 0) != fx.Int32(0))
+            ).select(fx.Int32(cl.CUS_PER_XCD), k_gemm2_i32)
             emit_gemm2_win_8w_body(
                 lds_base_i32,
                 hq_va,
@@ -2184,6 +2695,7 @@ def emit_gemm2_persistent_wins_8w(
                 use_g2_mgroup_tab=use_g2_mgroup_tab,
                 g2_mgroup_tab_va=g2_mgroup_tab_va,
                 total_g2_tiles_va=total_g2_tiles_va,
+                active_wgs_per_xcd=eff_wgs_per_xcd,
             )
             w = w + fx.Int32(1)
 
