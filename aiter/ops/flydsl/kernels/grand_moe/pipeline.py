@@ -61,6 +61,7 @@ class PipelineKey:
     ag_slot0_off: int
     ag_slot_bytes: int
     compress_ag_int4: bool = False
+    fuse_w0_on_p1: bool = False
 
 
 _PIPELINE_CACHE: dict[PipelineKey, dict] = {}
@@ -1153,9 +1154,10 @@ def _compile_fused_g1_g2_lds_h_wrapper(
     use_disp_inbox: bool = False,
     disp_slot0_off: int = cl.FLAG_REGION_BYTES,
     disp_slot_bytes: int = 0,
+    also_write_global_h: bool = False,
 ):
-    """Single-launch fused GEMM1 -> LDS H -> full-D GEMM2 kernel (0 global hq/hss)."""
-    total_lds_bytes, scratch_bytes, h_bytes, _ = _compute_fused_lds_h_layout(
+    """Single-launch fused GEMM1 -> LDS H -> GEMM2 kernel (optionally also storing global hq/hss)."""
+    total_lds_bytes, scratch_bytes, h_bytes, hss_bytes = _compute_fused_lds_h_layout(
         g1_cfg, g2_cfg
     )
     lds_dwords = total_lds_bytes // 4
@@ -1165,6 +1167,7 @@ def _compile_fused_g1_g2_lds_h_wrapper(
         f"gm_pipe_fused_g1g2_D{g1_cfg.model_dim}_I{g1_cfg.inter_dim_loc}"
         f"_E{g1_cfg.num_experts_loc}_bm{bm_fused}_{g1_cfg.a_dtype}{g1_cfg.w1_dtype}_{g1_cfg.h_dtype}"
         f"_{g1_cfg.act}_{g2_cfg.p_dtype}_di{int(use_disp_inbox)}_gs{int(g1_cfg.disp_group_sync)}"
+        f"_gh{int(also_write_global_h)}"
     )
 
     @flyc.kernel(name=kname, known_block_size=[cl.BLOCK_THREADS, 1, 1])
@@ -1301,6 +1304,26 @@ def _compile_fused_g1_g2_lds_h_wrapper(
                     cfg=g1_cfg,
                 )
                 isa.s_barrier()
+                if fx.const_expr(also_write_global_h):
+                    hq_g_va = _cptr(0)
+                    hss_g_va = _cptr(1)
+                    hq_rsrc_g = isa.buf_rsrc(
+                        hq_g_va + fx.Int64(s_tile) * fx.Int64(h_bytes), h_bytes
+                    )
+                    hss_rsrc_g = isa.buf_rsrc(
+                        hss_g_va + fx.Int64(s_tile) * fx.Int64(hss_bytes), hss_bytes
+                    )
+                    b_off = tid * fx.Int32(16)
+                    while b_off < fx.Int32(h_bytes):
+                        v4_h = g2._lds_load_v4i32(h_lds_off + b_off)
+                        isa.wait_lgkmcnt(0)
+                        isa.buf_store_v4i32(v4_h, hq_rsrc_g, b_off, 0, aux=isa.AUX_SC1)
+                        b_off = b_off + fx.Int32(cl.BLOCK_THREADS * 16)
+                    s_off = tid * fx.Int32(4)
+                    if s_off < fx.Int32(hss_bytes):
+                        v_s = g2._lds_load_i32(hss_lds_off + s_off)
+                        isa.wait_lgkmcnt(0)
+                        isa.buf_store_i32(v_s, hss_rsrc_g, s_off, 0, aux=isa.AUX_SC1)
                 sorted_weights_va = _cptr(3)
                 route_dst_row_va = (
                     _cptr(5) if use_route_i32 != fx.Int32(0) else fx.Int64(0)
@@ -1327,6 +1350,10 @@ def _compile_fused_g1_g2_lds_h_wrapper(
                 )
                 isa.wait_vmcnt_barrier(0)
             s_tile = _claim_tile()
+        if fx.const_expr(also_write_global_h):  # noqa: SIM102
+            if tid == fx.Int32(0):
+                win_rdy0_va = ctrl_slot_va + fx.Int64(cl.CTRL_WIN_READY_BASE * 4)
+                isa.agent_atomic_add_i32(win_rdy0_va, fx.Int32(1))
 
     @flyc.jit
     def _launch(
@@ -1646,6 +1673,7 @@ def _compile_persistent_phase2_wrapper(
     comb_slot_bytes: int,
     *,
     k_gemm2: int = 28,
+    fuse_w0_on_p1: bool = False,
 ):
     """Single-launch persistent Phase-2: GEMM2 (producer WGs) || ksum+SDMA (consumer WGs)."""
     lds_bytes = max(g2.compute_lds_bytes(gemm2_cfg), ce.combine_epi_lds_bytes(comb_cfg))
@@ -1656,6 +1684,7 @@ def _compile_persistent_phase2_wrapper(
         f"_BD{gemm2_cfg.bd_win}_W{comb_cfg.world}_{gemm2_cfg.h_dtype}{gemm2_cfg.w2_dtype}"
         f"_{gemm2_cfg.p_dtype}_{comb_cfg.wire_format}_bm{gemm2_cfg.bm_total}"
         f"_k{k_gemm2}_cp{int(gemm2_cfg.compact_partials)}_isp{int(comb_cfg.input_sp)}_r{comb_cfg.tp2_relays}"
+        f"_fw0{int(fuse_w0_on_p1)}"
     )
     n_prod = k_gemm2 * cl.XCD_COUNT
     n_cons = (cl.CUS_PER_XCD - k_gemm2) * cl.XCD_COUNT
@@ -1763,6 +1792,7 @@ def _compile_persistent_phase2_wrapper(
                 g2_mgroup_tab_va=_cptr(19),
                 total_g2_tiles_va=_cptr(20),
                 win_widths=win_widths,
+                start_win=1 if fuse_w0_on_p1 else 0,
             )
             # Final-window producer drain: all 256 WGs participate in ksum+SDMA on w = n_win - 1
             w_fin = fx.Int32(comb_cfg.n_win - 1)
@@ -1810,34 +1840,35 @@ def _compile_persistent_phase2_wrapper(
             )
             isa.wait_vmcnt_barrier(0)
         else:
-            # Window-0 consumer work-stealing: all 256 CUs participate in GEMM2(w=0)
-            g2.emit_gemm2_win_8w_body(
-                lds_base,
-                _cptr(0),
-                _cptr(1),
-                w2_va,
-                w2s_va,
-                _cptr(2),
-                _cptr(3),
-                sorted_eids_va,
-                exp_tile_offs_va,
-                active_exps_va,
-                num_active_exps_va,
-                _cptr(5) if use_route_i32 != fx.Int32(0) else fx.Int64(0),
-                p_out_0_va,
-                s8_out_0_va,
-                ctrl_slot_va,
-                fx.Int32(0),
-                fx.Int32(0),
-                m_partial_rows_i32,
-                t_in_i32,
-                cfg=gemm2_cfg,
-                publish_win_ready=True,
-                use_g2_mgroup_tab=True,
-                g2_mgroup_tab_va=_cptr(19),
-                total_g2_tiles_va=_cptr(20),
-                bd_win_i32=fx.Int32(win_widths[0]),
-            )
+            if fx.const_expr(not fuse_w0_on_p1):
+                # Window-0 consumer work-stealing: all 256 CUs participate in GEMM2(w=0)
+                g2.emit_gemm2_win_8w_body(
+                    lds_base,
+                    _cptr(0),
+                    _cptr(1),
+                    w2_va,
+                    w2s_va,
+                    _cptr(2),
+                    _cptr(3),
+                    sorted_eids_va,
+                    exp_tile_offs_va,
+                    active_exps_va,
+                    num_active_exps_va,
+                    _cptr(5) if use_route_i32 != fx.Int32(0) else fx.Int64(0),
+                    p_out_0_va,
+                    s8_out_0_va,
+                    ctrl_slot_va,
+                    fx.Int32(0),
+                    fx.Int32(0),
+                    m_partial_rows_i32,
+                    t_in_i32,
+                    cfg=gemm2_cfg,
+                    publish_win_ready=True,
+                    use_g2_mgroup_tab=True,
+                    g2_mgroup_tab_va=_cptr(19),
+                    total_g2_tiles_va=_cptr(20),
+                    bd_win_i32=fx.Int32(win_widths[0]),
+                )
             w = fx.Int32(0)
             while w < fx.Int32(comb_cfg.n_win):
                 need_rdy = (w == fx.Int32(0)).select(
@@ -3385,12 +3416,36 @@ def get_compiled_pipeline(key: PipelineKey) -> dict:
             disp_slot_bytes=key.disp_slot_bytes,
         )
     else:
-        bundle["gemm1"] = _compile_gemm1_wrapper(
-            gemm1_cfg,
-            use_disp_inbox=use_disp_inbox,
-            disp_slot0_off=key.disp_slot0_off,
-            disp_slot_bytes=key.disp_slot_bytes,
-        )
+        if key.fuse_w0_on_p1:
+            g2_w0_cfg = g2.Gemm2Config(
+                model_dim=key.model_dim,
+                inter_dim_loc=key.inter_dim_loc,
+                num_experts_loc=e_loc,
+                topk=key.topk,
+                bd_win=win_widths[0],
+                h_dtype=key.h_dtype,
+                w2_dtype=key.w2_dtype,
+                p_dtype=key.p_dtype,
+                mode="long_k_pingpong",
+                bm_total=bm_gemm1,
+                compact_partials=(key.ep_size > 1),
+                p_streaming_nt=gemm2_cfg.p_streaming_nt,
+            )
+            bundle["gemm1_plus_w0"] = _compile_fused_g1_g2_lds_h_wrapper(
+                gemm1_cfg,
+                g2_w0_cfg,
+                use_disp_inbox=use_disp_inbox,
+                disp_slot0_off=key.disp_slot0_off,
+                disp_slot_bytes=key.disp_slot_bytes,
+                also_write_global_h=True,
+            )
+        else:
+            bundle["gemm1"] = _compile_gemm1_wrapper(
+                gemm1_cfg,
+                use_disp_inbox=use_disp_inbox,
+                disp_slot0_off=key.disp_slot0_off,
+                disp_slot_bytes=key.disp_slot_bytes,
+            )
         if (not key.small_t_fused) and world > 1:
             k_g2 = 26 if (key.ep_size >= 4 or key.wire_format != "int4") else 28
             bundle["persistent_p2"] = _compile_persistent_phase2_wrapper(
@@ -3399,6 +3454,7 @@ def get_compiled_pipeline(key: PipelineKey) -> dict:
                 key.comb_slot0_off,
                 key.comb_slot_bytes,
                 k_gemm2=k_g2,
+                fuse_w0_on_p1=key.fuse_w0_on_p1,
             )
         else:
             bundle["gemm2_win"] = _compile_gemm2_win_wrapper(gemm2_cfg)
@@ -4048,6 +4104,25 @@ def run_grand_moe_pipeline(
         world,
     )
 
+    _, n_win_chk, _ = cl.select_bd_windows(
+        ctx.model_dim,
+        1024 if small_t_fused else 2048,
+        small_t_fused=small_t_fused,
+        inter_dim_loc=ctx.i_loc,
+        ep_size=ctx.ep_size,
+    )
+    fuse_w0_on_p1 = (
+        (not small_t_fused)
+        and (world > 1)
+        and (ctx.i_loc <= 384)
+        and (n_win_chk >= 2)
+        and (a_dtype == "fp8")
+        and (w1_dtype == "fp4")
+        and (h_dtype == "fp4")
+        and (w2_dtype == "fp4")
+        and (p_dtype == "fp8")
+    )
+
     compress_ag_int4 = (
         (not output_sp)
         and (world >= 4)
@@ -4089,6 +4164,7 @@ def run_grand_moe_pipeline(
         ag_slot0_off=ctx.ag_slot0_off,
         ag_slot_bytes=ctx.ag_slot_bytes,
         compress_ag_int4=compress_ag_int4,
+        fuse_w0_on_p1=fuse_w0_on_p1,
     )
     bundle = get_compiled_pipeline(key)
     cur_stream = _ts.current_stream_arg(x.device)
@@ -4364,30 +4440,56 @@ def run_grand_moe_pipeline(
             stream=cur_stream,
         )
     else:
-        bundle["gemm1"](
-            xq_gemm1.data_ptr(),
-            xs_gemm1.data_ptr(),
-            w1.data_ptr(),
-            w1_scale.data_ptr(),
-            sorted_ids.data_ptr(),
-            sorted_eids_g1.data_ptr(),
-            ctx.mgroup_tab.data_ptr(),
-            ctx.total_m_tiles_buf.data_ptr(),
-            ctx.hq.data_ptr(),
-            ctx.hss.data_ptr(),
-            ctx.ctrl.data_ptr(),
-            ctx.ipc_me_va,
-            ctx.err_va,
-            ctx.epoch_buf.data_ptr(),
-            t_in_gemm1,
-            l_rows,
-            max_tiles_g1,
-            rank,
-            float(situ_beta1),
-            float(situ_beta2),
-            float(clamp_limit),
-            stream=cur_stream,
-        )
+        if "gemm1_plus_w0" in bundle:
+            bundle["gemm1_plus_w0"](
+                ctx.ctx_ptrs_tab.data_ptr(),
+                xq_gemm1.data_ptr(),
+                xs_gemm1.data_ptr(),
+                w1.data_ptr(),
+                w1_scale.data_ptr(),
+                w2.data_ptr(),
+                w2_scale.data_ptr(),
+                sorted_eids_g1.data_ptr(),
+                ctx.ctrl.data_ptr(),
+                ctx.ipc_me_va,
+                ctx.epoch_buf.data_ptr(),
+                t_in_gemm1,
+                l_rows,
+                m_partial_rows,
+                max_tiles_g1,
+                rank,
+                1 if ctx.ep_size > 1 else 0,
+                1 if p_dtype == "fp8" else 0,
+                float(situ_beta1),
+                float(situ_beta2),
+                float(clamp_limit),
+                stream=cur_stream,
+            )
+        else:
+            bundle["gemm1"](
+                xq_gemm1.data_ptr(),
+                xs_gemm1.data_ptr(),
+                w1.data_ptr(),
+                w1_scale.data_ptr(),
+                sorted_ids.data_ptr(),
+                sorted_eids_g1.data_ptr(),
+                ctx.mgroup_tab.data_ptr(),
+                ctx.total_m_tiles_buf.data_ptr(),
+                ctx.hq.data_ptr(),
+                ctx.hss.data_ptr(),
+                ctx.ctrl.data_ptr(),
+                ctx.ipc_me_va,
+                ctx.err_va,
+                ctx.epoch_buf.data_ptr(),
+                t_in_gemm1,
+                l_rows,
+                max_tiles_g1,
+                rank,
+                float(situ_beta1),
+                float(situ_beta2),
+                float(clamp_limit),
+                stream=cur_stream,
+            )
 
         if (not small_t_fused) and world > 1:
             bundle["persistent_p2"](

@@ -1924,6 +1924,7 @@ def emit_gemm2_persistent_wins_8w(
     g2_mgroup_tab_va: fx.Int64 | int = 0,
     total_g2_tiles_va: fx.Int64 | int = 0,
     win_widths: tuple[int, ...] | None = None,
+    start_win: int = 0,
 ) -> None:
     """Persistent Phase-2 GEMM2 window loop for a subset of WGs per XCD (slot_in_xcd < k_gemm2_i32).
 
@@ -1941,7 +1942,7 @@ def emit_gemm2_persistent_wins_8w(
         else (limit_pred & active_wg_pred)
     )
     if is_prod:
-        w = fx.Int32(0)
+        w = fx.Int32(start_win)
         while w < n_win_i32:
             if w >= fx.Int32(2):
                 if tid == fx.Int32(0):
