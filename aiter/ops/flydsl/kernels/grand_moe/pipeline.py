@@ -1029,6 +1029,9 @@ def _compile_gemm1_wrapper(
     disp_slot_bytes: int = 0,
 ):
     lds_bytes = g1.compute_gemm1_lds_bytes(cfg)
+    grid_cus = (
+        cl.NUM_CUS * 2 if lds_bytes <= (cl.MAX_LDS_BYTES // 2) else cl.NUM_CUS
+    )
     kname = (
         f"gm_pipe_g1_{cfg.a_dtype}_{cfg.w1_dtype}_{cfg.h_dtype}_{cfg.act}_"
         f"{g1.resolve_tile_params(cfg)['tile_mode']}_D{cfg.model_dim}_I{cfg.inter_dim_loc}"
@@ -1153,7 +1156,7 @@ def _compile_gemm1_wrapper(
             situ_beta1,
             situ_beta2,
             clamp_limit,
-        ).launch(grid=(cl.NUM_CUS, 1, 1), block=(cl.BLOCK_THREADS, 1, 1), stream=stream)
+        ).launch(grid=(grid_cus, 1, 1), block=(cl.BLOCK_THREADS, 1, 1), stream=stream)
 
     return isa.fast_launcher(_launch)
 

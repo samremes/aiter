@@ -125,6 +125,19 @@ def v_add_f32_scalar(a: fx.Float32, b: fx.Float32) -> fx.Float32:
     )
 
 
+def opaque_vgpr_i32(val: fx.Int32, *, side_effects: bool = False) -> fx.Int32:
+    """Anchor an i32 address in a VGPR to block constant folding across 64 KiB LDS."""
+    return fx.Int32(
+        _llvm.inline_asm(
+            T.i32,
+            [fx.Int32(val).ir_value()],
+            "",
+            "=v,0",
+            has_side_effects=side_effects,
+        )
+    )
+
+
 def ctpop_i32(val_i32: fx.Int32) -> fx.Int32:
     """Count set bits in a 32-bit integer (1 VALU cycle via llvm.ctpop.i32)."""
     return fx.Int32(
@@ -199,6 +212,35 @@ def permlane32_swap_b32(a_i32: fx.Int32, b_i32: fx.Int32) -> tuple[fx.Int32, fx.
         fx.Int32(_llvm.ExtractValueOp(T.i32, r, [0]).res),
         fx.Int32(_llvm.ExtractValueOp(T.i32, r, [1]).res),
     )
+
+
+def v_max3_abs_f32(a: fx.Float32, b: fx.Float32, c: fx.Float32) -> fx.Float32:
+    """3-way absmax in 1 VOP3 instruction: max(|a|, |b|, |c|)."""
+    return fx.Float32(
+        _llvm.inline_asm(
+            T.f32,
+            [
+                fx.Float32(a).ir_value(),
+                fx.Float32(b).ir_value(),
+                fx.Float32(c).ir_value(),
+            ],
+            "v_max3_f32 $0, |$1|, |$2|, |$3|",
+            "=v,v,v,v",
+            has_side_effects=False,
+        )
+    )
+
+
+def dpp_amax_4(val_f32: fx.Float32, *, nonneg: bool = False) -> fx.Float32:
+    """2-instruction 4-lane quad absmax butterfly using DPP only."""
+    v = fx.Float32(val_f32) if nonneg else fx.Float32(fmath.absf(fx.Float32(val_f32)))
+    for ctrl in (0xB1, 0x4E):
+        vi = v.bitcast(fx.Int32).ir_value()
+        peer = fx.Int32(rocdl.update_dpp(T.i32, vi, vi, ctrl, 0xF, 0xF, True)).bitcast(
+            fx.Float32
+        )
+        v = v.maximumf(peer)
+    return v
 
 
 def dpp_amax_16(val_f32: fx.Float32) -> fx.Float32:
@@ -430,6 +472,20 @@ def buf_load_v4i32(
     return fx.Vector(
         rocdl.raw_ptr_buffer_load(
             T.vec(4, T.i32),
+            rsrc,
+            _i32(voff_i32).ir_value(),
+            _i32(soff_i32).ir_value(),
+            aux=int(aux),
+        )
+    )
+
+
+def buf_load_v2i32(
+    rsrc, voff_i32: fx.Int32, soff_i32: fx.Int32 | int = 0, *, aux: int = AUX_NONE
+) -> fx.Vector:
+    return fx.Vector(
+        rocdl.raw_ptr_buffer_load(
+            T.vec(2, T.i32),
             rsrc,
             _i32(voff_i32).ir_value(),
             _i32(soff_i32).ir_value(),
