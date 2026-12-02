@@ -731,7 +731,7 @@ def _emit_mode_c1(
             )
             isa.buf_store_v4i32(s8_v4, s8_rsrc, s8_voff, 0, aux=p_aux)
 
-    use_w2_prefetch = False  # (not w_fp8) and (I_loc <= 384)
+    use_w2_prefetch = (not w_fp8) and (I_loc <= 256)
 
     def _emit_c1_expert_tail(
         t_start: fx.Int32,
@@ -771,7 +771,20 @@ def _emit_mode_c1(
                 e_idx = isa._uni_i32(fx.Int32(active_exps_ptr[a_idx]))
                 t_start = isa._uni_i32(fx.Int32(exp_offs_ptr[e_idx]))
                 t_end = isa._uni_i32(fx.Int32(exp_offs_ptr[e_idx + fx.Int32(1)]))
-                a_nxt = fx.Int32(-1)
+                # Claim next active expert while all 8 waves are in lockstep (before stagger)
+                a_nxt = _claim_next_active_expert(
+                    ctrl_slot_va,
+                    cl.CTRL_GEMM2_XCD_CUR_BASE
+                    + (win_idx_i32 & fx.Int32(cl.CTRL_MAX_WINS - 1)) * 256,
+                    num_active_exps_i32,
+                    xcd,
+                    off_claim,
+                    wave,
+                    lane,
+                )
+                e_nxt = fx.Int32(-1)
+                if a_nxt >= fx.Int32(0):
+                    e_nxt = isa._uni_i32(fx.Int32(active_exps_ptr[a_nxt]))
                 w_nxt, ws_nxt = w_cur, ws_cur
 
                 if t_start < t_end:
@@ -780,21 +793,6 @@ def _emit_mode_c1(
                     hs_cur, rw_cur, dst_cur = _load_hss_rw_dst(t_start)
                     isa.wait_vmcnt(0)
                     isa.s_barrier()
-
-                    if t_end - t_start == fx.Int32(1):
-                        a_nxt = _claim_next_active_expert(
-                            ctrl_slot_va,
-                            cl.CTRL_GEMM2_XCD_CUR_BASE
-                            + (win_idx_i32 & fx.Int32(cl.CTRL_MAX_WINS - 1)) * 256,
-                            num_active_exps_i32,
-                            xcd,
-                            off_claim,
-                            wave,
-                            lane,
-                        )
-                        if a_nxt >= fx.Int32(0):
-                            e_nxt = isa._uni_i32(fx.Int32(active_exps_ptr[a_nxt]))
-                            w_nxt, ws_nxt = _load_w2_vgpr(e_nxt)
 
                     # Group 1 enters 1-step stagger barrier so Group 0 leads by 1 half-step
                     if half_grp == fx.Int32(1):
@@ -823,18 +821,6 @@ def _emit_mode_c1(
                         # Stagger barrier: partner half has now finished Epi_write_LDS(t_m - 1)
                         isa.s_barrier()
 
-                        if t_m + fx.Int32(2) == t_end:
-                            a_nxt = _claim_next_active_expert(
-                                ctrl_slot_va,
-                                cl.CTRL_GEMM2_XCD_CUR_BASE
-                                + (win_idx_i32 & fx.Int32(cl.CTRL_MAX_WINS - 1)) * 256,
-                                num_active_exps_i32,
-                                xcd,
-                                off_claim,
-                                wave,
-                                lane,
-                            )
-
                         # Both halves have finished t_m - 2's S8 writes; flush t_m - 2's S8 before loads
                         if t_m >= t_start + fx.Int32(2):
                             _flush_c1_s8(t_m - fx.Int32(2), s8_m2_slot)
@@ -855,16 +841,12 @@ def _emit_mode_c1(
                         # Write t_m's CShuffle + S8 into LDS (safe after _issue_c1_p_stores read OFF_RELAY)
                         _write_c1_lds(y_acc, rw_cur, s8_cur_slot)
 
-                        # Drain t_nxt loads while t_m - 1 stores drain under next MFMAs
+                        # Drain t_nxt loads (vmcnt(0) because stores and loads can complete OOO)
                         if has_nxt:
-                            if t_m > t_start:
-                                isa.wait_vmcnt(4 if cfg.p_dtype == "fp8" else 8)
-                            else:
-                                isa.wait_vmcnt(0)
+                            isa.wait_vmcnt(0)
 
-                        # Issue W2[e_nxt] before the final M-tile's MFMA + tail drain
-                        if t_m + fx.Int32(2) == t_end and a_nxt >= fx.Int32(0):
-                            e_nxt = isa._uni_i32(fx.Int32(active_exps_ptr[a_nxt]))
+                        # Issue W2[e_nxt] on the final M-tile (zero claim/barrier inside stagger)
+                        if (not has_nxt) and a_nxt >= fx.Int32(0):
                             w_nxt, ws_nxt = _load_w2_vgpr(e_nxt)
 
                         dst_prev = dst_cur
@@ -877,18 +859,7 @@ def _emit_mode_c1(
                         t_start, t_end, s8_idx, dst_prev, sync_vmcnt=True
                     )
                 else:
-                    a_nxt = _claim_next_active_expert(
-                        ctrl_slot_va,
-                        cl.CTRL_GEMM2_XCD_CUR_BASE
-                        + (win_idx_i32 & fx.Int32(cl.CTRL_MAX_WINS - 1)) * 256,
-                        num_active_exps_i32,
-                        xcd,
-                        off_claim,
-                        wave,
-                        lane,
-                    )
                     if a_nxt >= fx.Int32(0):
-                        e_nxt = isa._uni_i32(fx.Int32(active_exps_ptr[a_nxt]))
                         w_nxt, ws_nxt = _load_w2_vgpr(e_nxt)
 
                 a_idx = a_nxt
@@ -953,11 +924,8 @@ def _emit_mode_c1(
                     # Write t_m's CShuffle + S8 into LDS (safe after _issue_c1_p_stores read OFF_RELAY)
                     _write_c1_lds(y_acc, rw_cur, s8_cur_slot)
 
-                    # Drain t_nxt loads while t_m - 1 stores drain under next MFMAs
-                    if t_m > t_start:
-                        isa.wait_vmcnt(4 if cfg.p_dtype == "fp8" else 8)
-                    else:
-                        isa.wait_vmcnt(0)
+                    # Drain t_nxt loads (vmcnt(0) because loads/stores can complete OOO)
+                    isa.wait_vmcnt(0)
 
                     dst_prev = dst_cur
                     hs_cur, rw_cur, dst_cur = hs_nxt, rw_nxt, dst_nxt

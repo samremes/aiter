@@ -4015,7 +4015,14 @@ def run_grand_moe_pipeline(
         world,
     )
 
-    compress_ag_int4 = False
+    compress_ag_int4 = (
+        (not output_sp)
+        and (world >= 4)
+        and (wire_format == "int4")
+        and (out_dtype == "bf16")
+        and (epi_mode != "add_rmsnorm")
+        and ((world - 1) * l_rows * ctx.model_dim * 2 >= 32 * 1024 * 1024)
+    )
 
     key = PipelineKey(
         model_dim=ctx.model_dim,
