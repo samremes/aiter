@@ -1065,12 +1065,17 @@ def emit_ksum_and_send_win_8w(
             ).select(fx.Int32(1), fx.Int32(0))
 
         need_trigger = fx.Int32(0)
+        done_va = ctrl_slot_va + (
+            fx.Int64(cl.CTRL_BAND_ENC_DONE_BASE)
+            + ((fx.Int64(win_idx_i32) & fx.Int64(15)) * fx.Int64(8) + fx.Int64(step))
+            * fx.Int64(32)
+        ) * fx.Int64(4)
 
         if chunks_for_b == fx.Int32(0):
-            if (cfg.world > 1) and (~is_self) & (wg_x == fx.Int32(0)) & (
-                wave_in_wg == fx.Int32(0)
-            ) & (lane == fx.Int32(0)):
-                need_trigger = fx.Int32(1)
+            if (cfg.world > 1) and (~is_self):
+                done_prev0 = _wave_atomic_add_i32(done_va, fx.Int32(1), lane)
+                if (done_prev0 == fx.Int32(0)) & (lane == fx.Int32(0)):
+                    need_trigger = fx.Int32(1)
         else:
             comb_inbox_slot_off = (
                 fx.Int64(comb_slot0_off) + fx.Int64(slot) * eff_comb_slot_bytes
@@ -1399,14 +1404,6 @@ def emit_ksum_and_send_win_8w(
                                 )
 
                     isa.wait_vmcnt(0)
-                    done_va = ctrl_slot_va + (
-                        fx.Int64(cl.CTRL_BAND_ENC_DONE_BASE)
-                        + (
-                            (fx.Int64(win_idx_i32) & fx.Int64(15)) * fx.Int64(8)
-                            + fx.Int64(step)
-                        )
-                        * fx.Int64(32)
-                    ) * fx.Int64(4)
                     done_prev = _wave_atomic_add_i32(done_va, fx.Int32(1), lane)
                     if (cfg.world > 1) and (~is_self) & (
                         (done_prev + fx.Int32(1)) == chunks_for_b
@@ -1896,6 +1893,184 @@ def _emit_combine_compress_ag_int4(
 
 
 @flyc.jit
+def emit_owner_reduce_win_8w(
+    comb_inbox_slot_va: fx.Int64,
+    u_owner_va: fx.Int64,
+    owner_sq_va: fx.Int64,
+    owner_out_va: fx.Int64,
+    ag_self_va: fx.Int64,
+    owner_residual_va: fx.Int64,
+    owner_residual_out_va: fx.Int64,
+    ag_self_res_va: fx.Int64,
+    claim_va: fx.Int64,
+    win_idx_i32: fx.Int32,
+    col_off_i32: fx.Int32,
+    bd_win_i32: fx.Int32,
+    l_rows_i32: fx.Int32,
+    valid_owner_rows_i32: fx.Int32,
+    *,
+    cfg: CombineEpiConfig,
+) -> None:
+    """Decode & reduce one dense window from comb_inbox into u_owner_buf/owner_sq_buf (or out/ag_self)."""
+    tid = fx.Int32(gpu.thread_id("x"))
+    lane = tid % fx.Int32(64)
+    l_rows_unit = l_rows_i32 // fx.Int32(cfg.wire_unit_rows)
+    n_chunks_w = bd_win_i32 // fx.Int32(512)
+    need_ag = (cfg.world > 1) and (not cfg.output_sp)
+    direct_raw_bf16 = (cfg.epi_mode == "raw_bf16") and (cfg.out_dtype == "bf16")
+
+    inbox_rsrc = isa.buf_rsrc(comb_inbox_slot_va, 0x7FFFF000)
+    u_rsrc = isa.buf_rsrc(
+        u_owner_va, valid_owner_rows_i32 * fx.Int32(cfg.model_dim * 4)
+    )
+    sq_rsrc = isa.buf_rsrc(owner_sq_va, valid_owner_rows_i32 * fx.Int32(64))
+    out_rsrc = isa.buf_rsrc(
+        owner_out_va, valid_owner_rows_i32 * fx.Int32(cfg.out_row_bytes)
+    )
+    ag_self_rsrc = (
+        isa.buf_rsrc(ag_self_va, valid_owner_rows_i32 * fx.Int32(cfg.out_row_bytes))
+        if need_ag
+        else out_rsrc
+    )
+    owner_res_bytes = valid_owner_rows_i32 * fx.Int32(cfg.model_dim * 2)
+    res_in_rsrc = isa.buf_rsrc(owner_residual_va, owner_res_bytes)
+    res_out_rsrc = isa.buf_rsrc(owner_residual_out_va, owner_res_bytes)
+    ag_self_res_rsrc = (
+        isa.buf_rsrc(ag_self_res_va, owner_res_bytes) if need_ag else res_out_rsrc
+    )
+
+    done_red = fx.Int32(0)
+    while done_red == fx.Int32(0):
+        r_loc = _wave_atomic_add_i32(claim_va, fx.Int32(1), lane)
+        if r_loc >= valid_owner_rows_i32:
+            done_red = fx.Int32(1)
+        else:
+            row_u = r_loc // fx.Int32(cfg.wire_unit_rows)
+            row_in_blk = r_loc % fx.Int32(cfg.wire_unit_rows)
+            sq_w = fx.Float32(0.0)
+            c_w = fx.Int32(0)
+            while c_w < n_chunks_w:
+                col_c = col_off_i32 + c_w * fx.Int32(512)
+                chunk_idx = col_c // fx.Int32(512)
+                raw_list = []
+                for g in fx.range_constexpr(cfg.world):
+                    blk_soff = (fx.Int32(g) * l_rows_unit + row_u) * fx.Int32(
+                        cfg.d_wire_pitch
+                    ) + chunk_idx * fx.Int32(cfg.wire_unit_bytes)
+                    raw_list.append(
+                        _issue_wire_8_loads(
+                            inbox_rsrc,
+                            blk_soff,
+                            row_in_blk,
+                            lane,
+                            wire_format=cfg.wire_format,
+                        )
+                    )
+                isa.wait_vmcnt(0)
+                rocdl.sched_barrier(0)
+                v_c = [fx.Float32(0.0)] * 8
+                for g in fx.range_constexpr(cfg.world):
+                    dec = _unpack_wire_8_loads(
+                        raw_list[g], lane, wire_format=cfg.wire_format
+                    )
+                    for e in fx.range_constexpr(8):
+                        if fx.const_expr(g == 0):
+                            v_c[e] = dec[e]
+                        else:
+                            v_c[e] = v_c[e] + dec[e]
+                    rocdl.sched_barrier(0)
+
+                if fx.const_expr(direct_raw_bf16):
+                    out_row_soff = r_loc * fx.Int32(cfg.out_row_bytes)
+                    words = [
+                        _pack_bf16x2(v_c[0], v_c[1]),
+                        _pack_bf16x2(v_c[2], v_c[3]),
+                        _pack_bf16x2(v_c[4], v_c[5]),
+                        _pack_bf16x2(v_c[6], v_c[7]),
+                    ]
+                    v4_out = fx.Vector.from_elements(words, fx.Int32)
+                    voff_out = col_c * fx.Int32(2) + lane * fx.Int32(16)
+                    isa.buf_store_v4i32(
+                        v4_out, out_rsrc, voff_out, out_row_soff, aux=isa.AUX_SC1
+                    )
+                    if fx.const_expr(need_ag):
+                        isa.buf_store_v4i32(
+                            v4_out,
+                            ag_self_rsrc,
+                            voff_out,
+                            out_row_soff,
+                            aux=isa.AUX_SYS,
+                        )
+                else:
+                    if fx.const_expr(cfg.epi_mode == "add_rmsnorm"):
+                        res_row_soff = r_loc * fx.Int32(cfg.model_dim * 2)
+                        voff_res = col_c * fx.Int32(2) + lane * fx.Int32(16)
+                        v4_res = isa.buf_load_v4i32(
+                            res_in_rsrc, voff_res, res_row_soff, aux=isa.AUX_SC1
+                        )
+                        isa.wait_vmcnt(0)
+                        res_out_words: list[fx.Int32] = []
+                        for w_i in fx.range_constexpr(4):
+                            r_lo, r_hi = _unpack_bf16x2(fx.Int32(v4_res[w_i]))
+                            h_lo = v_c[2 * w_i] + r_lo
+                            h_hi = v_c[2 * w_i + 1] + r_hi
+                            v_c[2 * w_i] = h_lo
+                            v_c[2 * w_i + 1] = h_hi
+                            res_out_words.append(_pack_bf16x2(h_lo, h_hi))
+                        v4_res_out = fx.Vector.from_elements(res_out_words, fx.Int32)
+                        isa.buf_store_v4i32(
+                            v4_res_out,
+                            res_out_rsrc,
+                            voff_res,
+                            res_row_soff,
+                            aux=isa.AUX_SC1,
+                        )
+                        if fx.const_expr(need_ag):
+                            isa.buf_store_v4i32(
+                                v4_res_out,
+                                ag_self_res_rsrc,
+                                voff_res,
+                                res_row_soff,
+                                aux=isa.AUX_SYS,
+                            )
+
+                    u_row_soff = r_loc * fx.Int32(cfg.model_dim * 4)
+                    voff_u = col_c * fx.Int32(4) + lane * fx.Int32(32)
+                    v4_u0 = fx.Vector.from_elements(
+                        [v_c[e].bitcast(fx.Int32) for e in range(4)], fx.Int32
+                    )
+                    v4_u1 = fx.Vector.from_elements(
+                        [v_c[e].bitcast(fx.Int32) for e in range(4, 8)], fx.Int32
+                    )
+                    isa.buf_store_v4i32(
+                        v4_u0, u_rsrc, voff_u, u_row_soff, aux=isa.AUX_SC1
+                    )
+                    isa.buf_store_v4i32(
+                        v4_u1,
+                        u_rsrc,
+                        voff_u + fx.Int32(16),
+                        u_row_soff,
+                        aux=isa.AUX_SC1,
+                    )
+                    if fx.const_expr(cfg.epi_mode != "raw_bf16"):
+                        for e in fx.range_constexpr(8):
+                            sq_w = sq_w + v_c[e] * v_c[e]
+                c_w = c_w + fx.Int32(1)
+
+            if fx.const_expr((not direct_raw_bf16) and (cfg.epi_mode != "raw_bf16")):
+                total_sq_w = _wave_sum_f32(sq_w)
+                if lane == fx.Int32(0):
+                    isa.buf_store_i32(
+                        total_sq_w.bitcast(fx.Int32),
+                        sq_rsrc,
+                        win_idx_i32 * fx.Int32(4),
+                        r_loc * fx.Int32(64),
+                        aux=isa.AUX_SC1,
+                    )
+    isa.wait_vmcnt(0)
+
+
+@flyc.jit
 def emit_combine_and_epilogue_8w(
     lds_base_i32: fx.Int32,
     ipc_me_va: fx.Int64,
@@ -1923,6 +2098,9 @@ def emit_combine_and_epilogue_8w(
     ag_slot0_off: fx.Int64 | int | None = None,
     ag_slot_bytes: fx.Int64 | int | None = None,
     valid_rows_per_rank_i32: fx.Int32 | int = -1,
+    pipelined_owner_reduce: bool = False,
+    u_owner_va: fx.Int64 = fx.Int64(0),
+    owner_sq_va: fx.Int64 = fx.Int64(0),
 ) -> None:
     """1-hop Combine decode + single-pass register-resident epilogue (+ optional 2nd-hop AG)."""
     tid = fx.Int32(gpu.thread_id("x"))
@@ -1950,7 +2128,7 @@ def emit_combine_and_epilogue_8w(
     # 1. Wait for 1-hop Combine IPC flags (world > 1)
     if fx.const_expr(cfg.world > 1):
         if wave_in_wg == fx.Int32(0):
-            win_w = fx.Int32(0)
+            win_w = fx.Int32(cfg.n_win - 1 if pipelined_owner_reduce else 0)
             while win_w < fx.Int32(cfg.n_win):
                 sdma.wait_ipc_flags_sys(
                     ipc_me_va,
@@ -2081,7 +2259,24 @@ def emit_combine_and_epilogue_8w(
 
     # 4. Wave-independent row claiming & 1-pass register-resident epilogue
     n_chunks = cfg.model_dim // 512
-    claim_va = ctrl_slot_va + fx.Int64(cl.CTRL_RED_CLAIM_BASE * 4)
+    win_widths = (
+        cfg.windows if cfg.windows is not None else (cfg.bd_win,) * cfg.n_win
+    )
+    n_chunks_pre = (
+        (cfg.model_dim - win_widths[-1]) // 512 if pipelined_owner_reduce else 0
+    )
+    direct_raw_bf16_pipe = (
+        pipelined_owner_reduce
+        and (cfg.epi_mode == "raw_bf16")
+        and (cfg.out_dtype == "bf16")
+    )
+    claim_va = ctrl_slot_va + fx.Int64(
+        (
+            cl.CTRL_RED_CLAIM_BASE
+            + ((cfg.n_win - 1) * 32 if pipelined_owner_reduce else 0)
+        )
+        * 4
+    )
 
     if fx.const_expr(cfg.compress_ag_int4 and need_ag):
         _emit_combine_compress_ag_int4(
@@ -2116,7 +2311,7 @@ def emit_combine_and_epilogue_8w(
             if fx.const_expr(cfg.dense_combine):
                 row_u = r_loc // fx.Int32(cfg.wire_unit_rows)
                 row_in_blk = r_loc % fx.Int32(cfg.wire_unit_rows)
-                for c in fx.range_constexpr(n_chunks):
+                for c in fx.range_constexpr(n_chunks_pre, n_chunks):
                     raw_list = []
                     for g in fx.range_constexpr(cfg.world):
                         g_i32 = fx.Int32(g)
@@ -2224,7 +2419,7 @@ def emit_combine_and_epilogue_8w(
                     else res_out_rsrc
                 )
                 res_row_soff = r_loc * fx.Int32(cfg.model_dim * 2)
-                for c in fx.range_constexpr(n_chunks):
+                for c in fx.range_constexpr(n_chunks_pre, n_chunks):
                     v4_res = isa.buf_load_v4i32(
                         res_in_rsrc,
                         fx.Int32(c * 1024) + lane * fx.Int32(16),
@@ -2260,19 +2455,60 @@ def emit_combine_and_epilogue_8w(
             # Optional RMSNorm
             if fx.const_expr(cfg.epi_mode != "raw_bf16"):
                 rocdl.sched_barrier(0)
-                if fx.const_expr(cfg.epi_mode == "rmsnorm_only" and cfg.dense_combine):
+                if fx.const_expr(pipelined_owner_reduce):
+                    if fx.const_expr(cfg.epi_mode == "rmsnorm_only"):
+                        sq_fin = sq_sum_pre
+                    else:
+                        sq_fin = fx.Float32(0.0)
+                        for idx in fx.range_constexpr(n_chunks_pre * 8, n_chunks * 8):
+                            sq_fin = sq_fin + v_row[idx] * v_row[idx]
+                    total_sq = _wave_sum_f32(sq_fin)
+                    sq_rsrc = isa.buf_rsrc(
+                        owner_sq_va, valid_owner_rows_i32 * fx.Int32(64)
+                    )
+                    for w_pre in fx.range_constexpr(cfg.n_win - 1):
+                        sq_w_i32 = isa.buf_load_i32(
+                            sq_rsrc,
+                            fx.Int32(w_pre * 4),
+                            r_loc * fx.Int32(64),
+                            aux=isa.AUX_SC1,
+                        )
+                        isa.wait_vmcnt(0)
+                        total_sq = total_sq + sq_w_i32.bitcast(fx.Float32)
+                elif fx.const_expr(cfg.epi_mode == "rmsnorm_only" and cfg.dense_combine):
                     sq_sum = sq_sum_pre
+                    total_sq = _wave_sum_f32(sq_sum)
                 else:
                     sq_sum = fx.Float32(0.0)
                     for idx in fx.range_constexpr(n_chunks * 8):
                         sq_sum = sq_sum + v_row[idx] * v_row[idx]
-                total_sq = _wave_sum_f32(sq_sum)
+                    total_sq = _wave_sum_f32(sq_sum)
                 rstd = fx.Float32(
                     fmath.rsqrt(
                         total_sq * fx.Float32(1.0 / float(cfg.model_dim)) + eps_f32
                     )
                 )
                 rocdl.sched_barrier(0)
+
+            if fx.const_expr(pipelined_owner_reduce and (not direct_raw_bf16_pipe)):
+                u_rsrc = isa.buf_rsrc(
+                    u_owner_va, valid_owner_rows_i32 * fx.Int32(cfg.model_dim * 4)
+                )
+                u_row_soff = r_loc * fx.Int32(cfg.model_dim * 4)
+                for c in fx.range_constexpr(n_chunks_pre):
+                    voff_u = fx.Int32(c * 2048) + lane * fx.Int32(32)
+                    v4_u0 = isa.buf_load_v4i32(
+                        u_rsrc, voff_u, u_row_soff, aux=isa.AUX_SC1
+                    )
+                    v4_u1 = isa.buf_load_v4i32(
+                        u_rsrc, voff_u + fx.Int32(16), u_row_soff, aux=isa.AUX_SC1
+                    )
+                    isa.wait_vmcnt(0)
+                    for e in fx.range_constexpr(4):
+                        v_row[c * 8 + e] = fx.Int32(v4_u0[e]).bitcast(fx.Float32)
+                        v_row[c * 8 + 4 + e] = fx.Int32(v4_u1[e]).bitcast(fx.Float32)
+
+            if fx.const_expr(cfg.epi_mode != "raw_bf16"):
                 for c in fx.range_constexpr(n_chunks):
                     v4_wt = _lds_load_v4i32(
                         lds_base_i32 + fx.Int32(c * 1024) + lane * fx.Int32(16)
@@ -2296,8 +2532,9 @@ def emit_combine_and_epilogue_8w(
                 isa.buf_rsrc(ag_self_va, owner_out_bytes) if need_ag else out_rsrc
             )
             out_row_soff = r_loc * fx.Int32(cfg.out_row_bytes)
+            c_out_start = n_chunks_pre if direct_raw_bf16_pipe else 0
             if fx.const_expr(cfg.out_dtype == "bf16"):
-                for c in fx.range_constexpr(n_chunks):
+                for c in fx.range_constexpr(c_out_start, n_chunks):
                     words = [
                         _pack_bf16x2(v_row[c * 8 + 0], v_row[c * 8 + 1]),
                         _pack_bf16x2(v_row[c * 8 + 2], v_row[c * 8 + 3]),
@@ -2978,6 +3215,7 @@ def compile_output_ag_8w(cfg: CombineEpiConfig):
                                 + (
                                     (fx.Int64(slot) * fx.Int64(8) + fx.Int64(p_i32))
                                     * fx.Int64(32)
+                                    + fx.Int64(31)
                                 )
                                 * fx.Int64(4)
                             )
@@ -2997,6 +3235,7 @@ def compile_output_ag_8w(cfg: CombineEpiConfig):
                             + (
                                 (fx.Int64(slot) * fx.Int64(8) + fx.Int64(p_i32))
                                 * fx.Int64(32)
+                                + fx.Int64(31)
                             )
                             * fx.Int64(4)
                         )

@@ -366,6 +366,12 @@ class GrandMoeContext:
         self.ep_hit_mask = torch.empty(
             world * l_rows_max * topk, dtype=torch.int32, device=self.device
         )
+        self.u_owner_buf = torch.empty(
+            (l_rows_max, model_dim), dtype=torch.float32, device=self.device
+        )
+        self.owner_sq_buf = torch.empty(
+            (l_rows_max, 16), dtype=torch.float32, device=self.device
+        )
 
         self.disp_send_idx = torch.empty(
             (world, l_rows_max), dtype=torch.int32, device=self.device
@@ -439,6 +445,8 @@ class GrandMoeContext:
                 ),
                 self.g2_mgroup_tab.data_ptr(),
                 self.total_g2_tiles_buf.data_ptr(),
+                self.u_owner_buf.data_ptr(),
+                self.owner_sq_buf.data_ptr(),
             ],
             dtype=torch.int64,
             device=self.device,
