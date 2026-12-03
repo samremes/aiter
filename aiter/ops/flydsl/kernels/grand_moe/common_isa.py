@@ -376,7 +376,7 @@ def _widen_i32x4_to_i32x8(v4) -> fx.Vector:
     vec = fx.Vector(v4)
     if vec.type == T.vec(8, T.i32):
         return vec
-    z = fx.full(4, 0, fx.Int32)
+    z = fx.Vector(_llvm.PoisonOp(T.vec(4, T.i32)).res)
     return vec.shuffle(z, list(range(8)))
 
 
@@ -548,13 +548,20 @@ def buf_dma_lds_16b(
     voff_i32: fx.Int32,
     soff_i32: fx.Int32 | int = 0,
     *,
+    imm_offset: int = 0,
+    uniform_lds: bool = False,
     aux: int = AUX_NONE,
 ) -> None:
     """Async 16B/lane global->LDS DMA (buffer_load_dwordx4 ... lds)."""
+    if not (0 <= int(imm_offset) < 65536):
+        raise ValueError(f"imm_offset={imm_offset} must be in [0, 65536)")
+    lds_addr = (
+        _i32(lds_byte_addr_i32) if uniform_lds else _uni_i32(lds_byte_addr_i32)
+    )
     lds_ptr = fx.to_llvm_ptr(
         fx.inttoptr(
             fx.PointerType.get(T.i8, fx.AddressSpace.Shared),
-            _uni_i32(lds_byte_addr_i32),
+            lds_addr,
         )
     )
     rocdl.raw_ptr_buffer_load_async_lds(
@@ -563,7 +570,7 @@ def buf_dma_lds_16b(
         fx.Int32(16).ir_value(),
         _i32(voff_i32).ir_value(),
         _uni_i32(soff_i32).ir_value(),
-        fx.Int32(0).ir_value(),
+        fx.Int32(int(imm_offset)).ir_value(),
         aux=_attr_i32(aux),
     )
 

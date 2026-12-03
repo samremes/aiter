@@ -400,7 +400,8 @@ def _emit_mode_c1(
     active_wgs_per_xcd: fx.Int32 | int | None = None,
 ) -> None:
     tid = fx.Int32(gpu.thread_id("x"))
-    wave = tid.shrui(fx.Int32(6))
+    lds_base_i32 = isa._uni_i32(lds_base_i32)
+    wave = isa._uni_i32(tid.shrui(fx.Int32(6)))
     lane = tid & fx.Int32(63)
     lane16 = lane & fx.Int32(15)
     kgrp = lane.shrui(fx.Int32(4))  # 0..3
@@ -553,7 +554,7 @@ def _emit_mode_c1(
             g_voff = in_bounds.select(
                 (row0 + r_loc) * fx.Int32(I_h_bytes) + c_byte, fx.Int32(cl.DROP_OFF)
             )
-            isa.buf_dma_lds_16b(lds_dst_w, hq_rsrc, g_voff, 0, aux=isa.AUX_NONE)
+            isa.buf_dma_lds_16b(lds_dst_w, hq_rsrc, g_voff, 0, uniform_lds=True, aux=isa.AUX_NONE)
 
     # Helper to load hss [2*sn8_d], rw [4], dst_row [1] into Vectors/Int32
     def _load_hss_rw_dst(t_idx: fx.Int32):
@@ -1197,7 +1198,8 @@ def _emit_mode_c2_or_c3(
     active_wgs_per_xcd: fx.Int32 | int | None = None,
 ) -> None:
     tid = fx.Int32(gpu.thread_id("x"))
-    wave = tid.shrui(fx.Int32(6))
+    lds_base_i32 = isa._uni_i32(lds_base_i32)
+    wave = isa._uni_i32(tid.shrui(fx.Int32(6)))
     lane = tid & fx.Int32(63)
     lane16 = lane & fx.Int32(15)
     kgrp = lane.shrui(fx.Int32(4))
@@ -1307,7 +1309,7 @@ def _emit_mode_c2_or_c3(
                 g_voff_seq = is_tail_oop.select(fx.Int32(cl.DROP_OFF), g_voff_base)
             else:
                 g_voff_seq = g_voff_base
-            isa.buf_dma_lds_16b(lds_dst_w, w2_rsrc, g_voff_seq, 0, aux=isa.AUX_NONE)
+            isa.buf_dma_lds_16b(lds_dst_w, w2_rsrc, g_voff_seq, 0, uniform_lds=True, aux=isa.AUX_NONE)
 
         for ch in range_constexpr(half_chunks):
             wave_off = chunk_base + ch * 4096
@@ -1354,7 +1356,7 @@ def _emit_mode_c2_or_c3(
                     r_abs * fx.Int32(I_h_bytes) + kb_idx * fx.Int32(bk_h_bytes) + c_loc,
                     fx.Int32(cl.DROP_OFF),
                 )
-                isa.buf_dma_lds_16b(lds_dst_w, hq_rsrc, g_voff, 0, aux=isa.AUX_NONE)
+                isa.buf_dma_lds_16b(lds_dst_w, hq_rsrc, g_voff, 0, uniform_lds=True, aux=isa.AUX_NONE)
 
             for ch in range_constexpr(n_chunks):
                 wave_off = ch * 4096
