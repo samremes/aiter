@@ -1152,13 +1152,18 @@ def _trigger_band_transport(
     relay_poll_tab_va: fx.Int64,
     cfg: CombineEpiConfig,
     rect_x_i32: fx.Int32 | int | None = None,
+    row_start_u_i32: fx.Int32 | int = 0,
+    row_count_u_i32: fx.Int32 | None = None,
+    flag_sub_idx_i32: fx.Int32 | None = None,
 ) -> None:
     """Fire peer transport (or CU-push completion flag) for remote band `peer_rank`."""
     slot = epoch_i32 & fx.Int32(1)
     epoch_u64 = fx.Int64(fx.Uint32(epoch_i32))
     rect_x_rt = fx.Int32(cfg.rect_x) if rect_x_i32 is None else fx.Int32(rect_x_i32)
+    eff_sub_idx = win_idx_i32 if flag_sub_idx_i32 is None else fx.Int32(flag_sub_idx_i32)
     flag_off = (
-        fx.Int64(cl.PH_COMB_1HOP) * fx.Int64(cl.MAX_IPC_SUB_IDX) + fx.Int64(win_idx_i32)
+        fx.Int64(cl.PH_COMB_1HOP) * fx.Int64(cl.MAX_IPC_SUB_IDX)
+        + fx.Int64(eff_sub_idx)
     ) * fx.Int64(cl.MAX_WORLD_RANKS * 8) + fx.Int64(rank_i32) * fx.Int64(8)
     peer_flag_va = peer_ipc_va + flag_off
 
@@ -1231,26 +1236,41 @@ def _trigger_band_transport(
                             epoch_u64,
                         )
             else:
-                dst_inbox_va = (
-                    peer_ipc_va
-                    + comb_inbox_slot_off
-                    + fx.Int64(rank_i32)
-                    * fx.Int64(l_rows_unit)
-                    * fx.Int64(cfg.d_wire_pitch)
-                    + fx.Int64(col_off_i32 // 512) * fx.Int64(cfg.wire_unit_bytes)
+                eff_row_start_u = fx.Int32(row_start_u_i32)
+                eff_rows_u = (
+                    l_rows_unit
+                    if row_count_u_i32 is None
+                    else fx.Int32(row_count_u_i32)
                 )
-                sdma.sdma_put_2d_subwin(
-                    handles_va,
-                    peer_rank,
-                    send_band_va,
-                    rect_x_rt,
-                    dst_inbox_va,
-                    fx.Int32(cfg.d_wire_pitch),
-                    rect_x_rt,
-                    l_rows_unit,
-                    peer_flag_va,
-                    epoch_u64,
-                )
+                if eff_rows_u > fx.Int32(0):
+                    src_sub_va = send_band_va + fx.Int64(eff_row_start_u) * fx.Int64(
+                        rect_x_rt
+                    )
+                    dst_inbox_va = (
+                        peer_ipc_va
+                        + comb_inbox_slot_off
+                        + (
+                            fx.Int64(rank_i32) * fx.Int64(l_rows_unit)
+                            + fx.Int64(eff_row_start_u)
+                        )
+                        * fx.Int64(cfg.d_wire_pitch)
+                        + fx.Int64(col_off_i32 // 512) * fx.Int64(cfg.wire_unit_bytes)
+                    )
+                    sdma.sdma_put_2d_subwin(
+                        handles_va,
+                        peer_rank,
+                        src_sub_va,
+                        rect_x_rt,
+                        dst_inbox_va,
+                        fx.Int32(cfg.d_wire_pitch),
+                        rect_x_rt,
+                        eff_rows_u,
+                        peer_flag_va,
+                        epoch_u64,
+                    )
+                else:
+                    isa.sys_st_u64(peer_flag_va, epoch_u64)
+                    isa.wait_vmcnt(0)
         else:
             nbytes_b = t_act_unit * rect_x_rt
             dst_inbox_va = (
@@ -1309,6 +1329,9 @@ def emit_ksum_and_send_win_8w(
     bd_win_i32: fx.Int32 | int | None = None,
     active_wg_id_i32: fx.Int32 | None = None,
     active_num_wgs_i32: fx.Int32 | None = None,
+    row_start_i32: fx.Int32 | None = None,
+    row_end_i32: fx.Int32 | None = None,
+    band_idx_i32: fx.Int32 | None = None,
 ) -> None:
     """Wave-independent ksum + wire encode + per-band immediate transport for one window."""
     del err_va
@@ -1355,6 +1378,16 @@ def emit_ksum_and_send_win_8w(
 
     lds_wave_base = lds_base_i32 + wave_in_wg * fx.Int32(_INT4_LDS_STRIDE_PER_WAVE)
     trig_mask = fx.Int32(0)
+    has_row_band = (row_start_i32 is not None) and (row_end_i32 is not None)
+    if fx.const_expr(has_row_band):
+        b_start_u = fx.Int32(row_start_i32) // fx.Int32(cfg.wire_unit_rows)
+        b_end_u = (
+            fx.Int32(row_end_i32) + fx.Int32(cfg.wire_unit_rows - 1)
+        ) // fx.Int32(cfg.wire_unit_rows)
+        b_rows_u = (b_end_u > b_start_u).select(b_end_u - b_start_u, fx.Int32(0))
+    else:
+        b_start_u = fx.Int32(0)
+        b_rows_u = l_rows_unit
 
     step = fx.Int32(0)
     while step < fx.Int32(cfg.world):
@@ -1366,7 +1399,7 @@ def emit_ksum_and_send_win_8w(
         is_self = b == rank_i32
         if fx.const_expr(cfg.dense_combine):
             t_act = l_rows_i32
-            t_act_unit = l_rows_unit
+            t_act_unit = b_rows_u if fx.const_expr(has_row_band) else l_rows_unit
         else:
             t_act = isa.agent_ld_u32(disp_peer_counts_va + fx.Int64(b) * fx.Int64(4))
             t_act_unit = (t_act + fx.Int32(cfg.wire_unit_rows - 1)) // fx.Int32(
@@ -1383,11 +1416,21 @@ def emit_ksum_and_send_win_8w(
             ).select(fx.Int32(1), fx.Int32(0))
 
         need_trigger = fx.Int32(0)
-        done_va = ctrl_slot_va + (
-            fx.Int64(cl.CTRL_BAND_ENC_DONE_BASE)
-            + ((fx.Int64(win_idx_i32) & fx.Int64(15)) * fx.Int64(8) + fx.Int64(step))
-            * fx.Int64(32)
-        ) * fx.Int64(4)
+        if fx.const_expr(band_idx_i32 is not None):
+            done_va = ctrl_slot_va + (
+                fx.Int64(cl.CTRL_COMB_BAND_DONE_BASE)
+                + fx.Int64(band_idx_i32) * fx.Int64(8)
+                + fx.Int64(step)
+            ) * fx.Int64(4)
+        else:
+            done_va = ctrl_slot_va + (
+                fx.Int64(cl.CTRL_BAND_ENC_DONE_BASE)
+                + (
+                    (fx.Int64(win_idx_i32) & fx.Int64(15)) * fx.Int64(8)
+                    + fx.Int64(step)
+                )
+                * fx.Int64(32)
+            ) * fx.Int64(4)
 
         if chunks_for_b == fx.Int32(0):
             if (cfg.world > 1) and (~is_self) & (global_wave == fx.Int32(0)) & (
@@ -1471,7 +1514,7 @@ def emit_ksum_and_send_win_8w(
             c_done = fx.Int32(0)
             while c_idx < chunks_for_b:
                 if fx.const_expr(True):
-                    unit_row = c_idx // n_unit_cols_rt
+                    unit_row = b_start_u + (c_idx // n_unit_cols_rt)
                     unit_col = c_idx % n_unit_cols_rt
                     col_in_win = unit_col * fx.Int32(512)
                     dst_soff = unit_row * fx.Int32(dst_pitch) + unit_col * fx.Int32(
@@ -1752,7 +1795,9 @@ def emit_ksum_and_send_win_8w(
                 b_t_i32 = fx.Int32(b_t)
                 if ((trig_mask >> b_t_i32) & fx.Int32(1)) != fx.Int32(0):
                     if fx.const_expr(cfg.dense_combine):
-                        t_act_u_t = l_rows_unit
+                        t_act_u_t = (
+                            b_rows_u if fx.const_expr(has_row_band) else l_rows_unit
+                        )
                     else:
                         t_act_t = isa.agent_ld_u32(
                             disp_peer_counts_va + fx.Int64(b_t) * fx.Int64(4)
@@ -1794,6 +1839,14 @@ def emit_ksum_and_send_win_8w(
                         relay_poll_tab_va=fx.Int64(relay_poll_tab_va),
                         cfg=cfg,
                         rect_x_i32=rect_x_rt,
+                        row_start_u_i32=b_start_u,
+                        row_count_u_i32=t_act_u_t,
+                        flag_sub_idx_i32=(
+                            fx.Int32(cl.PH_COMB_1HOP_BAND_BASE)
+                            + fx.Int32(band_idx_i32)
+                            if band_idx_i32 is not None
+                            else None
+                        ),
                     )
 
 
@@ -1995,13 +2048,28 @@ def _emit_combine_compress_ag_int4(
     wave_in_wg: fx.Int32,
     *,
     cfg: CombineEpiConfig,
+    row_start_i32: fx.Int32 | None = None,
+    row_end_i32: fx.Int32 | None = None,
+    pipelined_owner_reduce: bool = False,
+    u_owner_va: fx.Int64 = fx.Int64(0),
 ) -> None:
     n_chunks = cfg.model_dim // 512
+    win_widths = (
+        cfg.windows if cfg.windows is not None else (cfg.bd_win,) * cfg.n_win
+    )
+    n_chunks_pre = (
+        (cfg.model_dim - win_widths[-1]) // 512 if pipelined_owner_reduce else 0
+    )
     valid_owner_units = (valid_owner_rows_i32 + fx.Int32(3)) // fx.Int32(4)
     lds_wave_base = lds_base_i32 + wave_in_wg * fx.Int32(_INT4_LDS_STRIDE_PER_WAVE)
     ag_d_pitch = n_chunks * cl.INT4_BLOCK_BYTES
     ag_self_rsrc = isa.buf_rsrc(ag_self_va, l_rows_unit * fx.Int32(ag_d_pitch))
     inbox_rsrc = isa.buf_rsrc(comb_inbox_slot_va, 0x7FFFF000)
+    u_rsrc = (
+        isa.buf_rsrc(u_owner_va, valid_owner_rows_i32 * fx.Int32(cfg.model_dim * 4))
+        if pipelined_owner_reduce
+        else inbox_rsrc
+    )
     res_in_rsrc = (
         isa.buf_rsrc(residual_va, valid_owner_rows_i32 * fx.Int32(cfg.model_dim * 2))
         if cfg.epi_mode == "add_rmsnorm"
@@ -2016,10 +2084,21 @@ def _emit_combine_compress_ag_int4(
     )
     is_hi_pair = lane >= fx.Int32(32)
     lane_mod32 = lane & fx.Int32(31)
+    has_band = (row_start_i32 is not None) and (row_end_i32 is not None)
+    row_u = fx.Int32(0)
+    row_u_end = valid_owner_units
     done_epi = fx.Int32(0)
+    if fx.const_expr(has_band):
+        wg_x_c = fx.Int32(gpu.block_id("x"))
+        grid_x_c = fx.Int32(gpu.grid_dim.x)
+        row_u_start = fx.Int32(row_start_i32) // fx.Int32(4)
+        row_u_end = (fx.Int32(row_end_i32) + fx.Int32(3)) // fx.Int32(4)
+        row_u = row_u_start + wave_in_wg * grid_x_c + wg_x_c
+        done_epi = (row_u >= row_u_end).select(fx.Int32(1), fx.Int32(0))
     while done_epi == fx.Int32(0):
-        row_u = _wave_atomic_add_i32(claim_va, fx.Int32(1), lane)
-        if row_u >= valid_owner_units:
+        if fx.const_expr(not has_band):
+            row_u = _wave_atomic_add_i32(claim_va, fx.Int32(1), lane)
+        if row_u >= row_u_end:
             done_epi = fx.Int32(1)
         else:
             r01 = row_u * fx.Int32(4) + is_hi_pair.select(fx.Int32(1), fx.Int32(0))
@@ -2029,7 +2108,43 @@ def _emit_combine_compress_ag_int4(
             for c in fx.range_constexpr(n_chunks):
                 acc0 = [fx.Float32(0.0)] * 16
                 acc1 = [fx.Float32(0.0)] * 16
-                if fx.const_expr(cfg.dense_combine):
+                if fx.const_expr(pipelined_owner_reduce and (c < n_chunks_pre)):
+                    voff_u = fx.Int32(c * 2048) + lane_mod32 * fx.Int32(64)
+                    if v01:
+                        u0_soff = r01 * fx.Int32(cfg.model_dim * 4)
+                        u0_v = [
+                            isa.buf_load_v4i32(
+                                u_rsrc,
+                                voff_u + fx.Int32(k * 16),
+                                u0_soff,
+                                aux=isa.AUX_SC1,
+                            )
+                            for k in fx.range_constexpr(4)
+                        ]
+                        isa.wait_vmcnt(0)
+                        for k in fx.range_constexpr(4):
+                            for e_i in fx.range_constexpr(4):
+                                acc0[k * 4 + e_i] = fx.Int32(u0_v[k][e_i]).bitcast(
+                                    fx.Float32
+                                )
+                    if v23:
+                        u1_soff = r23 * fx.Int32(cfg.model_dim * 4)
+                        u1_v = [
+                            isa.buf_load_v4i32(
+                                u_rsrc,
+                                voff_u + fx.Int32(k * 16),
+                                u1_soff,
+                                aux=isa.AUX_SC1,
+                            )
+                            for k in fx.range_constexpr(4)
+                        ]
+                        isa.wait_vmcnt(0)
+                        for k in fx.range_constexpr(4):
+                            for e_i in fx.range_constexpr(4):
+                                acc1[k * 4 + e_i] = fx.Int32(u1_v[k][e_i]).bitcast(
+                                    fx.Float32
+                                )
+                elif fx.const_expr(cfg.dense_combine):
                     raw01_list = []
                     raw23_list = []
                     r01_in_blk = is_hi_pair.select(fx.Int32(1), fx.Int32(0))
@@ -2219,6 +2334,10 @@ def _emit_combine_compress_ag_int4(
                     dst_soff,
                     aux=isa.AUX_SYS,
                 )
+        if fx.const_expr(has_band):
+            row_u = row_u + grid_x_c * fx.Int32(cl.WAVES_PER_WG)
+            if row_u >= row_u_end:
+                done_epi = fx.Int32(1)
 
 
 @flyc.jit
@@ -2430,6 +2549,11 @@ def emit_combine_and_epilogue_8w(
     pipelined_owner_reduce: bool = False,
     u_owner_va: fx.Int64 = fx.Int64(0),
     owner_sq_va: fx.Int64 = fx.Int64(0),
+    row_start_i32: fx.Int32 | None = None,
+    row_end_i32: fx.Int32 | None = None,
+    wait_1hop_flags: bool = True,
+    preload_norm_weight: bool = True,
+    lds_wt_base_i32: fx.Int32 | None = None,
 ) -> None:
     """1-hop Combine decode + single-pass register-resident epilogue (+ optional 2nd-hop AG)."""
     tid = fx.Int32(gpu.thread_id("x"))
@@ -2455,7 +2579,7 @@ def emit_combine_and_epilogue_8w(
     )
 
     # 1. Wait for 1-hop Combine IPC flags (world > 1) — parallelize across all 8 waves
-    if fx.const_expr(cfg.world > 1):
+    if fx.const_expr(cfg.world > 1 and wait_1hop_flags):
         if fx.const_expr(pipelined_owner_reduce):
             if wave_in_wg == fx.Int32(0):
                 win_w = fx.Int32(cfg.n_win - 1)
@@ -2533,9 +2657,11 @@ def emit_combine_and_epilogue_8w(
         and (cfg.world * 3 <= 63)
     )
 
+    eff_wt_lds = lds_base_i32 if lds_wt_base_i32 is None else lds_wt_base_i32
     # 2. Preload norm_weight[0..D] into LDS once per WG (skip for use_coop8_p2, raw_bf16, compress_ag_int4)
     if fx.const_expr(
-        (cfg.epi_mode != "raw_bf16")
+        preload_norm_weight
+        and (cfg.epi_mode != "raw_bf16")
         and (not cfg.compress_ag_int4)
         and (not use_coop8_p2)
     ):
@@ -2554,7 +2680,7 @@ def emit_combine_and_epilogue_8w(
         isa.wait_vmcnt(0)
         for byte_off, v4_wt in wt_loads:
             if byte_off < fx.Int32(wt_bytes):
-                _lds_store_v4i32(lds_base_i32 + byte_off, v4_wt)
+                _lds_store_v4i32(eff_wt_lds + byte_off, v4_wt)
         isa.s_barrier()
 
     # 3. Compute output / AG base addresses (SRDs created lazily per phase to minimize SGPR pressure)
@@ -2676,6 +2802,10 @@ def emit_combine_and_epilogue_8w(
             lane,
             wave_in_wg,
             cfg=cfg,
+            row_start_i32=row_start_i32,
+            row_end_i32=row_end_i32,
+            pipelined_owner_reduce=pipelined_owner_reduce,
+            u_owner_va=u_owner_va,
         )
         return
 
@@ -2916,8 +3046,12 @@ def emit_combine_and_epilogue_8w(
     wg_x_epi = fx.Int32(gpu.block_id("x"))
     grid_x_epi = fx.Int32(gpu.grid_dim.x)
     total_waves_epi = grid_x_epi * fx.Int32(cl.WAVES_PER_WG)
-    r_loc = wave_in_wg * grid_x_epi + wg_x_epi
-    while r_loc < valid_owner_rows_i32:
+    eff_r_start = fx.Int32(0) if row_start_i32 is None else fx.Int32(row_start_i32)
+    eff_r_end = (
+        valid_owner_rows_i32 if row_end_i32 is None else fx.Int32(row_end_i32)
+    )
+    r_loc = eff_r_start + wave_in_wg * grid_x_epi + wg_x_epi
+    while r_loc < eff_r_end:
         if fx.const_expr(True):
             # Accumulate u[0..D] across g = 0 .. world - 1 in deterministic order
             v_row = [fx.Float32(0.0)] * (n_chunks * 8)
@@ -3307,11 +3441,11 @@ def emit_combine_and_epilogue_8w(
             if fx.const_expr(cfg.epi_mode != "raw_bf16"):
                 rstd_pk = fx.Vector.from_elements([rstd, rstd], fx.Float32)
                 one_pk = fx.full(2, 1.0, fx.Float32)
-                v4_wt_cur = _lds_load_v4i32(lds_base_i32 + lane * fx.Int32(16))
+                v4_wt_cur = _lds_load_v4i32(eff_wt_lds + lane * fx.Int32(16))
                 for c in fx.range_constexpr(n_chunks):
                     if fx.const_expr(c + 1 < n_chunks):
                         v4_wt_nxt = _lds_load_v4i32(
-                            lds_base_i32
+                            eff_wt_lds
                             + fx.Int32((c + 1) * 1024)
                             + lane * fx.Int32(16)
                         )

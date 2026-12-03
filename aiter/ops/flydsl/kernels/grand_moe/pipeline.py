@@ -2224,6 +2224,762 @@ def _compile_persistent_phase2_wrapper(
     return isa.fast_launcher(_launch)
 
 
+def _fence_release_l2() -> None:
+    """Flush L2 dirty lines to coherent memory and wait for completion (gfx950)."""
+    _llvm.inline_asm(
+        None,
+        [],
+        "buffer_wbl2 sc0 sc1\ns_waitcnt vmcnt(0)",
+        "",
+        has_side_effects=True,
+    )
+
+
+def _fence_acquire_l1_l2() -> None:
+    """Invalidate L1v and L2 caches so subsequent loads see cross-XCD writes (gfx950)."""
+    _llvm.inline_asm(
+        None,
+        [],
+        "buffer_inv sc0 sc1",
+        "",
+        has_side_effects=True,
+    )
+
+
+@flyc.jit
+def _grid_barrier_256(
+    ctrl_slot_va: fx.Int64,
+    tid: fx.Int32,
+    *,
+    word_offset: int,
+    flush_l2: bool = False,
+) -> None:
+    """256-WG device-scope barrier (with optional per-CU L2 writeback + L2/L1v invalidate)."""
+    isa.wait_vmcnt_barrier(0)
+    if tid == fx.Int32(0):
+        if fx.const_expr(flush_l2):
+            _fence_release_l2()
+        bar_va = ctrl_slot_va + fx.Int64(word_offset * 4)
+        isa.agent_atomic_add_i32(bar_va, fx.Int32(1))
+        while isa.agent_ld_u32(bar_va) < fx.Int32(cl.NUM_CUS):
+            rocdl.s_sleep(1)
+        if fx.const_expr(flush_l2):
+            _fence_acquire_l1_l2()
+    isa.s_barrier()
+    if fx.const_expr(flush_l2):
+        _llvm.inline_asm(None, [], "buffer_inv", "", has_side_effects=True)
+
+
+@flyc.jit
+def _emit_clear_next_ctrl_and_inc_epoch(
+    ctrl_va: fx.Int64,
+    ctrl_slot_va: fx.Int64,
+    epoch_va: fx.Int64,
+    epoch_i32: fx.Int32,
+    peer_ipc_tab_va: fx.Int64,
+    rank_i32: fx.Int32,
+    tid: fx.Int32,
+    wg_x: fx.Int32,
+    grid_x: fx.Int32,
+    *,
+    world: int,
+    output_sp: bool,
+    done_word_offset: int,
+) -> None:
+    """Clear next epoch's ctrl slot across grid and increment *epoch_va on last arriving WG."""
+    next_slot = (epoch_i32 + fx.Int32(1)) & fx.Int32(1)
+    next_ctrl_va = ctrl_va + fx.Int64(next_slot) * fx.Int64(
+        cl.CTRL_WORDS_PER_SLOT * 4
+    )
+    clear_vecs = cl.CTRL_FULL_CLEAR_WORDS // 4
+    next_ctrl_rsrc = isa.buf_rsrc(next_ctrl_va, cl.CTRL_FULL_CLEAR_WORDS * 4)
+    z4 = fx.full(4, 0, fx.Int32)
+    g_tid = wg_x * fx.Int32(cl.BLOCK_THREADS) + tid
+    g_stride = grid_x * fx.Int32(cl.BLOCK_THREADS)
+    idx = g_tid
+    while idx < fx.Int32(clear_vecs):
+        isa.buf_store_v4i32(z4, next_ctrl_rsrc, idx * fx.Int32(16), 0, aux=isa.AUX_SC1)
+        idx = idx + g_stride
+    isa.wait_vmcnt(0)
+    if tid == fx.Int32(0):
+        wg_done = isa.agent_atomic_add_i32(
+            ctrl_slot_va + fx.Int64(done_word_offset * 4), fx.Int32(1)
+        )
+        if (wg_done + fx.Int32(1)) == grid_x:
+            if fx.const_expr(output_sp and world > 1):
+                epoch_u64 = fx.Int64(fx.Uint32(epoch_i32))
+                flag_off = fx.Int64(
+                    cl.flag_byte_offset(cl.PH_DISP_CNT, 1, 0)
+                ) + fx.Int64(rank_i32) * fx.Int64(8)
+                for p in fx.range_constexpr(world):
+                    if fx.Int32(p) != rank_i32:
+                        p_ipc_va = isa.agent_ld_u64(
+                            peer_ipc_tab_va + fx.Int64(p) * fx.Int64(8)
+                        )
+                        isa.sys_st_u64(p_ipc_va + flag_off, epoch_u64)
+            isa.agent_st_u32(epoch_va, epoch_i32 + fx.Int32(1))
+            isa.wait_vmcnt(0)
+
+
+@flyc.jit
+def _emit_band_pipelined_final_win_and_ag(
+    lds_base: fx.Int32,
+    p_win_fin_va: fx.Int64,
+    s8_win_fin_va: fx.Int64,
+    tok_part_off_va: fx.Int64,
+    disp_recv_order_va: fx.Int64,
+    disp_peer_counts_va: fx.Int64,
+    send_buf_fin_va: fx.Int64,
+    ipc_me_va: fx.Int64,
+    peer_ipc_tab_va: fx.Int64,
+    handles_va: fx.Int64,
+    disp_send_idx_va: fx.Int64,
+    disp_send_cnts_va: fx.Int64,
+    residual_va: fx.Int64,
+    residual_out_va: fx.Int64,
+    norm_weight_va: fx.Int64,
+    out_va: fx.Int64,
+    out_scale_va: fx.Int64,
+    u_owner_va: fx.Int64,
+    owner_sq_va: fx.Int64,
+    ctrl_va: fx.Int64,
+    err_va: fx.Int64,
+    epoch_va: fx.Int64,
+    relay_bounce_tab_va: fx.Int64,
+    relay_poll_tab_va: fx.Int64,
+    w_fin: fx.Int32,
+    col_off_fin: fx.Int32,
+    bd_fin: fx.Int32,
+    t_global_i32: fx.Int32,
+    l_rows_i32: fx.Int32,
+    valid_owner_rows_i32: fx.Int32,
+    valid_rows_per_rank_i32: fx.Int32,
+    rank_i32: fx.Int32,
+    epoch_i32: fx.Int32,
+    eps_f32: fx.Float32,
+    *,
+    cfg: ce.CombineEpiConfig,
+    comb_slot0_off: int,
+    comb_slot_bytes: int,
+    ag_slot0_off: int,
+    ag_slot_bytes: int,
+) -> None:
+    """Final-window token-band pipelined ksum/RS -> RMSNorm -> 2nd-hop Output-AG -> peer unpack."""
+    tid = fx.Int32(gpu.thread_id("x"))
+    wg_x = fx.Int32(gpu.block_id("x"))
+    grid_x = fx.Int32(gpu.grid_dim.x)
+    wave_in_wg = tid // fx.Int32(64)
+    lane = tid % fx.Int32(64)
+    slot = epoch_i32 & fx.Int32(1)
+    ctrl_slot_va = ctrl_va + fx.Int64(slot) * fx.Int64(cl.CTRL_WORDS_PER_SLOT * 4)
+
+    ksum_lds_aligned = ((cl.WAVES_PER_WG * ce._INT4_LDS_STRIDE_PER_WAVE + 15) // 16) * 16
+    lds_wt_base = lds_base + fx.Int32(ksum_lds_aligned)
+
+    if fx.const_expr(cfg.epi_mode != "raw_bf16"):
+        wt_bytes = cfg.model_dim * 2
+        wt_rsrc = isa.buf_rsrc(norm_weight_va, wt_bytes)
+        step_bytes = cl.BLOCK_THREADS * 16
+        wt_loads = []
+        for off_base in fx.range_constexpr(0, wt_bytes, step_bytes):
+            byte_off = fx.Int32(off_base) + tid * fx.Int32(16)
+            wt_voff = (byte_off < fx.Int32(wt_bytes)).select(
+                byte_off, fx.Int32(cl.DROP_OFF)
+            )
+            wt_loads.append(
+                (byte_off, isa.buf_load_v4i32(wt_rsrc, wt_voff, 0, aux=isa.AUX_NONE))
+            )
+        isa.wait_vmcnt(0)
+        for byte_off, v4_wt in wt_loads:
+            if byte_off < fx.Int32(wt_bytes):
+                ce._lds_store_v4i32(lds_wt_base + byte_off, v4_wt)
+        isa.s_barrier()
+
+    band_rows = (
+        ((l_rows_i32 + fx.Int32(3)) // fx.Int32(4) + fx.Int32(31)) // fx.Int32(32)
+    ) * fx.Int32(32)
+    scale_row_bytes = cfg.model_dim // 32 if cfg.out_dtype in ("fp8", "fp4") else 0
+    n_chunks = cfg.model_dim // 512
+    ag_d_pitch = n_chunks * cl.INT4_BLOCK_BYTES
+    l_rows_u = (l_rows_i32 + fx.Int32(3)) // fx.Int32(4)
+    ag_row_bytes_eff = ag_d_pitch if cfg.compress_ag_int4 else cfg.out_row_bytes
+    ag_rows_eff = l_rows_u if cfg.compress_ag_int4 else l_rows_i32
+
+    ag_inbox_slot_va = (
+        ipc_me_va
+        + fx.Int64(ag_slot0_off)
+        + fx.Int64(slot) * fx.Int64(ag_slot_bytes)
+    )
+    ag_self_va = ag_inbox_slot_va + fx.Int64(rank_i32) * fx.Int64(
+        ag_rows_eff
+    ) * fx.Int64(ag_row_bytes_eff)
+    ag_scale_base_off = (
+        fx.Int64(cfg.world) * fx.Int64(l_rows_i32) * fx.Int64(cfg.out_row_bytes)
+    )
+    ag_self_scale_va = (
+        ag_inbox_slot_va
+        + ag_scale_base_off
+        + fx.Int64(rank_i32) * fx.Int64(l_rows_i32) * fx.Int64(scale_row_bytes)
+    )
+    ag_res_base_off = ag_scale_base_off + fx.Int64(cfg.world) * fx.Int64(
+        l_rows_i32
+    ) * fx.Int64(scale_row_bytes)
+    ag_self_res_va = (
+        ag_inbox_slot_va
+        + ag_res_base_off
+        + fx.Int64(rank_i32) * fx.Int64(l_rows_i32) * fx.Int64(cfg.model_dim * 2)
+    )
+
+    def _emit_ag_send_band(b_idx_i32: fx.Int32) -> None:
+        b_start_o = ce._i32_min(b_idx_i32 * band_rows, valid_owner_rows_i32)
+        b_end_o = ce._i32_min(
+            (b_idx_i32 + fx.Int32(1)) * band_rows, valid_owner_rows_i32
+        )
+        b_rows_o = b_end_o - b_start_o
+        isa.wait_vmcnt_barrier(0)
+        if tid == fx.Int32(0):
+            wg_done_b = isa.agent_atomic_add_i32(
+                ctrl_slot_va
+                + (fx.Int64(cl.CTRL_AG_BAND_DONE_BASE) + fx.Int64(b_idx_i32))
+                * fx.Int64(4),
+                fx.Int32(1),
+            )
+            if (wg_done_b + fx.Int32(1)) == grid_x:
+                epoch_u64 = fx.Int64(fx.Uint32(epoch_i32))
+                for p in fx.range_constexpr(cfg.world):
+                    p_i32 = fx.Int32(p)
+                    if p_i32 != rank_i32:
+                        p_ipc_va = isa.agent_ld_u64(
+                            peer_ipc_tab_va + fx.Int64(p_i32) * fx.Int64(8)
+                        )
+                        p_slot_va = (
+                            p_ipc_va
+                            + fx.Int64(ag_slot0_off)
+                            + fx.Int64(slot) * fx.Int64(ag_slot_bytes)
+                        )
+                        p_dst_va = p_slot_va + fx.Int64(rank_i32) * fx.Int64(
+                            ag_rows_eff
+                        ) * fx.Int64(ag_row_bytes_eff)
+                        p_flag_va = (
+                            p_ipc_va
+                            + (
+                                fx.Int64(cl.PH_COMB_AG)
+                                * fx.Int64(cl.MAX_IPC_SUB_IDX)
+                                + fx.Int64(b_idx_i32)
+                            )
+                            * fx.Int64(cl.MAX_WORLD_RANKS * 8)
+                            + fx.Int64(rank_i32) * fx.Int64(8)
+                        )
+                        if b_rows_o > fx.Int32(0):
+                            if fx.const_expr(cfg.compress_ag_int4):
+                                b_start_u_o = b_start_o // fx.Int32(4)
+                                b_rows_u_o = (b_rows_o + fx.Int32(3)) // fx.Int32(4)
+                                src_b_va = ag_self_va + fx.Int64(
+                                    b_start_u_o
+                                ) * fx.Int64(ag_d_pitch)
+                                dst_b_va = p_dst_va + fx.Int64(
+                                    b_start_u_o
+                                ) * fx.Int64(ag_d_pitch)
+                                b_out_bytes = b_rows_u_o * fx.Int32(ag_d_pitch)
+                            else:
+                                src_b_va = ag_self_va + fx.Int64(b_start_o) * fx.Int64(
+                                    cfg.out_row_bytes
+                                )
+                                dst_b_va = p_dst_va + fx.Int64(b_start_o) * fx.Int64(
+                                    cfg.out_row_bytes
+                                )
+                                b_out_bytes = b_rows_o * fx.Int32(cfg.out_row_bytes)
+                            if fx.const_expr(
+                                scale_row_bytes > 0 or cfg.epi_mode == "add_rmsnorm"
+                            ):
+                                copies: list[tuple[fx.Int64, fx.Int64, fx.Int32]] = [
+                                    (src_b_va, dst_b_va, b_out_bytes),
+                                ]
+                                if fx.const_expr(scale_row_bytes > 0):
+                                    src_sc_b = ag_self_scale_va + fx.Int64(
+                                        b_start_o
+                                    ) * fx.Int64(scale_row_bytes)
+                                    dst_sc_b = (
+                                        p_slot_va
+                                        + ag_scale_base_off
+                                        + fx.Int64(rank_i32)
+                                        * fx.Int64(l_rows_i32)
+                                        * fx.Int64(scale_row_bytes)
+                                        + fx.Int64(b_start_o)
+                                        * fx.Int64(scale_row_bytes)
+                                    )
+                                    copies.append(
+                                        (
+                                            src_sc_b,
+                                            dst_sc_b,
+                                            b_rows_o * fx.Int32(scale_row_bytes),
+                                        )
+                                    )
+                                if fx.const_expr(cfg.epi_mode == "add_rmsnorm"):
+                                    src_rs_b = ag_self_res_va + fx.Int64(
+                                        b_start_o
+                                    ) * fx.Int64(cfg.model_dim * 2)
+                                    dst_rs_b = (
+                                        p_slot_va
+                                        + ag_res_base_off
+                                        + fx.Int64(rank_i32)
+                                        * fx.Int64(l_rows_i32)
+                                        * fx.Int64(cfg.model_dim * 2)
+                                        + fx.Int64(b_start_o)
+                                        * fx.Int64(cfg.model_dim * 2)
+                                    )
+                                    copies.append(
+                                        (
+                                            src_rs_b,
+                                            dst_rs_b,
+                                            b_rows_o * fx.Int32(cfg.model_dim * 2),
+                                        )
+                                    )
+                                sdma.sdma_put_batched_1d(
+                                    handles_va,
+                                    p_i32,
+                                    copies,
+                                    p_flag_va,
+                                    epoch_u64,
+                                )
+                            else:
+                                cond_va = ipc_me_va + (
+                                    fx.Int64(cl.IPC_COND_FLAGS_BASE)
+                                    + (
+                                        (
+                                            fx.Int64(slot) * fx.Int64(8)
+                                            + fx.Int64(p_i32)
+                                        )
+                                        * fx.Int64(cl.MAX_IPC_SUB_IDX)
+                                        + fx.Int64(24)
+                                        + fx.Int64(b_idx_i32)
+                                    )
+                                    * fx.Int64(4)
+                                )
+                                sdma.sdma_put_1d(
+                                    handles_va,
+                                    p_i32,
+                                    src_b_va,
+                                    dst_b_va,
+                                    b_out_bytes,
+                                    p_flag_va,
+                                    epoch_u64,
+                                    cond_flag_va=cond_va,
+                                )
+                        else:
+                            isa.sys_st_u64(p_flag_va, epoch_u64)
+                            isa.wait_vmcnt(0)
+
+    def _emit_epi_band(b_idx_i32: fx.Int32) -> None:
+        if wave_in_wg == fx.Int32(0):
+            sdma.wait_ipc_flags_sys(
+                ipc_me_va,
+                cl.PH_COMB_1HOP,
+                fx.Int32(cl.PH_COMB_1HOP_BAND_BASE) + b_idx_i32,
+                rank_i32,
+                epoch_i32,
+                cfg.world,
+                lane,
+                err_va,
+            )
+            self_ksum_va = ctrl_slot_va + (
+                fx.Int64(cl.CTRL_AG_BAND_DONE_BASE + 4) + fx.Int64(b_idx_i32)
+            ) * fx.Int64(4)
+            while isa.agent_ld_u32(self_ksum_va) < grid_x:
+                rocdl.s_sleep(1)
+        isa.s_barrier()
+        b_start_o = ce._i32_min(b_idx_i32 * band_rows, valid_owner_rows_i32)
+        b_end_o = ce._i32_min(
+            (b_idx_i32 + fx.Int32(1)) * band_rows, valid_owner_rows_i32
+        )
+        ce.emit_combine_and_epilogue_8w(
+            lds_base,
+            ipc_me_va,
+            peer_ipc_tab_va,
+            handles_va,
+            disp_send_idx_va,
+            disp_send_cnts_va,
+            residual_va,
+            residual_out_va,
+            norm_weight_va,
+            out_va,
+            out_scale_va,
+            ctrl_va,
+            err_va,
+            t_global_i32,
+            l_rows_i32,
+            valid_owner_rows_i32,
+            rank_i32,
+            epoch_i32,
+            eps_f32,
+            cfg=cfg,
+            comb_slot0_off=comb_slot0_off,
+            comb_slot_bytes=comb_slot_bytes,
+            ag_slot0_off=ag_slot0_off,
+            ag_slot_bytes=ag_slot_bytes,
+            valid_rows_per_rank_i32=valid_rows_per_rank_i32,
+            pipelined_owner_reduce=True,
+            u_owner_va=u_owner_va,
+            owner_sq_va=owner_sq_va,
+            row_start_i32=b_start_o,
+            row_end_i32=b_end_o,
+            wait_1hop_flags=False,
+            preload_norm_weight=False,
+            lds_wt_base_i32=lds_wt_base,
+        )
+        _emit_ag_send_band(b_idx_i32)
+
+    # Software-pipelined band loop: ksum/RS(b) overlaps with RS(b-1) + RMSNorm(b-1) + AG(b-1)
+    b_idx = fx.Int32(0)
+    while b_idx < fx.Int32(cl.N_AG_BANDS):
+        b_start_s = ce._i32_min(b_idx * band_rows, l_rows_i32)
+        b_end_s = ce._i32_min((b_idx + fx.Int32(1)) * band_rows, l_rows_i32)
+        ce.emit_ksum_and_send_win_8w(
+            lds_base,
+            p_win_fin_va,
+            s8_win_fin_va,
+            tok_part_off_va,
+            disp_recv_order_va,
+            disp_peer_counts_va,
+            send_buf_fin_va,
+            ipc_me_va,
+            peer_ipc_tab_va,
+            handles_va,
+            ctrl_va,
+            err_va,
+            w_fin,
+            col_off_fin,
+            t_global_i32,
+            l_rows_i32,
+            rank_i32,
+            epoch_i32,
+            cfg=cfg,
+            comb_slot0_off=comb_slot0_off,
+            comb_slot_bytes=comb_slot_bytes,
+            valid_rows_per_rank_i32=valid_rows_per_rank_i32,
+            relay_bounce_tab_va=relay_bounce_tab_va,
+            relay_poll_tab_va=relay_poll_tab_va,
+            bd_win_i32=bd_fin,
+            active_wg_id_i32=wg_x,
+            active_num_wgs_i32=fx.Int32(cl.NUM_CUS),
+            row_start_i32=b_start_s,
+            row_end_i32=b_end_s,
+            band_idx_i32=b_idx,
+        )
+        isa.wait_vmcnt_barrier(0)
+        if tid == fx.Int32(0):
+            isa.agent_atomic_add_i32(
+                ctrl_slot_va
+                + (fx.Int64(cl.CTRL_AG_BAND_DONE_BASE + 4) + fx.Int64(b_idx))
+                * fx.Int64(4),
+                fx.Int32(1),
+            )
+        if b_idx >= fx.Int32(1):
+            _emit_epi_band(b_idx - fx.Int32(1))
+        b_idx = b_idx + fx.Int32(1)
+    _emit_epi_band(fx.Int32(cl.N_AG_BANDS - 1))
+
+    # Peer unpack per band as PH_COMB_AG(b_idx) arrives
+    eff_valid_per_rank = (
+        (valid_rows_per_rank_i32 >= fx.Int32(0)).select(
+            valid_rows_per_rank_i32, l_rows_i32
+        )
+        if cfg.input_sp
+        else l_rows_i32
+    )
+    stride_b = grid_x * fx.Int32(cl.BLOCK_THREADS * 16)
+    stride_b4 = stride_b * fx.Int32(4)
+    base_off_b = (wg_x * fx.Int32(cl.BLOCK_THREADS) + tid) * fx.Int32(16)
+    b_unp = fx.Int32(0)
+    while b_unp < fx.Int32(cl.N_AG_BANDS):
+        if wave_in_wg == fx.Int32(0):
+            sdma.wait_ipc_flags_sys(
+                ipc_me_va,
+                cl.PH_COMB_AG,
+                b_unp,
+                rank_i32,
+                epoch_i32,
+                cfg.world,
+                lane,
+                err_va,
+            )
+            if fx.const_expr(cfg.compress_ag_int4):
+                self_done_va = ctrl_slot_va + (
+                    fx.Int64(cl.CTRL_AG_BAND_DONE_BASE) + fx.Int64(b_unp)
+                ) * fx.Int64(4)
+                while isa.agent_ld_u32(self_done_va) < grid_x:
+                    rocdl.s_sleep(1)
+        isa.s_barrier()
+
+        if fx.const_expr(cfg.compress_ag_int4):
+            out_rsrc = isa.buf_rsrc(
+                out_va, t_global_i32 * fx.Int32(cfg.out_row_bytes)
+            )
+            for p_owner in fx.range_constexpr(cfg.world):
+                p_i32 = fx.Int32(p_owner)
+                if fx.const_expr(cfg.input_sp):
+                    p_row_start = p_i32 * eff_valid_per_rank
+                    valid_p = eff_valid_per_rank
+                else:
+                    p_row_start = p_i32 * l_rows_i32
+                    rem_p = t_global_i32 - p_row_start
+                    valid_p = (rem_p > fx.Int32(0)).select(
+                        (rem_p < l_rows_i32).select(rem_p, l_rows_i32), fx.Int32(0)
+                    )
+                b_start_p = ce._i32_min(b_unp * band_rows, valid_p)
+                b_end_p = ce._i32_min((b_unp + fx.Int32(1)) * band_rows, valid_p)
+                r_loc = b_start_p + wg_x * fx.Int32(8) + wave_in_wg
+                while r_loc < b_end_p:
+                    row_u = r_loc >> fx.Int32(2)
+                    row_in_blk = r_loc & fx.Int32(3)
+                    src_blk_va = (
+                        ag_inbox_slot_va
+                        + fx.Int64(p_owner) * fx.Int64(l_rows_u) * fx.Int64(ag_d_pitch)
+                        + fx.Int64(row_u) * fx.Int64(ag_d_pitch)
+                    )
+                    src_rsrc = isa.buf_rsrc(src_blk_va, ag_d_pitch)
+                    v_row: list[fx.Float32] = []
+                    for c in fx.range_constexpr(n_chunks):
+                        dec = ce._decode_wire_8_elems(
+                            src_rsrc,
+                            fx.Int32(c * cl.INT4_BLOCK_BYTES),
+                            row_in_blk,
+                            lane,
+                            wire_format="int4",
+                        )
+                        for e_i in fx.range_constexpr(8):
+                            v_row.append(dec[e_i])
+                    if fx.const_expr(cfg.epi_mode != "raw_bf16"):
+                        sq_sum = fx.Float32(0.0)
+                        for idx in fx.range_constexpr(n_chunks * 8):
+                            sq_sum = sq_sum + v_row[idx] * v_row[idx]
+                        total_sq = ce._wave_sum_f32(sq_sum)
+                        rstd = fx.Float32(
+                            fmath.rsqrt(
+                                total_sq * fx.Float32(1.0 / float(cfg.model_dim))
+                                + eps_f32
+                            )
+                        )
+                        for c in fx.range_constexpr(n_chunks):
+                            v4_wt = ce._lds_load_v4i32(
+                                lds_wt_base + fx.Int32(c * 1024) + lane * fx.Int32(16)
+                            )
+                            isa.wait_lgkmcnt(0)
+                            for w_i in fx.range_constexpr(4):
+                                w_lo, w_hi = ce._unpack_bf16x2(fx.Int32(v4_wt[w_i]))
+                                if fx.const_expr(cfg.unit_offset_norm):
+                                    w_lo = isa.v_add_f32_scalar(fx.Float32(1.0), w_lo)
+                                    w_hi = isa.v_add_f32_scalar(fx.Float32(1.0), w_hi)
+                                v_row[c * 8 + 2 * w_i] = isa.v_mul_f32_scalar(
+                                    isa.v_mul_f32_scalar(v_row[c * 8 + 2 * w_i], rstd),
+                                    w_lo,
+                                )
+                                v_row[c * 8 + 2 * w_i + 1] = isa.v_mul_f32_scalar(
+                                    isa.v_mul_f32_scalar(
+                                        v_row[c * 8 + 2 * w_i + 1], rstd
+                                    ),
+                                    w_hi,
+                                )
+                    out_row_soff = (p_row_start + r_loc) * fx.Int32(cfg.out_row_bytes)
+                    for c in fx.range_constexpr(n_chunks):
+                        words = [
+                            ce._pack_bf16x2(v_row[c * 8 + 0], v_row[c * 8 + 1]),
+                            ce._pack_bf16x2(v_row[c * 8 + 2], v_row[c * 8 + 3]),
+                            ce._pack_bf16x2(v_row[c * 8 + 4], v_row[c * 8 + 5]),
+                            ce._pack_bf16x2(v_row[c * 8 + 6], v_row[c * 8 + 7]),
+                        ]
+                        isa.buf_store_v4i32(
+                            fx.Vector.from_elements(words, fx.Int32),
+                            out_rsrc,
+                            fx.Int32(c * 1024) + lane * fx.Int32(16),
+                            out_row_soff,
+                            aux=isa.AUX_SC1,
+                        )
+                    r_loc = r_loc + grid_x * fx.Int32(8)
+        else:
+            for p in fx.range_constexpr(cfg.world):
+                p_i32 = fx.Int32(p)
+                if p_i32 != rank_i32:
+                    if fx.const_expr(cfg.input_sp):
+                        p_row_start = p_i32 * eff_valid_per_rank
+                        valid_p = eff_valid_per_rank
+                    else:
+                        p_row_start = p_i32 * l_rows_i32
+                        rem_p = t_global_i32 - p_row_start
+                        valid_p = (rem_p > fx.Int32(0)).select(
+                            (rem_p < l_rows_i32).select(rem_p, l_rows_i32), fx.Int32(0)
+                        )
+                    b_start_p = ce._i32_min(b_unp * band_rows, valid_p)
+                    b_end_p = ce._i32_min((b_unp + fx.Int32(1)) * band_rows, valid_p)
+                    b_rows_p = b_end_p - b_start_p
+                    p_bytes = b_rows_p * fx.Int32(cfg.out_row_bytes)
+                    if p_bytes > fx.Int32(0):
+                        src_p_va = (
+                            ag_inbox_slot_va
+                            + fx.Int64(p) * fx.Int64(l_rows_i32) * fx.Int64(cfg.out_row_bytes)
+                            + fx.Int64(b_start_p) * fx.Int64(cfg.out_row_bytes)
+                        )
+                        dst_p_va = out_va + fx.Int64(p_row_start + b_start_p) * fx.Int64(
+                            cfg.out_row_bytes
+                        )
+                        src_p_rsrc = isa.buf_rsrc(src_p_va, p_bytes)
+                        dst_p_rsrc = isa.buf_rsrc(dst_p_va, p_bytes)
+                        off_b = base_off_b
+                        while off_b + stride_b * fx.Int32(3) < p_bytes:
+                            v0 = isa.buf_load_v4i32(src_p_rsrc, off_b, 0, aux=isa.AUX_SYS)
+                            v1 = isa.buf_load_v4i32(
+                                src_p_rsrc, off_b + stride_b, 0, aux=isa.AUX_SYS
+                            )
+                            v2 = isa.buf_load_v4i32(
+                                src_p_rsrc,
+                                off_b + stride_b * fx.Int32(2),
+                                0,
+                                aux=isa.AUX_SYS,
+                            )
+                            v3 = isa.buf_load_v4i32(
+                                src_p_rsrc,
+                                off_b + stride_b * fx.Int32(3),
+                                0,
+                                aux=isa.AUX_SYS,
+                            )
+                            isa.wait_vmcnt(0)
+                            isa.buf_store_v4i32(v0, dst_p_rsrc, off_b, 0, aux=isa.AUX_SC1)
+                            isa.buf_store_v4i32(
+                                v1, dst_p_rsrc, off_b + stride_b, 0, aux=isa.AUX_SC1
+                            )
+                            isa.buf_store_v4i32(
+                                v2,
+                                dst_p_rsrc,
+                                off_b + stride_b * fx.Int32(2),
+                                0,
+                                aux=isa.AUX_SC1,
+                            )
+                            isa.buf_store_v4i32(
+                                v3,
+                                dst_p_rsrc,
+                                off_b + stride_b * fx.Int32(3),
+                                0,
+                                aux=isa.AUX_SC1,
+                            )
+                            off_b = off_b + stride_b4
+                        while off_b < p_bytes:
+                            v4_ag = isa.buf_load_v4i32(
+                                src_p_rsrc, off_b, 0, aux=isa.AUX_SYS
+                            )
+                            isa.wait_vmcnt(0)
+                            isa.buf_store_v4i32(
+                                v4_ag, dst_p_rsrc, off_b, 0, aux=isa.AUX_SC1
+                            )
+                            off_b = off_b + stride_b
+                        if fx.const_expr(scale_row_bytes > 0):
+                            p_sc_bytes = b_rows_p * fx.Int32(scale_row_bytes)
+                            src_sc_va = (
+                                ag_inbox_slot_va
+                                + ag_scale_base_off
+                                + fx.Int64(p)
+                                * fx.Int64(l_rows_i32)
+                                * fx.Int64(scale_row_bytes)
+                                + fx.Int64(b_start_p) * fx.Int64(scale_row_bytes)
+                            )
+                            dst_sc_va = out_scale_va + fx.Int64(
+                                p_row_start + b_start_p
+                            ) * fx.Int64(scale_row_bytes)
+                            src_sc_rsrc = isa.buf_rsrc(src_sc_va, p_sc_bytes)
+                            dst_sc_rsrc = isa.buf_rsrc(dst_sc_va, p_sc_bytes)
+                            off_s = base_off_b
+                            while off_s < p_sc_bytes:
+                                v4_sc = isa.buf_load_v4i32(
+                                    src_sc_rsrc, off_s, 0, aux=isa.AUX_SYS
+                                )
+                                isa.wait_vmcnt(0)
+                                isa.buf_store_v4i32(
+                                    v4_sc, dst_sc_rsrc, off_s, 0, aux=isa.AUX_SC1
+                                )
+                                off_s = off_s + stride_b
+                        if fx.const_expr(cfg.epi_mode == "add_rmsnorm"):
+                            p_res_bytes = b_rows_p * fx.Int32(cfg.model_dim * 2)
+                            src_res_va = (
+                                ag_inbox_slot_va
+                                + ag_res_base_off
+                                + fx.Int64(p)
+                                * fx.Int64(l_rows_i32)
+                                * fx.Int64(cfg.model_dim * 2)
+                                + fx.Int64(b_start_p) * fx.Int64(cfg.model_dim * 2)
+                            )
+                            dst_res_va = residual_out_va + fx.Int64(
+                                p_row_start + b_start_p
+                            ) * fx.Int64(cfg.model_dim * 2)
+                            src_res_rsrc = isa.buf_rsrc(src_res_va, p_res_bytes)
+                            dst_res_rsrc = isa.buf_rsrc(dst_res_va, p_res_bytes)
+                            off_r = base_off_b
+                            while off_r + stride_b * fx.Int32(3) < p_res_bytes:
+                                r0 = isa.buf_load_v4i32(
+                                    src_res_rsrc, off_r, 0, aux=isa.AUX_SYS
+                                )
+                                r1 = isa.buf_load_v4i32(
+                                    src_res_rsrc, off_r + stride_b, 0, aux=isa.AUX_SYS
+                                )
+                                r2 = isa.buf_load_v4i32(
+                                    src_res_rsrc,
+                                    off_r + stride_b * fx.Int32(2),
+                                    0,
+                                    aux=isa.AUX_SYS,
+                                )
+                                r3 = isa.buf_load_v4i32(
+                                    src_res_rsrc,
+                                    off_r + stride_b * fx.Int32(3),
+                                    0,
+                                    aux=isa.AUX_SYS,
+                                )
+                                isa.wait_vmcnt(0)
+                                isa.buf_store_v4i32(
+                                    r0, dst_res_rsrc, off_r, 0, aux=isa.AUX_SC1
+                                )
+                                isa.buf_store_v4i32(
+                                    r1, dst_res_rsrc, off_r + stride_b, 0, aux=isa.AUX_SC1
+                                )
+                                isa.buf_store_v4i32(
+                                    r2,
+                                    dst_res_rsrc,
+                                    off_r + stride_b * fx.Int32(2),
+                                    0,
+                                    aux=isa.AUX_SC1,
+                                )
+                                isa.buf_store_v4i32(
+                                    r3,
+                                    dst_res_rsrc,
+                                    off_r + stride_b * fx.Int32(3),
+                                    0,
+                                    aux=isa.AUX_SC1,
+                                )
+                                off_r = off_r + stride_b4
+                            while off_r < p_res_bytes:
+                                v4_r = isa.buf_load_v4i32(
+                                    src_res_rsrc, off_r, 0, aux=isa.AUX_SYS
+                                )
+                                isa.wait_vmcnt(0)
+                                isa.buf_store_v4i32(
+                                    v4_r, dst_res_rsrc, off_r, 0, aux=isa.AUX_SC1
+                                )
+                                off_r = off_r + stride_b
+        b_unp = b_unp + fx.Int32(1)
+
+    _emit_clear_next_ctrl_and_inc_epoch(
+        ctrl_va,
+        ctrl_slot_va,
+        epoch_va,
+        epoch_i32,
+        peer_ipc_tab_va,
+        rank_i32,
+        tid,
+        wg_x,
+        grid_x,
+        world=cfg.world,
+        output_sp=cfg.output_sp,
+        done_word_offset=cl.CTRL_P1_WGS_DONE,
+    )
+
+
 def _compile_combine_epi_wrapper(
     cfg: ce.CombineEpiConfig,
     comb_slot0_off: int,
@@ -4098,6 +4854,2086 @@ def _can_use_fuse_w0_on_p1(
     return total_lds <= cl.MAX_LDS_BYTES
 
 
+def _compile_grandpipe_persistent_wrapper(
+    gemm1_cfg: g1.Gemm1Config,
+    gemm2_cfg: g2.Gemm2Config,
+    comb_cfg: ce.CombineEpiConfig,
+    disp_slot0_off: int,
+    disp_slot_bytes: int,
+    comb_slot0_off: int,
+    comb_slot_bytes: int,
+    ag_slot0_off: int,
+    ag_slot_bytes: int,
+    *,
+    k_gemm2: int,
+    dense_mode: bool,
+    g_exp: int,
+    pipelined_owner_reduce: bool,
+    band_pipelined_ag: bool,
+):
+    """Single-launch persistent GrandPipe (Phase 0 unpack -> Phase 1 G1 -> Phase 2 P2 -> Phase 3 Epi+AG)."""
+    g1_lds = g1.compute_gemm1_lds_bytes(gemm1_cfg)
+    g2_lds = g2.compute_lds_bytes(gemm2_cfg)
+    epi_lds = ce.combine_epi_lds_bytes(comb_cfg) + (
+        ((cl.WAVES_PER_WG * ce._INT4_LDS_STRIDE_PER_WAVE + 15) // 16) * 16
+        if band_pipelined_ag
+        else 0
+    )
+    lds_bytes = max(g1_lds, g2_lds, epi_lds)
+    lds_dwords = (lds_bytes + 3) // 4
+    mode = g2.resolve_gemm2_mode(gemm2_cfg)
+    fuse_ag = (
+        (comb_cfg.world > 1)
+        and (not comb_cfg.output_sp)
+        and (not comb_cfg.compress_ag_int4)
+        and (not band_pipelined_ag)
+    )
+    direct_raw_bf16_pipe = (
+        pipelined_owner_reduce
+        and (comb_cfg.epi_mode == "raw_bf16")
+        and (comb_cfg.out_dtype == "bf16")
+    )
+    scale_row_bytes = (
+        comb_cfg.model_dim // 32 if comb_cfg.out_dtype in ("fp8", "fp4") else 0
+    )
+    n_prod = k_gemm2 * cl.XCD_COUNT
+    n_cons = (cl.CUS_PER_XCD - k_gemm2) * cl.XCD_COUNT
+    win_widths = (
+        comb_cfg.windows
+        if comb_cfg.windows is not None
+        else (comb_cfg.bd_win,) * comb_cfg.n_win
+    )
+    kname = (
+        f"gm_grandpipe_{mode}_D{gemm1_cfg.model_dim}_I{gemm1_cfg.inter_dim_loc}"
+        f"_E{gemm1_cfg.num_experts_loc}_W{comb_cfg.world}_{gemm1_cfg.a_dtype}{gemm1_cfg.w1_dtype}"
+        f"_{gemm1_cfg.h_dtype}{gemm2_cfg.w2_dtype}_{gemm2_cfg.p_dtype}_{comb_cfg.wire_format}"
+        f"_k{k_gemm2}_dm{int(dense_mode)}_g{g_exp}_por{int(pipelined_owner_reduce)}"
+        f"_bpag{int(band_pipelined_ag)}_{comb_cfg.epi_mode}_{comb_cfg.out_dtype}"
+        f"_isp{int(comb_cfg.input_sp)}_osp{int(comb_cfg.output_sp)}_c4{int(comb_cfg.compress_ag_int4)}"
+    )
+
+    @flyc.kernel(name=kname, known_block_size=[cl.BLOCK_THREADS, 1, 1])
+    def _grandpipe_kernel(
+        ctx_ptrs_va: fx.Int64,
+        xq_va: fx.Int64,
+        xs_va: fx.Int64,
+        w1_va: fx.Int64,
+        w1s_va: fx.Int64,
+        w2_va: fx.Int64,
+        w2s_va: fx.Int64,
+        sorted_eids_va: fx.Int64,
+        mgroup_tab_va: fx.Int64,
+        total_m_tiles_va: fx.Int64,
+        exp_tile_offs_va: fx.Int64,
+        active_exps_va: fx.Int64,
+        num_active_exps_va: fx.Int64,
+        disp_send_idx_va: fx.Int64,
+        disp_send_cnts_va: fx.Int64,
+        ctrl_va: fx.Int64,
+        ipc_me_va: fx.Int64,
+        epoch_va: fx.Int64,
+        out_va: fx.Int64,
+        out_scale_va: fx.Int64,
+        residual_va: fx.Int64,
+        residual_out_va: fx.Int64,
+        norm_weight_va: fx.Int64,
+        t_in_i32: fx.Int32,
+        t_global_i32: fx.Int32,
+        l_rows_i32: fx.Int32,
+        valid_owner_rows_i32: fx.Int32,
+        valid_rows_per_rank_i32: fx.Int32,
+        m_partial_rows_i32: fx.Int32,
+        max_tiles_g1_i32: fx.Int32,
+        xq_b_i32: fx.Int32,
+        xs_b_i32: fx.Int32,
+        rank_i32: fx.Int32,
+        use_route_i32: fx.Int32,
+        use_s8_i32: fx.Int32,
+        situ_beta1: fx.Float32,
+        situ_beta2: fx.Float32,
+        clamp_limit: fx.Float32,
+        eps_f32: fx.Float32,
+    ):
+        @fx.struct
+        class SharedGP:
+            buf: fx.Array[fx.Int32, lds_dwords]
+
+        lds = (
+            fx.SharedAllocator()
+            .allocate(SharedGP)
+            .buf.peek()
+            .view(fx.make_layout(lds_dwords, 1))
+        )
+        lds_base = fx.Int32(fx.ptrtoint(fx.get_iter(lds)))
+
+        def _cptr(idx: int) -> fx.Int64:
+            return isa._uni_i64(isa.agent_ld_u64(ctx_ptrs_va + fx.Int64(idx * 8)))
+
+        def _win_col_off_and_bd(w_idx: fx.Int32) -> tuple[fx.Int32, fx.Int32]:
+            if fx.const_expr(len(set(win_widths)) == 1):
+                return w_idx * fx.Int32(win_widths[0]), fx.Int32(win_widths[0])
+            col_off = fx.Int32(0)
+            bd_w = fx.Int32(win_widths[0])
+            cur_off = 0
+            for wi, w_val in enumerate(win_widths):
+                is_w = w_idx == fx.Int32(wi)
+                col_off = is_w.select(fx.Int32(cur_off), col_off)
+                bd_w = is_w.select(fx.Int32(w_val), bd_w)
+                cur_off += w_val
+            return col_off, bd_w
+
+        tid = fx.Int32(gpu.thread_id("x"))
+        wg_x = fx.Int32(gpu.block_id("x"))
+        grid_x = fx.Int32(gpu.grid_dim.x)
+        epoch_i32 = isa._uni_i32(isa.agent_ld_u32(epoch_va))
+        slot = epoch_i32 & fx.Int32(1)
+        ctrl_slot_va = ctrl_va + fx.Int64(slot) * fx.Int64(cl.CTRL_WORDS_PER_SLOT * 4)
+
+        # Sequential opaque phases (no back-edge -> zero cross-phase register live ranges)
+        if isa.opaque_vgpr_i32(fx.Int32(0), side_effects=True) == fx.Int32(0):
+            # Phase 0: Input (xq, xs) unpack from disp_inbox -> cached recv bufs
+                if fx.const_expr(comb_cfg.world > 1 and comb_cfg.input_sp):
+                    wave_in_wg = tid // fx.Int32(64)
+                    lane = tid % fx.Int32(64)
+                    err_va = _cptr(16)
+                    wait_sub = 0 if dense_mode else (g_exp - 1)
+                    if wave_in_wg == fx.Int32(0):
+                        sdma.wait_ipc_flags_sys(
+                            ipc_me_va,
+                            cl.PH_DISP_DATA,
+                            wait_sub,
+                            rank_i32,
+                            epoch_i32,
+                            comb_cfg.world,
+                            lane,
+                            err_va,
+                            include_self=False,
+                        )
+                    isa.s_barrier()
+                    disp_slot_va = (
+                        ipc_me_va
+                        + fx.Int64(disp_slot0_off)
+                        + fx.Int64(slot) * fx.Int64(disp_slot_bytes)
+                    )
+                    total_rows = fx.Int32(comb_cfg.world) * l_rows_i32
+                    w_l_rows = fx.Int64(total_rows)
+                    xs_src_base = disp_slot_va + w_l_rows * fx.Int64(xq_b_i32)
+                    disp_peer_counts_va = (
+                        fx.Int64(0) if dense_mode else _cptr(12)
+                    )
+                    eff_lim_base = (
+                        valid_rows_per_rank_i32 if dense_mode else l_rows_i32
+                    )
+                    g_tid = wg_x * fx.Int32(cl.BLOCK_THREADS) + tid
+                    g_stride = grid_x * fx.Int32(cl.BLOCK_THREADS)
+
+                    xq_v4 = xq_b_i32 >> fx.Int32(4)
+                    total_xq_v4 = total_rows * xq_v4
+                    xq_src_rsrc = isa.buf_rsrc(disp_slot_va, w_l_rows * fx.Int64(xq_b_i32))
+                    xq_dst_rsrc = isa.buf_rsrc(xq_va, w_l_rows * fx.Int64(xq_b_i32))
+                    k_xq = g_tid
+                    while k_xq < total_xq_v4:
+                        row_xq = k_xq // xq_v4
+                        b_xq = row_xq // l_rows_i32
+                        r_xq = row_xq % l_rows_i32
+                        lim_xq = eff_lim_base
+                        if disp_peer_counts_va != fx.Int64(0):
+                            lim_xq = isa.agent_ld_u32(
+                                disp_peer_counts_va + fx.Int64(b_xq) * fx.Int64(4)
+                            )
+                        if r_xq < lim_xq:
+                            v4_xq = isa.buf_load_v4i32(
+                                xq_src_rsrc, k_xq * fx.Int32(16), 0, aux=isa.AUX_SYS
+                            )
+                            isa.buf_store_v4i32(
+                                v4_xq, xq_dst_rsrc, k_xq * fx.Int32(16), 0, aux=isa.AUX_SC1
+                            )
+                        k_xq = k_xq + g_stride
+
+                    xs_v4 = xs_b_i32 >> fx.Int32(4)
+                    total_xs_v4 = total_rows * xs_v4
+                    xs_src_rsrc = isa.buf_rsrc(xs_src_base, w_l_rows * fx.Int64(xs_b_i32))
+                    xs_dst_rsrc = isa.buf_rsrc(xs_va, w_l_rows * fx.Int64(xs_b_i32))
+                    k_xs = g_tid
+                    while k_xs < total_xs_v4:
+                        row_xs = k_xs // xs_v4
+                        b_xs = row_xs // l_rows_i32
+                        r_xs = row_xs % l_rows_i32
+                        lim_xs = eff_lim_base
+                        if disp_peer_counts_va != fx.Int64(0):
+                            lim_xs = isa.agent_ld_u32(
+                                disp_peer_counts_va + fx.Int64(b_xs) * fx.Int64(4)
+                            )
+                        if r_xs < lim_xs:
+                            v4_xs = isa.buf_load_v4i32(
+                                xs_src_rsrc, k_xs * fx.Int32(16), 0, aux=isa.AUX_SYS
+                            )
+                            isa.buf_store_v4i32(
+                                v4_xs, xs_dst_rsrc, k_xs * fx.Int32(16), 0, aux=isa.AUX_SC1
+                            )
+                        k_xs = k_xs + g_stride
+                    _grid_barrier_256(ctrl_slot_va, tid, word_offset=cl.CTRL_UNPACK_DONE)
+
+        rocdl.sched_barrier(0)
+        # Phase 1: GEMM1 + Act + H Quant -> L2 flush + grid barrier + L1/L2 inv
+        if isa.opaque_vgpr_i32(fx.Int32(1), side_effects=True) == fx.Int32(1):
+                g1.emit_gemm1_8w_body(
+                    lds_base,
+                    xq_va,
+                    xs_va,
+                    w1_va,
+                    w1s_va,
+                    _cptr(2),
+                    sorted_eids_va,
+                    mgroup_tab_va,
+                    total_m_tiles_va,
+                    _cptr(0),
+                    _cptr(1),
+                    ctrl_va,
+                    ipc_me_va,
+                    _cptr(16),
+                    t_in_i32,
+                    max_tiles_g1_i32,
+                    rank_i32,
+                    epoch_i32,
+                    situ_beta1,
+                    situ_beta2,
+                    clamp_limit,
+                    cfg=gemm1_cfg,
+                )
+                _grid_barrier_256(
+                    ctrl_slot_va, tid, word_offset=cl.CTRL_G1_DONE, flush_l2=True
+                )
+
+        rocdl.sched_barrier(0)
+        # Phase 2: Persistent Windowed GEMM2 || ksum/RS (+ owner_reduce for w < n_win - 1)
+        if isa.opaque_vgpr_i32(fx.Int32(2), side_effects=True) == fx.Int32(2):
+                slot_in_xcd = wg_x // fx.Int32(cl.XCD_COUNT)
+                p_out_0_va = _cptr(6)
+                p_out_1_va = _cptr(7)
+                s8_out_0_va = _cptr(8) if use_s8_i32 != fx.Int32(0) else fx.Int64(0)
+                s8_out_1_va = _cptr(9) if use_s8_i32 != fx.Int32(0) else fx.Int64(0)
+                tok_part_off_va = (
+                    _cptr(10) if use_route_i32 != fx.Int32(0) else fx.Int64(0)
+                )
+                disp_recv_order_va = _cptr(11)
+                disp_peer_counts_va = _cptr(12)
+                send_buf_va = _cptr(13)
+                peer_ipc_tab_va = _cptr(14)
+                handles_va = _cptr(15)
+                err_va = _cptr(16)
+                relay_bounce_tab_va = _cptr(17)
+                relay_poll_tab_va = _cptr(18)
+                l_rows_u = l_rows_i32 // fx.Int32(comb_cfg.wire_unit_rows)
+
+                if slot_in_xcd < fx.Int32(k_gemm2):
+                    g2.emit_gemm2_persistent_wins_8w(
+                        lds_base,
+                        _cptr(0),
+                        _cptr(1),
+                        w2_va,
+                        w2s_va,
+                        _cptr(2),
+                        _cptr(3),
+                        sorted_eids_va,
+                        exp_tile_offs_va,
+                        active_exps_va,
+                        num_active_exps_va,
+                        _cptr(5) if use_route_i32 != fx.Int32(0) else fx.Int64(0),
+                        p_out_0_va,
+                        p_out_1_va,
+                        s8_out_0_va,
+                        s8_out_1_va,
+                        ctrl_slot_va,
+                        fx.Int32(comb_cfg.n_win),
+                        m_partial_rows_i32,
+                        t_in_i32,
+                        fx.Int32(k_gemm2),
+                        cfg=gemm2_cfg,
+                        use_g2_mgroup_tab=True,
+                        g2_mgroup_tab_va=_cptr(19),
+                        total_g2_tiles_va=_cptr(20),
+                        win_widths=win_widths,
+                        start_win=0,
+                    )
+                    if fx.const_expr(not band_pipelined_ag):
+                        w_fin = fx.Int32(comb_cfg.n_win - 1)
+                        need_rdy_fin = fx.Int32(
+                            cl.NUM_CUS if comb_cfg.n_win == 1 else n_prod
+                        )
+                        if tid == fx.Int32(0):
+                            win_rdy_fin_va = ctrl_slot_va + fx.Int64(
+                                (cl.CTRL_WIN_READY_BASE + comb_cfg.n_win - 1) * 4
+                            )
+                            while isa.agent_ld_u32(win_rdy_fin_va) < need_rdy_fin:
+                                rocdl.s_sleep(1)
+                        isa.s_barrier()
+                        is_even_fin = (w_fin & fx.Int32(1)) == fx.Int32(0)
+                        p_win_fin_va = is_even_fin.select(p_out_0_va, p_out_1_va)
+                        s8_win_fin_va = is_even_fin.select(s8_out_0_va, s8_out_1_va)
+                        col_off_fin_p2, bd_fin_p2 = _win_col_off_and_bd(w_fin)
+                        send_buf_fin_va = send_buf_va + fx.Int64(w_fin) * fx.Int64(
+                            comb_cfg.world
+                        ) * fx.Int64(l_rows_u) * fx.Int64(comb_cfg.rect_x)
+                        ce.emit_ksum_and_send_win_8w(
+                            lds_base,
+                            p_win_fin_va,
+                            s8_win_fin_va,
+                            tok_part_off_va,
+                            disp_recv_order_va,
+                            disp_peer_counts_va,
+                            send_buf_fin_va,
+                            ipc_me_va,
+                            peer_ipc_tab_va,
+                            handles_va,
+                            ctrl_va,
+                            err_va,
+                            w_fin,
+                            col_off_fin_p2,
+                            t_global_i32,
+                            l_rows_i32,
+                            rank_i32,
+                            epoch_i32,
+                            cfg=comb_cfg,
+                            comb_slot0_off=comb_slot0_off,
+                            comb_slot_bytes=comb_slot_bytes,
+                            valid_rows_per_rank_i32=valid_rows_per_rank_i32,
+                            relay_bounce_tab_va=relay_bounce_tab_va,
+                            relay_poll_tab_va=relay_poll_tab_va,
+                            bd_win_i32=bd_fin_p2,
+                            active_wg_id_i32=wg_x,
+                            active_num_wgs_i32=fx.Int32(cl.NUM_CUS),
+                        )
+                        isa.wait_vmcnt_barrier(0)
+                else:
+                    g2.emit_gemm2_win_8w_body(
+                        lds_base,
+                        _cptr(0),
+                        _cptr(1),
+                        w2_va,
+                        w2s_va,
+                        _cptr(2),
+                        _cptr(3),
+                        sorted_eids_va,
+                        exp_tile_offs_va,
+                        active_exps_va,
+                        num_active_exps_va,
+                        _cptr(5) if use_route_i32 != fx.Int32(0) else fx.Int64(0),
+                        p_out_0_va,
+                        s8_out_0_va,
+                        ctrl_slot_va,
+                        fx.Int32(0),
+                        fx.Int32(0),
+                        m_partial_rows_i32,
+                        t_in_i32,
+                        cfg=gemm2_cfg,
+                        publish_win_ready=True,
+                        use_g2_mgroup_tab=True,
+                        g2_mgroup_tab_va=_cptr(19),
+                        total_g2_tiles_va=_cptr(20),
+                        bd_win_i32=fx.Int32(win_widths[0]),
+                        active_wgs_per_xcd=fx.Int32(cl.CUS_PER_XCD),
+                    )
+                    n_ksum_wins = (
+                        comb_cfg.n_win - 1 if band_pipelined_ag else comb_cfg.n_win
+                    )
+                    w = fx.Int32(0)
+                    while w < fx.Int32(n_ksum_wins):
+                        need_rdy = (w == fx.Int32(0)).select(
+                            fx.Int32(cl.NUM_CUS), fx.Int32(n_prod)
+                        )
+                        if tid == fx.Int32(0):
+                            win_rdy_va = ctrl_slot_va + fx.Int64(
+                                (cl.CTRL_WIN_READY_BASE + w) * 4
+                            )
+                            while isa.agent_ld_u32(win_rdy_va) < need_rdy:
+                                rocdl.s_sleep(1)
+                        isa.s_barrier()
+                        is_even = (w & fx.Int32(1)) == fx.Int32(0)
+                        p_win_va = is_even.select(p_out_0_va, p_out_1_va)
+                        s8_win_va = is_even.select(s8_out_0_va, s8_out_1_va)
+                        col_off_w, bd_w = _win_col_off_and_bd(w)
+                        send_buf_w_va = send_buf_va + fx.Int64(w) * fx.Int64(
+                            comb_cfg.world
+                        ) * fx.Int64(l_rows_u) * fx.Int64(comb_cfg.rect_x)
+                        is_fin = (
+                            (w == fx.Int32(comb_cfg.n_win - 1))
+                            if not band_pipelined_ag
+                            else (fx.Int32(0) != fx.Int32(0))
+                        )
+                        cons_wg = (slot_in_xcd - fx.Int32(k_gemm2)) * fx.Int32(
+                            cl.XCD_COUNT
+                        ) + (wg_x & fx.Int32(7))
+                        ce.emit_ksum_and_send_win_8w(
+                            lds_base,
+                            p_win_va,
+                            s8_win_va,
+                            tok_part_off_va,
+                            disp_recv_order_va,
+                            disp_peer_counts_va,
+                            send_buf_w_va,
+                            ipc_me_va,
+                            peer_ipc_tab_va,
+                            handles_va,
+                            ctrl_va,
+                            err_va,
+                            w,
+                            col_off_w,
+                            t_global_i32,
+                            l_rows_i32,
+                            rank_i32,
+                            epoch_i32,
+                            cfg=comb_cfg,
+                            comb_slot0_off=comb_slot0_off,
+                            comb_slot_bytes=comb_slot_bytes,
+                            valid_rows_per_rank_i32=valid_rows_per_rank_i32,
+                            relay_bounce_tab_va=relay_bounce_tab_va,
+                            relay_poll_tab_va=relay_poll_tab_va,
+                            bd_win_i32=bd_w,
+                            active_wg_id_i32=is_fin.select(wg_x, cons_wg),
+                            active_num_wgs_i32=is_fin.select(
+                                fx.Int32(cl.NUM_CUS), fx.Int32(n_cons)
+                            ),
+                        )
+                        isa.wait_vmcnt_barrier(0)
+                        if tid == fx.Int32(0):
+                            enc_done_va = ctrl_slot_va + fx.Int64(
+                                (cl.CTRL_ENC_DONE_BASE + w) * 4
+                            )
+                            prev = isa.agent_atomic_add_i32(enc_done_va, fx.Int32(1))
+                            if (prev + fx.Int32(1)) == fx.Int32(n_cons):
+                                cred_slot = w & fx.Int32(1)
+                                cred_va = ctrl_slot_va + fx.Int64(
+                                    (cl.CTRL_SLOT_CREDITS_BASE + cred_slot * fx.Int32(32))
+                                    * 4
+                                )
+                                isa.agent_atomic_add_i32(cred_va, fx.Int32(1))
+
+                        if fx.const_expr(pipelined_owner_reduce):
+                            w_red = w if band_pipelined_ag else (w - fx.Int32(1))
+                            do_red = (
+                                (w < fx.Int32(comb_cfg.n_win - 1))
+                                if band_pipelined_ag
+                                else (w >= fx.Int32(1))
+                            )
+                            if do_red:
+                                wave_in_wg = tid // fx.Int32(64)
+                                lane = tid % fx.Int32(64)
+                                if wave_in_wg == fx.Int32(0):
+                                    sdma.wait_ipc_flags_sys(
+                                        ipc_me_va,
+                                        cl.PH_COMB_1HOP,
+                                        w_red,
+                                        rank_i32,
+                                        epoch_i32,
+                                        comb_cfg.world,
+                                        lane,
+                                        err_va,
+                                    )
+                                isa.s_barrier()
+                                col_off_prev, bd_prev = _win_col_off_and_bd(w_red)
+                                comb_inbox_slot_va = (
+                                    ipc_me_va
+                                    + fx.Int64(comb_slot0_off)
+                                    + fx.Int64(slot) * fx.Int64(comb_slot_bytes)
+                                )
+                                eff_valid_per_rank = (
+                                    (valid_rows_per_rank_i32 >= fx.Int32(0)).select(
+                                        valid_rows_per_rank_i32, l_rows_i32
+                                    )
+                                    if comb_cfg.input_sp
+                                    else l_rows_i32
+                                )
+                                self_out_row_start = (
+                                    rank_i32 * eff_valid_per_rank
+                                    if comb_cfg.input_sp
+                                    else rank_i32 * l_rows_i32
+                                )
+                                owner_out_va = (
+                                    out_va
+                                    if comb_cfg.output_sp
+                                    else out_va
+                                    + fx.Int64(self_out_row_start)
+                                    * fx.Int64(comb_cfg.out_row_bytes)
+                                )
+                                owner_residual_va = (
+                                    residual_va
+                                    if comb_cfg.input_sp
+                                    else residual_va
+                                    + fx.Int64(self_out_row_start)
+                                    * fx.Int64(comb_cfg.model_dim * 2)
+                                )
+                                owner_residual_out_va = (
+                                    residual_out_va
+                                    if comb_cfg.output_sp
+                                    else residual_out_va
+                                    + fx.Int64(self_out_row_start)
+                                    * fx.Int64(comb_cfg.model_dim * 2)
+                                )
+                                need_ag_p2 = (comb_cfg.world > 1) and (
+                                    not comb_cfg.output_sp
+                                )
+                                ag_inbox_slot_va = (
+                                    ipc_me_va
+                                    + fx.Int64(ag_slot0_off)
+                                    + fx.Int64(slot) * fx.Int64(ag_slot_bytes)
+                                )
+                                ag_self_va = ag_inbox_slot_va + fx.Int64(
+                                    rank_i32
+                                ) * fx.Int64(l_rows_i32) * fx.Int64(
+                                    comb_cfg.out_row_bytes
+                                )
+                                ag_res_base_off_p2 = fx.Int64(comb_cfg.world) * fx.Int64(
+                                    l_rows_i32
+                                ) * fx.Int64(comb_cfg.out_row_bytes + scale_row_bytes)
+                                ag_self_res_va = (
+                                    ag_inbox_slot_va
+                                    + ag_res_base_off_p2
+                                    + fx.Int64(rank_i32)
+                                    * fx.Int64(l_rows_i32)
+                                    * fx.Int64(comb_cfg.model_dim * 2)
+                                )
+                                red_claim_va = ctrl_slot_va + (
+                                    fx.Int64(cl.CTRL_RED_CLAIM_BASE)
+                                    + w_red * fx.Int64(32)
+                                ) * fx.Int64(4)
+                                ce.emit_owner_reduce_win_8w(
+                                    comb_inbox_slot_va,
+                                    _cptr(21),
+                                    _cptr(22),
+                                    owner_out_va,
+                                    ag_self_va,
+                                    owner_residual_va,
+                                    owner_residual_out_va,
+                                    ag_self_res_va,
+                                    red_claim_va,
+                                    w_red,
+                                    col_off_prev,
+                                    bd_prev,
+                                    l_rows_i32,
+                                    valid_owner_rows_i32,
+                                    cfg=comb_cfg,
+                                )
+                                if fx.const_expr(
+                                    need_ag_p2
+                                    and (comb_cfg.epi_mode == "raw_bf16")
+                                    and (comb_cfg.out_dtype == "bf16")
+                                ):
+                                    red_done_va = ctrl_slot_va + fx.Int64(
+                                        (cl.CTRL_RED_DONE_BASE + w_red) * 4
+                                    )
+                                    red_prev = ce._wave_atomic_add_i32(
+                                        red_done_va, fx.Int32(1), lane
+                                    )
+                                    if (red_prev + fx.Int32(1)) == fx.Int32(n_cons * 8):
+                                        if lane == fx.Int32(0):
+                                            epoch_u64 = fx.Int64(fx.Uint32(epoch_i32))
+                                            row_pitch_b = fx.Int32(
+                                                comb_cfg.model_dim * 2
+                                            )
+                                            win_col_b = col_off_prev * fx.Int32(2)
+                                            win_w_b = bd_prev * fx.Int32(2)
+                                            src_sub_va = ag_self_va + fx.Int64(
+                                                win_col_b
+                                            )
+                                            for p in fx.range_constexpr(comb_cfg.world):
+                                                p_i32 = fx.Int32(p)
+                                                if p_i32 != rank_i32:
+                                                    p_ipc_va = isa.agent_ld_u64(
+                                                        peer_ipc_tab_va
+                                                        + fx.Int64(p_i32) * fx.Int64(8)
+                                                    )
+                                                    p_slot_va = (
+                                                        p_ipc_va
+                                                        + fx.Int64(ag_slot0_off)
+                                                        + fx.Int64(slot)
+                                                        * fx.Int64(ag_slot_bytes)
+                                                    )
+                                                    p_dst_va = (
+                                                        p_slot_va
+                                                        + fx.Int64(rank_i32)
+                                                        * fx.Int64(l_rows_i32)
+                                                        * fx.Int64(
+                                                            comb_cfg.out_row_bytes
+                                                        )
+                                                        + fx.Int64(win_col_b)
+                                                    )
+                                                    p_flag_va = (
+                                                        p_ipc_va
+                                                        + (
+                                                            fx.Int64(cl.PH_COMB_AG)
+                                                            * fx.Int64(
+                                                                cl.MAX_IPC_SUB_IDX
+                                                            )
+                                                            + fx.Int64(w_red)
+                                                        )
+                                                        * fx.Int64(
+                                                            cl.MAX_WORLD_RANKS * 8
+                                                        )
+                                                        + fx.Int64(rank_i32)
+                                                        * fx.Int64(8)
+                                                    )
+                                                    if valid_owner_rows_i32 > fx.Int32(
+                                                        0
+                                                    ):
+                                                        sdma.sdma_put_2d_subwin(
+                                                            handles_va,
+                                                            p_i32,
+                                                            src_sub_va,
+                                                            row_pitch_b,
+                                                            p_dst_va,
+                                                            row_pitch_b,
+                                                            win_w_b,
+                                                            valid_owner_rows_i32,
+                                                            p_flag_va,
+                                                            epoch_u64,
+                                                        )
+                                                    else:
+                                                        isa.sys_st_u64(
+                                                            p_flag_va, epoch_u64
+                                                        )
+                                                        isa.wait_vmcnt(0)
+                        w = w + fx.Int32(1)
+                _grid_barrier_256(ctrl_slot_va, tid, word_offset=cl.CTRL_P2_DONE)
+
+        rocdl.sched_barrier(0)
+        # Phase 3: Final-window combine + epilogue + AG + peer unpack + ctrl clear + epoch++
+        if isa.opaque_vgpr_i32(fx.Int32(3), side_effects=True) == fx.Int32(3):
+                p_out_0_va = _cptr(6)
+                p_out_1_va = _cptr(7)
+                s8_out_0_va = _cptr(8) if use_s8_i32 != fx.Int32(0) else fx.Int64(0)
+                s8_out_1_va = _cptr(9) if use_s8_i32 != fx.Int32(0) else fx.Int64(0)
+                tok_part_off_va = (
+                    _cptr(10) if use_route_i32 != fx.Int32(0) else fx.Int64(0)
+                )
+                disp_recv_order_va = _cptr(11)
+                disp_peer_counts_va = _cptr(12)
+                send_buf_va = _cptr(13)
+                peer_ipc_tab_va = _cptr(14)
+                handles_va = _cptr(15)
+                err_va = _cptr(16)
+                relay_bounce_tab_va = _cptr(17)
+                relay_poll_tab_va = _cptr(18)
+                u_owner_va = _cptr(21)
+                owner_sq_va = _cptr(22)
+
+                if fx.const_expr(band_pipelined_ag):
+                    w_fin = fx.Int32(comb_cfg.n_win - 1)
+                    is_even_fin = (w_fin & fx.Int32(1)) == fx.Int32(0)
+                    p_win_fin_va = is_even_fin.select(p_out_0_va, p_out_1_va)
+                    s8_win_fin_va = is_even_fin.select(s8_out_0_va, s8_out_1_va)
+                    col_off_fin, bd_fin = _win_col_off_and_bd(w_fin)
+                    l_rows_u = l_rows_i32 // fx.Int32(comb_cfg.wire_unit_rows)
+                    send_buf_fin_va = send_buf_va + fx.Int64(w_fin) * fx.Int64(
+                        comb_cfg.world
+                    ) * fx.Int64(l_rows_u) * fx.Int64(comb_cfg.rect_x)
+                    _emit_band_pipelined_final_win_and_ag(
+                        lds_base,
+                        p_win_fin_va,
+                        s8_win_fin_va,
+                        tok_part_off_va,
+                        disp_recv_order_va,
+                        disp_peer_counts_va,
+                        send_buf_fin_va,
+                        ipc_me_va,
+                        peer_ipc_tab_va,
+                        handles_va,
+                        disp_send_idx_va,
+                        disp_send_cnts_va,
+                        residual_va,
+                        residual_out_va,
+                        norm_weight_va,
+                        out_va,
+                        out_scale_va,
+                        u_owner_va,
+                        owner_sq_va,
+                        ctrl_va,
+                        err_va,
+                        epoch_va,
+                        relay_bounce_tab_va,
+                        relay_poll_tab_va,
+                        w_fin,
+                        col_off_fin,
+                        bd_fin,
+                        t_global_i32,
+                        l_rows_i32,
+                        valid_owner_rows_i32,
+                        valid_rows_per_rank_i32,
+                        rank_i32,
+                        epoch_i32,
+                        eps_f32,
+                        cfg=comb_cfg,
+                        comb_slot0_off=comb_slot0_off,
+                        comb_slot_bytes=comb_slot_bytes,
+                        ag_slot0_off=ag_slot0_off,
+                        ag_slot_bytes=ag_slot_bytes,
+                    )
+                else:
+                    ce.emit_combine_and_epilogue_8w(
+                        lds_base,
+                        ipc_me_va,
+                        peer_ipc_tab_va,
+                        handles_va,
+                        disp_send_idx_va,
+                        disp_send_cnts_va,
+                        residual_va,
+                        residual_out_va,
+                        norm_weight_va,
+                        out_va,
+                        out_scale_va,
+                        ctrl_va,
+                        err_va,
+                        t_global_i32,
+                        l_rows_i32,
+                        valid_owner_rows_i32,
+                        rank_i32,
+                        epoch_i32,
+                        eps_f32,
+                        cfg=comb_cfg,
+                        comb_slot0_off=comb_slot0_off,
+                        comb_slot_bytes=comb_slot_bytes,
+                        ag_slot0_off=ag_slot0_off,
+                        ag_slot_bytes=ag_slot_bytes,
+                        valid_rows_per_rank_i32=valid_rows_per_rank_i32,
+                        pipelined_owner_reduce=pipelined_owner_reduce,
+                        u_owner_va=u_owner_va,
+                        owner_sq_va=owner_sq_va,
+                    )
+                    if fx.const_expr(fuse_ag):
+                        wave_in_wg = tid // fx.Int32(64)
+                        lane = tid % fx.Int32(64)
+                        ag_inbox_slot_va = (
+                            ipc_me_va
+                            + fx.Int64(ag_slot0_off)
+                            + fx.Int64(slot) * fx.Int64(ag_slot_bytes)
+                        )
+                        ag_self_va = ag_inbox_slot_va + fx.Int64(rank_i32) * fx.Int64(
+                            l_rows_i32
+                        ) * fx.Int64(comb_cfg.out_row_bytes)
+                        ag_scale_base_off = (
+                            fx.Int64(comb_cfg.world)
+                            * fx.Int64(l_rows_i32)
+                            * fx.Int64(comb_cfg.out_row_bytes)
+                        )
+                        ag_self_scale_va = (
+                            ag_inbox_slot_va
+                            + ag_scale_base_off
+                            + fx.Int64(rank_i32)
+                            * fx.Int64(l_rows_i32)
+                            * fx.Int64(scale_row_bytes)
+                        )
+                        ag_res_base_off = ag_scale_base_off + fx.Int64(
+                            comb_cfg.world
+                        ) * fx.Int64(l_rows_i32) * fx.Int64(scale_row_bytes)
+                        ag_self_res_va = (
+                            ag_inbox_slot_va
+                            + ag_res_base_off
+                            + fx.Int64(rank_i32)
+                            * fx.Int64(l_rows_i32)
+                            * fx.Int64(comb_cfg.model_dim * 2)
+                        )
+                        owner_out_bytes = valid_owner_rows_i32 * fx.Int32(
+                            comb_cfg.out_row_bytes
+                        )
+                        owner_scale_bytes = valid_owner_rows_i32 * fx.Int32(
+                            scale_row_bytes
+                        )
+                        owner_res_bytes = valid_owner_rows_i32 * fx.Int32(
+                            comb_cfg.model_dim * 2
+                        )
+                        isa.wait_vmcnt_barrier(0)
+                        if tid == fx.Int32(0):
+                            wg_done = isa.agent_atomic_add_i32(
+                                ctrl_slot_va + fx.Int64(cl.CTRL_ALL_DONE * 4),
+                                fx.Int32(1),
+                            )
+                            if (wg_done + fx.Int32(1)) == grid_x:
+                                epoch_u64 = fx.Int64(fx.Uint32(epoch_i32))
+                                for p in fx.range_constexpr(comb_cfg.world):
+                                    p_i32 = fx.Int32(p)
+                                    if p_i32 != rank_i32:
+                                        p_ipc_va = isa.agent_ld_u64(
+                                            peer_ipc_tab_va
+                                            + fx.Int64(p_i32) * fx.Int64(8)
+                                        )
+                                        p_slot_va = (
+                                            p_ipc_va
+                                            + fx.Int64(ag_slot0_off)
+                                            + fx.Int64(slot) * fx.Int64(ag_slot_bytes)
+                                        )
+                                        p_dst_va = p_slot_va + fx.Int64(
+                                            rank_i32
+                                        ) * fx.Int64(l_rows_i32) * fx.Int64(
+                                            comb_cfg.out_row_bytes
+                                        )
+                                        if fx.const_expr(direct_raw_bf16_pipe):
+                                            bd_fin_ag = win_widths[-1]
+                                            col_off_fin_ag = comb_cfg.model_dim - bd_fin_ag
+                                            win_col_b = col_off_fin_ag * 2
+                                            win_w_b = bd_fin_ag * 2
+                                            row_pitch_b = comb_cfg.model_dim * 2
+                                            p_flag_va = (
+                                                p_ipc_va
+                                                + fx.Int64(
+                                                    cl.flag_byte_offset(
+                                                        cl.PH_COMB_AG,
+                                                        comb_cfg.n_win - 1,
+                                                        0,
+                                                    )
+                                                )
+                                                + fx.Int64(rank_i32) * fx.Int64(8)
+                                            )
+                                            if valid_owner_rows_i32 > fx.Int32(0):
+                                                sdma.sdma_put_2d_subwin(
+                                                    handles_va,
+                                                    p_i32,
+                                                    ag_self_va + fx.Int64(win_col_b),
+                                                    fx.Int32(row_pitch_b),
+                                                    p_dst_va + fx.Int64(win_col_b),
+                                                    fx.Int32(row_pitch_b),
+                                                    fx.Int32(win_w_b),
+                                                    valid_owner_rows_i32,
+                                                    p_flag_va,
+                                                    epoch_u64,
+                                                )
+                                            else:
+                                                isa.sys_st_u64(p_flag_va, epoch_u64)
+                                                isa.wait_vmcnt(0)
+                                        else:
+                                            p_flag_va = (
+                                                p_ipc_va
+                                                + fx.Int64(
+                                                    cl.flag_byte_offset(
+                                                        cl.PH_COMB_AG, 0, 0
+                                                    )
+                                                )
+                                                + fx.Int64(rank_i32) * fx.Int64(8)
+                                            )
+                                            if fx.const_expr(
+                                                scale_row_bytes > 0
+                                                or comb_cfg.epi_mode == "add_rmsnorm"
+                                            ):
+                                                if owner_out_bytes > fx.Int32(0):
+                                                    copies: list[
+                                                        tuple[
+                                                            fx.Int64, fx.Int64, fx.Int32
+                                                        ]
+                                                    ] = [
+                                                        (
+                                                            ag_self_va,
+                                                            p_dst_va,
+                                                            owner_out_bytes,
+                                                        ),
+                                                    ]
+                                                    if fx.const_expr(
+                                                        scale_row_bytes > 0
+                                                    ):
+                                                        p_dst_scale_va = (
+                                                            p_slot_va
+                                                            + ag_scale_base_off
+                                                            + fx.Int64(rank_i32)
+                                                            * fx.Int64(l_rows_i32)
+                                                            * fx.Int64(scale_row_bytes)
+                                                        )
+                                                        copies.append(
+                                                            (
+                                                                ag_self_scale_va,
+                                                                p_dst_scale_va,
+                                                                owner_scale_bytes,
+                                                            )
+                                                        )
+                                                    if fx.const_expr(
+                                                        comb_cfg.epi_mode
+                                                        == "add_rmsnorm"
+                                                    ):
+                                                        p_dst_res_va = (
+                                                            p_slot_va
+                                                            + ag_res_base_off
+                                                            + fx.Int64(rank_i32)
+                                                            * fx.Int64(l_rows_i32)
+                                                            * fx.Int64(
+                                                                comb_cfg.model_dim * 2
+                                                            )
+                                                        )
+                                                        copies.append(
+                                                            (
+                                                                ag_self_res_va,
+                                                                p_dst_res_va,
+                                                                owner_res_bytes,
+                                                            )
+                                                        )
+                                                    sdma.sdma_put_batched_1d(
+                                                        handles_va,
+                                                        p_i32,
+                                                        copies,
+                                                        p_flag_va,
+                                                        epoch_u64,
+                                                    )
+                                                else:
+                                                    isa.sys_st_u64(p_flag_va, epoch_u64)
+                                                    isa.wait_vmcnt(0)
+                                            else:
+                                                cond_va = ipc_me_va + fx.Int64(
+                                                    cl.IPC_COND_FLAGS_BASE
+                                                    + (
+                                                        (slot * fx.Int32(8) + p_i32)
+                                                        * fx.Int32(32)
+                                                        + fx.Int32(31)
+                                                    )
+                                                    * fx.Int32(4)
+                                                )
+                                                sdma.sdma_put_1d(
+                                                    handles_va,
+                                                    p_i32,
+                                                    ag_self_va,
+                                                    p_dst_va,
+                                                    owner_out_bytes,
+                                                    p_flag_va,
+                                                    epoch_u64,
+                                                    cond_flag_va=cond_va,
+                                                )
+                                isa.wait_vmcnt(0)
+                                isa.agent_st_u32(
+                                    ctrl_slot_va + fx.Int64(cl.CTRL_M_LOCAL * 4),
+                                    fx.Int32(1),
+                                )
+                            else:
+                                while (
+                                    isa.agent_ld_u32(
+                                        ctrl_slot_va + fx.Int64(cl.CTRL_M_LOCAL * 4)
+                                    )
+                                    == fx.Int32(0)
+                                ):
+                                    rocdl.s_sleep(1)
+                        isa.s_barrier()
+                        if wave_in_wg == fx.Int32(0):
+                            if fx.const_expr(direct_raw_bf16_pipe):
+                                w_ag = fx.Int32(0)
+                                while w_ag < fx.Int32(comb_cfg.n_win):
+                                    sdma.wait_ipc_flags_sys(
+                                        ipc_me_va,
+                                        cl.PH_COMB_AG,
+                                        w_ag,
+                                        rank_i32,
+                                        epoch_i32,
+                                        comb_cfg.world,
+                                        lane,
+                                        err_va,
+                                    )
+                                    w_ag = w_ag + fx.Int32(1)
+                            else:
+                                sdma.wait_ipc_flags_sys(
+                                    ipc_me_va,
+                                    cl.PH_COMB_AG,
+                                    0,
+                                    rank_i32,
+                                    epoch_i32,
+                                    comb_cfg.world,
+                                    lane,
+                                    err_va,
+                                )
+                        isa.s_barrier()
+                        eff_valid_per_rank = (
+                            (valid_rows_per_rank_i32 >= fx.Int32(0)).select(
+                                valid_rows_per_rank_i32, l_rows_i32
+                            )
+                            if comb_cfg.input_sp
+                            else l_rows_i32
+                        )
+                        stride_b = grid_x * fx.Int32(cl.BLOCK_THREADS * 16)
+                        stride_b4 = stride_b * fx.Int32(4)
+                        base_off_b = (
+                            wg_x * fx.Int32(cl.BLOCK_THREADS) + tid
+                        ) * fx.Int32(16)
+                        for p in fx.range_constexpr(comb_cfg.world):
+                            p_i32 = fx.Int32(p)
+                            if p_i32 != rank_i32:
+                                if fx.const_expr(comb_cfg.input_sp):
+                                    p_row_start = p_i32 * eff_valid_per_rank
+                                    valid_p = eff_valid_per_rank
+                                else:
+                                    p_row_start = p_i32 * l_rows_i32
+                                    rem_p = t_global_i32 - p_row_start
+                                    valid_p = (rem_p > fx.Int32(0)).select(
+                                        (rem_p < l_rows_i32).select(
+                                            rem_p, l_rows_i32
+                                        ),
+                                        fx.Int32(0),
+                                    )
+                                p_bytes = valid_p * fx.Int32(comb_cfg.out_row_bytes)
+                                if p_bytes > fx.Int32(0):
+                                    src_p_va = ag_inbox_slot_va + fx.Int64(
+                                        p
+                                    ) * fx.Int64(l_rows_i32) * fx.Int64(
+                                        comb_cfg.out_row_bytes
+                                    )
+                                    dst_p_va = out_va + fx.Int64(
+                                        p_row_start
+                                    ) * fx.Int64(comb_cfg.out_row_bytes)
+                                    src_p_rsrc = isa.buf_rsrc(src_p_va, p_bytes)
+                                    dst_p_rsrc = isa.buf_rsrc(dst_p_va, p_bytes)
+                                    off_b = base_off_b
+                                    while off_b + stride_b * fx.Int32(3) < p_bytes:
+                                        v0 = isa.buf_load_v4i32(
+                                            src_p_rsrc, off_b, 0, aux=isa.AUX_SYS
+                                        )
+                                        v1 = isa.buf_load_v4i32(
+                                            src_p_rsrc,
+                                            off_b + stride_b,
+                                            0,
+                                            aux=isa.AUX_SYS,
+                                        )
+                                        v2 = isa.buf_load_v4i32(
+                                            src_p_rsrc,
+                                            off_b + stride_b * fx.Int32(2),
+                                            0,
+                                            aux=isa.AUX_SYS,
+                                        )
+                                        v3 = isa.buf_load_v4i32(
+                                            src_p_rsrc,
+                                            off_b + stride_b * fx.Int32(3),
+                                            0,
+                                            aux=isa.AUX_SYS,
+                                        )
+                                        isa.wait_vmcnt(0)
+                                        isa.buf_store_v4i32(
+                                            v0, dst_p_rsrc, off_b, 0, aux=isa.AUX_SC1
+                                        )
+                                        isa.buf_store_v4i32(
+                                            v1,
+                                            dst_p_rsrc,
+                                            off_b + stride_b,
+                                            0,
+                                            aux=isa.AUX_SC1,
+                                        )
+                                        isa.buf_store_v4i32(
+                                            v2,
+                                            dst_p_rsrc,
+                                            off_b + stride_b * fx.Int32(2),
+                                            0,
+                                            aux=isa.AUX_SC1,
+                                        )
+                                        isa.buf_store_v4i32(
+                                            v3,
+                                            dst_p_rsrc,
+                                            off_b + stride_b * fx.Int32(3),
+                                            0,
+                                            aux=isa.AUX_SC1,
+                                        )
+                                        off_b = off_b + stride_b4
+                                    while off_b < p_bytes:
+                                        v4_ag = isa.buf_load_v4i32(
+                                            src_p_rsrc, off_b, 0, aux=isa.AUX_SYS
+                                        )
+                                        isa.wait_vmcnt(0)
+                                        isa.buf_store_v4i32(
+                                            v4_ag, dst_p_rsrc, off_b, 0, aux=isa.AUX_SC1
+                                        )
+                                        off_b = off_b + stride_b
+                                    if fx.const_expr(scale_row_bytes > 0):
+                                        p_sc_bytes = valid_p * fx.Int32(scale_row_bytes)
+                                        src_sc_va = (
+                                            ag_inbox_slot_va
+                                            + ag_scale_base_off
+                                            + fx.Int64(p)
+                                            * fx.Int64(l_rows_i32)
+                                            * fx.Int64(scale_row_bytes)
+                                        )
+                                        dst_sc_va = out_scale_va + fx.Int64(
+                                            p_row_start
+                                        ) * fx.Int64(scale_row_bytes)
+                                        src_sc_rsrc = isa.buf_rsrc(
+                                            src_sc_va, p_sc_bytes
+                                        )
+                                        dst_sc_rsrc = isa.buf_rsrc(
+                                            dst_sc_va, p_sc_bytes
+                                        )
+                                        off_s = base_off_b
+                                        while off_s < p_sc_bytes:
+                                            v4_sc = isa.buf_load_v4i32(
+                                                src_sc_rsrc, off_s, 0, aux=isa.AUX_SYS
+                                            )
+                                            isa.wait_vmcnt(0)
+                                            isa.buf_store_v4i32(
+                                                v4_sc,
+                                                dst_sc_rsrc,
+                                                off_s,
+                                                0,
+                                                aux=isa.AUX_SC1,
+                                            )
+                                            off_s = off_s + stride_b
+                                    if fx.const_expr(comb_cfg.epi_mode == "add_rmsnorm"):
+                                        p_res_bytes = valid_p * fx.Int32(
+                                            comb_cfg.model_dim * 2
+                                        )
+                                        src_res_va = (
+                                            ag_inbox_slot_va
+                                            + ag_res_base_off
+                                            + fx.Int64(p)
+                                            * fx.Int64(l_rows_i32)
+                                            * fx.Int64(comb_cfg.model_dim * 2)
+                                        )
+                                        dst_res_va = residual_out_va + fx.Int64(
+                                            p_row_start
+                                        ) * fx.Int64(comb_cfg.model_dim * 2)
+                                        src_res_rsrc = isa.buf_rsrc(
+                                            src_res_va, p_res_bytes
+                                        )
+                                        dst_res_rsrc = isa.buf_rsrc(
+                                            dst_res_va, p_res_bytes
+                                        )
+                                        off_r = base_off_b
+                                        while off_r < p_res_bytes:
+                                            v4_r = isa.buf_load_v4i32(
+                                                src_res_rsrc, off_r, 0, aux=isa.AUX_SYS
+                                            )
+                                            isa.wait_vmcnt(0)
+                                            isa.buf_store_v4i32(
+                                                v4_r,
+                                                dst_res_rsrc,
+                                                off_r,
+                                                0,
+                                                aux=isa.AUX_SC1,
+                                            )
+                                            off_r = off_r + stride_b
+                        _emit_clear_next_ctrl_and_inc_epoch(
+                            ctrl_va,
+                            ctrl_slot_va,
+                            epoch_va,
+                            epoch_i32,
+                            peer_ipc_tab_va,
+                            rank_i32,
+                            tid,
+                            wg_x,
+                            grid_x,
+                            world=comb_cfg.world,
+                            output_sp=comb_cfg.output_sp,
+                            done_word_offset=cl.CTRL_P1_WGS_DONE,
+                        )
+                    elif fx.const_expr(comb_cfg.output_sp or comb_cfg.world == 1):
+                        _emit_clear_next_ctrl_and_inc_epoch(
+                            ctrl_va,
+                            ctrl_slot_va,
+                            epoch_va,
+                            epoch_i32,
+                            peer_ipc_tab_va,
+                            rank_i32,
+                            tid,
+                            wg_x,
+                            grid_x,
+                            world=comb_cfg.world,
+                            output_sp=comb_cfg.output_sp,
+                            done_word_offset=cl.CTRL_ALL_DONE,
+                        )
+
+        rocdl.sched_barrier(0)
+
+    @flyc.jit
+    def _launch(
+        ctx_ptrs_va: fx.Int64,
+        xq_va: fx.Int64,
+        xs_va: fx.Int64,
+        w1_va: fx.Int64,
+        w1s_va: fx.Int64,
+        w2_va: fx.Int64,
+        w2s_va: fx.Int64,
+        sorted_eids_va: fx.Int64,
+        mgroup_tab_va: fx.Int64,
+        total_m_tiles_va: fx.Int64,
+        exp_tile_offs_va: fx.Int64,
+        active_exps_va: fx.Int64,
+        num_active_exps_va: fx.Int64,
+        disp_send_idx_va: fx.Int64,
+        disp_send_cnts_va: fx.Int64,
+        ctrl_va: fx.Int64,
+        ipc_me_va: fx.Int64,
+        epoch_va: fx.Int64,
+        out_va: fx.Int64,
+        out_scale_va: fx.Int64,
+        residual_va: fx.Int64,
+        residual_out_va: fx.Int64,
+        norm_weight_va: fx.Int64,
+        t_in_i32: fx.Int32,
+        t_global_i32: fx.Int32,
+        l_rows_i32: fx.Int32,
+        valid_owner_rows_i32: fx.Int32,
+        valid_rows_per_rank_i32: fx.Int32,
+        m_partial_rows_i32: fx.Int32,
+        max_tiles_g1_i32: fx.Int32,
+        xq_b_i32: fx.Int32,
+        xs_b_i32: fx.Int32,
+        rank_i32: fx.Int32,
+        use_route_i32: fx.Int32,
+        use_s8_i32: fx.Int32,
+        situ_beta1: fx.Float32,
+        situ_beta2: fx.Float32,
+        clamp_limit: fx.Float32,
+        eps_f32: fx.Float32,
+        stream: fx.Stream = _DEFAULT_STREAM,
+    ):
+        _grandpipe_kernel(
+            ctx_ptrs_va,
+            xq_va,
+            xs_va,
+            w1_va,
+            w1s_va,
+            w2_va,
+            w2s_va,
+            sorted_eids_va,
+            mgroup_tab_va,
+            total_m_tiles_va,
+            exp_tile_offs_va,
+            active_exps_va,
+            num_active_exps_va,
+            disp_send_idx_va,
+            disp_send_cnts_va,
+            ctrl_va,
+            ipc_me_va,
+            epoch_va,
+            out_va,
+            out_scale_va,
+            residual_va,
+            residual_out_va,
+            norm_weight_va,
+            t_in_i32,
+            t_global_i32,
+            l_rows_i32,
+            valid_owner_rows_i32,
+            valid_rows_per_rank_i32,
+            m_partial_rows_i32,
+            max_tiles_g1_i32,
+            xq_b_i32,
+            xs_b_i32,
+            rank_i32,
+            use_route_i32,
+            use_s8_i32,
+            situ_beta1,
+            situ_beta2,
+            clamp_limit,
+            eps_f32,
+        ).launch(grid=(cl.NUM_CUS, 1, 1), block=(cl.BLOCK_THREADS, 1, 1), stream=stream)
+
+    return isa.fast_launcher(_launch)
+
+
+def _compile_small_t_grandpipe_wrapper(
+    g1_cfg: g1.Gemm1Config,
+    g2_cfg: g2.Gemm2Config,
+    comb_cfg: ce.CombineEpiConfig,
+    disp_slot0_off: int,
+    disp_slot_bytes: int,
+    comb_slot0_off: int,
+    comb_slot_bytes: int,
+    ag_slot0_off: int,
+    ag_slot_bytes: int,
+    *,
+    dense_mode: bool,
+    g_exp: int,
+):
+    """Single-launch small-T GrandPipe: Phase 0 unpack -> Phase 1 fused G1+G2 -> Phase 2 ksum+CU push -> Phase 3 epi+AG."""
+    total_lds_bytes, scratch_bytes, h_bytes, hss_bytes = _compute_fused_lds_h_layout(
+        g1_cfg, g2_cfg
+    )
+    epi_lds_bytes = ce.combine_epi_lds_bytes(comb_cfg)
+    lds_bytes = max(total_lds_bytes, epi_lds_bytes)
+    lds_dwords = (lds_bytes + 3) // 4
+    bm_fused = g1.resolve_tile_params(g1_cfg)["bm_total"]
+    fuse_ag = (
+        (comb_cfg.world > 1)
+        and (not comb_cfg.output_sp)
+        and (not comb_cfg.compress_ag_int4)
+    )
+    scale_row_bytes = (
+        comb_cfg.model_dim // 32 if comb_cfg.out_dtype in ("fp8", "fp4") else 0
+    )
+    kname = (
+        f"gm_smallt_grandpipe_D{g1_cfg.model_dim}_I{g1_cfg.inter_dim_loc}"
+        f"_E{g1_cfg.num_experts_loc}_W{comb_cfg.world}_bm{bm_fused}"
+        f"_{g1_cfg.a_dtype}{g1_cfg.w1_dtype}_{g1_cfg.h_dtype}_{g1_cfg.act}"
+        f"_{g2_cfg.p_dtype}_{comb_cfg.wire_format}_dm{int(dense_mode)}_g{g_exp}"
+        f"_{comb_cfg.epi_mode}_{comb_cfg.out_dtype}_isp{int(comb_cfg.input_sp)}_osp{int(comb_cfg.output_sp)}"
+    )
+
+    @flyc.kernel(name=kname, known_block_size=[cl.BLOCK_THREADS, 1, 1])
+    def _smallt_kernel(
+        ctx_ptrs_va: fx.Int64,
+        xq_va: fx.Int64,
+        xs_va: fx.Int64,
+        w1_va: fx.Int64,
+        w1s_va: fx.Int64,
+        w2_va: fx.Int64,
+        w2s_va: fx.Int64,
+        sorted_eids_va: fx.Int64,
+        disp_send_idx_va: fx.Int64,
+        disp_send_cnts_va: fx.Int64,
+        ctrl_va: fx.Int64,
+        ipc_me_va: fx.Int64,
+        epoch_va: fx.Int64,
+        out_va: fx.Int64,
+        out_scale_va: fx.Int64,
+        residual_va: fx.Int64,
+        residual_out_va: fx.Int64,
+        norm_weight_va: fx.Int64,
+        t_in_i32: fx.Int32,
+        t_global_i32: fx.Int32,
+        l_rows_i32: fx.Int32,
+        valid_owner_rows_i32: fx.Int32,
+        valid_rows_per_rank_i32: fx.Int32,
+        m_partial_rows_i32: fx.Int32,
+        max_tiles_i32: fx.Int32,
+        xq_b_i32: fx.Int32,
+        xs_b_i32: fx.Int32,
+        rank_i32: fx.Int32,
+        use_route_i32: fx.Int32,
+        use_s8_i32: fx.Int32,
+        situ_beta1: fx.Float32,
+        situ_beta2: fx.Float32,
+        clamp_limit: fx.Float32,
+        eps_f32: fx.Float32,
+    ):
+        @fx.struct
+        class SharedST:
+            buf: fx.Array[fx.Int32, lds_dwords]
+
+        lds = (
+            fx.SharedAllocator()
+            .allocate(SharedST)
+            .buf.peek()
+            .view(fx.make_layout(lds_dwords, 1))
+        )
+        lds_base = fx.Int32(fx.ptrtoint(fx.get_iter(lds)))
+
+        def _cptr(idx: int) -> fx.Int64:
+            return isa._uni_i64(isa.agent_ld_u64(ctx_ptrs_va + fx.Int64(idx * 8)))
+
+        tid = fx.Int32(gpu.thread_id("x"))
+        wg_x = fx.Int32(gpu.block_id("x"))
+        grid_x = fx.Int32(gpu.grid_dim.x)
+        epoch_i32 = isa._uni_i32(isa.agent_ld_u32(epoch_va))
+        slot = epoch_i32 & fx.Int32(1)
+        ctrl_slot_va = ctrl_va + fx.Int64(slot) * fx.Int64(cl.CTRL_WORDS_PER_SLOT * 4)
+
+        rocdl.sched_barrier(0)
+        if isa.opaque_vgpr_i32(fx.Int32(0), side_effects=True) == fx.Int32(0):
+                if fx.const_expr(comb_cfg.world > 1 and comb_cfg.input_sp):
+                    wave_in_wg = tid // fx.Int32(64)
+                    lane = tid % fx.Int32(64)
+                    err_va = _cptr(16)
+                    wait_sub = 0 if dense_mode else (g_exp - 1)
+                    if wave_in_wg == fx.Int32(0):
+                        sdma.wait_ipc_flags_sys(
+                            ipc_me_va,
+                            cl.PH_DISP_DATA,
+                            wait_sub,
+                            rank_i32,
+                            epoch_i32,
+                            comb_cfg.world,
+                            lane,
+                            err_va,
+                            include_self=False,
+                        )
+                    isa.s_barrier()
+                    disp_slot_va = (
+                        ipc_me_va
+                        + fx.Int64(disp_slot0_off)
+                        + fx.Int64(slot) * fx.Int64(disp_slot_bytes)
+                    )
+                    total_rows = fx.Int32(comb_cfg.world) * l_rows_i32
+                    w_l_rows = fx.Int64(total_rows)
+                    xs_src_base = disp_slot_va + w_l_rows * fx.Int64(xq_b_i32)
+                    disp_peer_counts_va = fx.Int64(0) if dense_mode else _cptr(12)
+                    eff_lim_base = valid_rows_per_rank_i32 if dense_mode else l_rows_i32
+                    g_tid = wg_x * fx.Int32(cl.BLOCK_THREADS) + tid
+                    g_stride = grid_x * fx.Int32(cl.BLOCK_THREADS)
+
+                    xq_v4 = xq_b_i32 >> fx.Int32(4)
+                    total_xq_v4 = total_rows * xq_v4
+                    xq_src_rsrc = isa.buf_rsrc(disp_slot_va, w_l_rows * fx.Int64(xq_b_i32))
+                    xq_dst_rsrc = isa.buf_rsrc(xq_va, w_l_rows * fx.Int64(xq_b_i32))
+                    k_xq = g_tid
+                    while k_xq < total_xq_v4:
+                        row_xq = k_xq // xq_v4
+                        b_xq = row_xq // l_rows_i32
+                        r_xq = row_xq % l_rows_i32
+                        lim_xq = eff_lim_base
+                        if disp_peer_counts_va != fx.Int64(0):
+                            lim_xq = isa.agent_ld_u32(
+                                disp_peer_counts_va + fx.Int64(b_xq) * fx.Int64(4)
+                            )
+                        if r_xq < lim_xq:
+                            v4_xq = isa.buf_load_v4i32(
+                                xq_src_rsrc, k_xq * fx.Int32(16), 0, aux=isa.AUX_SYS
+                            )
+                            isa.buf_store_v4i32(
+                                v4_xq, xq_dst_rsrc, k_xq * fx.Int32(16), 0, aux=isa.AUX_SC1
+                            )
+                        k_xq = k_xq + g_stride
+
+                    xs_v4 = xs_b_i32 >> fx.Int32(4)
+                    total_xs_v4 = total_rows * xs_v4
+                    xs_src_rsrc = isa.buf_rsrc(xs_src_base, w_l_rows * fx.Int64(xs_b_i32))
+                    xs_dst_rsrc = isa.buf_rsrc(xs_va, w_l_rows * fx.Int64(xs_b_i32))
+                    k_xs = g_tid
+                    while k_xs < total_xs_v4:
+                        row_xs = k_xs // xs_v4
+                        b_xs = row_xs // l_rows_i32
+                        r_xs = row_xs % l_rows_i32
+                        lim_xs = eff_lim_base
+                        if disp_peer_counts_va != fx.Int64(0):
+                            lim_xs = isa.agent_ld_u32(
+                                disp_peer_counts_va + fx.Int64(b_xs) * fx.Int64(4)
+                            )
+                        if r_xs < lim_xs:
+                            v4_xs = isa.buf_load_v4i32(
+                                xs_src_rsrc, k_xs * fx.Int32(16), 0, aux=isa.AUX_SYS
+                            )
+                            isa.buf_store_v4i32(
+                                v4_xs, xs_dst_rsrc, k_xs * fx.Int32(16), 0, aux=isa.AUX_SC1
+                            )
+                        k_xs = k_xs + g_stride
+                    _grid_barrier_256(ctrl_slot_va, tid, word_offset=cl.CTRL_UNPACK_DONE)
+
+        rocdl.sched_barrier(0)
+        if isa.opaque_vgpr_i32(fx.Int32(1), side_effects=True) == fx.Int32(1):
+                h_lds_off = lds_base + fx.Int32(scratch_bytes)
+                hss_lds_off = h_lds_off + fx.Int32(h_bytes)
+                lds_claim_addr = lds_base + fx.Int32(total_lds_bytes - 64)
+                sorted_ids_va = _cptr(2)
+                num_valid_ids_va = _cptr(4)
+                wave = tid.shrui(fx.Int32(6))
+                lane = tid & fx.Int32(63)
+                xcd = isa.hw_xcc_id()
+                n_valid_ids = isa._uni_i32(isa.agent_ld_u32(num_valid_ids_va))
+                n_tiles = (n_valid_ids + fx.Int32(bm_fused - 1)) // fx.Int32(bm_fused)
+                n_tiles = (n_tiles < max_tiles_i32).select(n_tiles, max_tiles_i32)
+                tiles_per_xcd = (n_tiles + fx.Int32(7)).shrui(fx.Int32(3))
+
+                def _claim_tile() -> fx.Int32:
+                    if (wave == fx.Int32(0)) & (lane == fx.Int32(0)):
+                        claimed = fx.Int32(-1)
+                        d = fx.Int32(0)
+                        while (d < fx.Int32(8)) & (claimed < fx.Int32(0)):
+                            home = (xcd + d) & fx.Int32(7)
+                            cur_va = ctrl_slot_va + fx.Int64(
+                                (cl.CTRL_GEMM1_XCD_CUR_BASE + home * fx.Int32(32)) * 4
+                            )
+                            k = isa.agent_atomic_add_i32(cur_va, fx.Int32(1))
+                            if k < tiles_per_xcd:
+                                cand = home * tiles_per_xcd + k
+                                if cand < n_tiles:
+                                    claimed = cand
+                            d = d + fx.Int32(1)
+                        g2._lds_store_i32(lds_claim_addr, claimed)
+                    isa.s_barrier()
+                    return isa._uni_i32(g2._lds_load_i32(lds_claim_addr))
+
+                seids_ptr = fx.inttoptr(
+                    fx.PointerType.get(fx.Int32.ir_type, fx.AddressSpace.Global, 4),
+                    sorted_eids_va,
+                )
+                s_tile = _claim_tile()
+                while s_tile >= fx.Int32(0):
+                    eid = isa._uni_i32(fx.Int32(seids_ptr[s_tile]))
+                    if (eid >= fx.Int32(0)) & (eid < fx.Int32(g1_cfg.num_experts_loc)):
+                        g1.emit_gemm1_single_tile_lds_8w(
+                            lds_base,
+                            h_lds_off,
+                            hss_lds_off,
+                            xq_va,
+                            xs_va,
+                            w1_va,
+                            w1s_va,
+                            sorted_ids_va,
+                            sorted_eids_va,
+                            s_tile,
+                            t_in_i32,
+                            situ_beta1,
+                            situ_beta2,
+                            clamp_limit,
+                            cfg=g1_cfg,
+                        )
+                        isa.s_barrier()
+                        sorted_weights_va = _cptr(3)
+                        route_dst_row_va = (
+                            _cptr(5) if use_route_i32 != fx.Int32(0) else fx.Int64(0)
+                        )
+                        p_out_va = _cptr(6)
+                        s8_out_va = (
+                            _cptr(8) if use_s8_i32 != fx.Int32(0) else fx.Int64(0)
+                        )
+                        g2.emit_gemm2_single_tile_lds_8w(
+                            lds_base,
+                            h_lds_off,
+                            hss_lds_off,
+                            w2_va,
+                            w2s_va,
+                            sorted_ids_va,
+                            sorted_weights_va,
+                            route_dst_row_va,
+                            p_out_va,
+                            s8_out_va,
+                            s_tile,
+                            eid,
+                            m_partial_rows_i32,
+                            t_in_i32,
+                            cfg=g2_cfg,
+                            col_off_i32=0,
+                        )
+                        isa.wait_vmcnt_barrier(0)
+                    s_tile = _claim_tile()
+                _grid_barrier_256(
+                    ctrl_slot_va, tid, word_offset=cl.CTRL_G1_DONE, flush_l2=True
+                )
+
+        rocdl.sched_barrier(0)
+        if isa.opaque_vgpr_i32(fx.Int32(2), side_effects=True) == fx.Int32(2):
+                p_win_va = _cptr(6)
+                s8_win_va = _cptr(8) if use_s8_i32 != fx.Int32(0) else fx.Int64(0)
+                tok_part_off_va = (
+                    _cptr(10) if use_route_i32 != fx.Int32(0) else fx.Int64(0)
+                )
+                ce.emit_ksum_and_send_win_8w(
+                    lds_base,
+                    p_win_va,
+                    s8_win_va,
+                    tok_part_off_va,
+                    _cptr(11),
+                    _cptr(12),
+                    _cptr(13),
+                    ipc_me_va,
+                    _cptr(14),
+                    _cptr(15),
+                    ctrl_va,
+                    _cptr(16),
+                    fx.Int32(0),
+                    fx.Int32(0),
+                    t_global_i32,
+                    l_rows_i32,
+                    rank_i32,
+                    epoch_i32,
+                    cfg=comb_cfg,
+                    comb_slot0_off=comb_slot0_off,
+                    comb_slot_bytes=comb_slot_bytes,
+                    valid_rows_per_rank_i32=valid_rows_per_rank_i32,
+                    relay_bounce_tab_va=_cptr(17),
+                    relay_poll_tab_va=_cptr(18),
+                    bd_win_i32=fx.Int32(comb_cfg.model_dim),
+                    active_wg_id_i32=wg_x,
+                    active_num_wgs_i32=fx.Int32(cl.NUM_CUS),
+                )
+                if fx.const_expr(comb_cfg.world == 1):
+                    _grid_barrier_256(ctrl_slot_va, tid, word_offset=cl.CTRL_P2_DONE)
+                else:
+                    isa.wait_vmcnt_barrier(0)
+
+        rocdl.sched_barrier(0)
+        if isa.opaque_vgpr_i32(fx.Int32(3), side_effects=True) == fx.Int32(3):
+                peer_ipc_tab_va = _cptr(14)
+                handles_va = _cptr(15)
+                err_va = _cptr(16)
+                ce.emit_combine_and_epilogue_8w(
+                    lds_base,
+                    ipc_me_va,
+                    peer_ipc_tab_va,
+                    handles_va,
+                    disp_send_idx_va,
+                    disp_send_cnts_va,
+                    residual_va,
+                    residual_out_va,
+                    norm_weight_va,
+                    out_va,
+                    out_scale_va,
+                    ctrl_va,
+                    err_va,
+                    t_global_i32,
+                    l_rows_i32,
+                    valid_owner_rows_i32,
+                    rank_i32,
+                    epoch_i32,
+                    eps_f32,
+                    cfg=comb_cfg,
+                    comb_slot0_off=comb_slot0_off,
+                    comb_slot_bytes=comb_slot_bytes,
+                    ag_slot0_off=ag_slot0_off,
+                    ag_slot_bytes=ag_slot_bytes,
+                    valid_rows_per_rank_i32=valid_rows_per_rank_i32,
+                )
+                if fx.const_expr(fuse_ag):
+                    wave_in_wg = tid // fx.Int32(64)
+                    lane = tid % fx.Int32(64)
+                    ag_inbox_slot_va = (
+                        ipc_me_va
+                        + fx.Int64(ag_slot0_off)
+                        + fx.Int64(slot) * fx.Int64(ag_slot_bytes)
+                    )
+                    ag_self_va = ag_inbox_slot_va + fx.Int64(rank_i32) * fx.Int64(
+                        l_rows_i32
+                    ) * fx.Int64(comb_cfg.out_row_bytes)
+                    ag_scale_base_off = (
+                        fx.Int64(comb_cfg.world)
+                        * fx.Int64(l_rows_i32)
+                        * fx.Int64(comb_cfg.out_row_bytes)
+                    )
+                    ag_self_scale_va = (
+                        ag_inbox_slot_va
+                        + ag_scale_base_off
+                        + fx.Int64(rank_i32)
+                        * fx.Int64(l_rows_i32)
+                        * fx.Int64(scale_row_bytes)
+                    )
+                    ag_res_base_off = ag_scale_base_off + fx.Int64(
+                        comb_cfg.world
+                    ) * fx.Int64(l_rows_i32) * fx.Int64(scale_row_bytes)
+                    ag_self_res_va = (
+                        ag_inbox_slot_va
+                        + ag_res_base_off
+                        + fx.Int64(rank_i32)
+                        * fx.Int64(l_rows_i32)
+                        * fx.Int64(comb_cfg.model_dim * 2)
+                    )
+                    owner_out_bytes = valid_owner_rows_i32 * fx.Int32(
+                        comb_cfg.out_row_bytes
+                    )
+                    owner_scale_bytes = valid_owner_rows_i32 * fx.Int32(scale_row_bytes)
+                    owner_res_bytes = valid_owner_rows_i32 * fx.Int32(
+                        comb_cfg.model_dim * 2
+                    )
+                    max_cu_ag_bytes = cl.CU_PUSH_MAX_PHASE_BYTES // (
+                        comb_cfg.world - 1
+                    )
+                    use_cu_ag = (
+                        (scale_row_bytes == 0)
+                        and (comb_cfg.epi_mode != "add_rmsnorm")
+                    ) and (owner_out_bytes <= fx.Int32(max_cu_ag_bytes))
+
+                    isa.wait_vmcnt_barrier(0)
+                    if use_cu_ag:
+                        if tid == fx.Int32(0):
+                            ag_rdy_va = ctrl_slot_va + fx.Int64(cl.CTRL_P2_DONE * 4)
+                            isa.agent_atomic_add_i32(ag_rdy_va, fx.Int32(1))
+                            while isa.agent_ld_u32(ag_rdy_va) < grid_x:
+                                rocdl.s_sleep(1)
+                        isa.s_barrier()
+                        # Direct CU AUX_SYS push to peers' ag_inbox (bypasses SDMA ring overhead)
+                        if owner_out_bytes > fx.Int32(0):
+                            src_rsrc = isa.buf_rsrc(ag_self_va, owner_out_bytes)
+                            stride_cu = grid_x * fx.Int32(cl.BLOCK_THREADS * 16)
+                            base_cu = (
+                                wg_x * fx.Int32(cl.BLOCK_THREADS) + tid
+                            ) * fx.Int32(16)
+                            for p in fx.range_constexpr(comb_cfg.world):
+                                p_i32 = fx.Int32(p)
+                                if p_i32 != rank_i32:
+                                    p_ipc_va = isa.agent_ld_u64(
+                                        peer_ipc_tab_va + fx.Int64(p_i32) * fx.Int64(8)
+                                    )
+                                    p_dst_va = (
+                                        p_ipc_va
+                                        + fx.Int64(ag_slot0_off)
+                                        + fx.Int64(slot) * fx.Int64(ag_slot_bytes)
+                                        + fx.Int64(rank_i32)
+                                        * fx.Int64(l_rows_i32)
+                                        * fx.Int64(comb_cfg.out_row_bytes)
+                                    )
+                                    dst_rsrc = isa.buf_rsrc(p_dst_va, owner_out_bytes)
+                                    off_c = base_cu
+                                    while off_c < owner_out_bytes:
+                                        v4_c = isa.buf_load_v4i32(
+                                            src_rsrc, off_c, 0, aux=isa.AUX_SYS
+                                        )
+                                        isa.wait_vmcnt(0)
+                                        isa.buf_store_v4i32(
+                                            v4_c, dst_rsrc, off_c, 0, aux=isa.AUX_SYS
+                                        )
+                                        off_c = off_c + stride_cu
+                        isa.wait_vmcnt_barrier(0)
+                        if tid == fx.Int32(0):
+                            wg_done = isa.agent_atomic_add_i32(
+                                ctrl_slot_va + fx.Int64(cl.CTRL_ALL_DONE * 4),
+                                fx.Int32(1),
+                            )
+                            if (wg_done + fx.Int32(1)) == grid_x:
+                                epoch_u64 = fx.Int64(fx.Uint32(epoch_i32))
+                                for p in fx.range_constexpr(comb_cfg.world):
+                                    p_i32 = fx.Int32(p)
+                                    if p_i32 != rank_i32:
+                                        p_ipc_va = isa.agent_ld_u64(
+                                            peer_ipc_tab_va
+                                            + fx.Int64(p_i32) * fx.Int64(8)
+                                        )
+                                        p_flag_va = (
+                                            p_ipc_va
+                                            + fx.Int64(
+                                                cl.flag_byte_offset(cl.PH_COMB_AG, 0, 0)
+                                            )
+                                            + fx.Int64(rank_i32) * fx.Int64(8)
+                                        )
+                                        isa.sys_st_u64(p_flag_va, epoch_u64)
+                                isa.wait_vmcnt(0)
+                                isa.agent_st_u32(
+                                    ctrl_slot_va + fx.Int64(cl.CTRL_M_LOCAL * 4),
+                                    fx.Int32(1),
+                                )
+                            else:
+                                while (
+                                    isa.agent_ld_u32(
+                                        ctrl_slot_va + fx.Int64(cl.CTRL_M_LOCAL * 4)
+                                    )
+                                    == fx.Int32(0)
+                                ):
+                                    rocdl.s_sleep(1)
+                    else:
+                        if tid == fx.Int32(0):
+                            wg_done = isa.agent_atomic_add_i32(
+                                ctrl_slot_va + fx.Int64(cl.CTRL_ALL_DONE * 4),
+                                fx.Int32(1),
+                            )
+                            if (wg_done + fx.Int32(1)) == grid_x:
+                                epoch_u64 = fx.Int64(fx.Uint32(epoch_i32))
+                                for p in fx.range_constexpr(comb_cfg.world):
+                                    p_i32 = fx.Int32(p)
+                                    if p_i32 != rank_i32:
+                                        p_ipc_va = isa.agent_ld_u64(
+                                            peer_ipc_tab_va
+                                            + fx.Int64(p_i32) * fx.Int64(8)
+                                        )
+                                        p_slot_va = (
+                                            p_ipc_va
+                                            + fx.Int64(ag_slot0_off)
+                                            + fx.Int64(slot) * fx.Int64(ag_slot_bytes)
+                                        )
+                                        p_dst_va = p_slot_va + fx.Int64(
+                                            rank_i32
+                                        ) * fx.Int64(l_rows_i32) * fx.Int64(
+                                            comb_cfg.out_row_bytes
+                                        )
+                                        p_flag_va = (
+                                            p_ipc_va
+                                            + fx.Int64(
+                                                cl.flag_byte_offset(cl.PH_COMB_AG, 0, 0)
+                                            )
+                                            + fx.Int64(rank_i32) * fx.Int64(8)
+                                        )
+                                        if fx.const_expr(
+                                            scale_row_bytes > 0
+                                            or comb_cfg.epi_mode == "add_rmsnorm"
+                                        ):
+                                            if owner_out_bytes > fx.Int32(0):
+                                                copies: list[
+                                                    tuple[fx.Int64, fx.Int64, fx.Int32]
+                                                ] = [
+                                                    (
+                                                        ag_self_va,
+                                                        p_dst_va,
+                                                        owner_out_bytes,
+                                                    ),
+                                                ]
+                                                if fx.const_expr(scale_row_bytes > 0):
+                                                    p_dst_scale_va = (
+                                                        p_slot_va
+                                                        + ag_scale_base_off
+                                                        + fx.Int64(rank_i32)
+                                                        * fx.Int64(l_rows_i32)
+                                                        * fx.Int64(scale_row_bytes)
+                                                    )
+                                                    copies.append(
+                                                        (
+                                                            ag_self_scale_va,
+                                                            p_dst_scale_va,
+                                                            owner_scale_bytes,
+                                                        )
+                                                    )
+                                                if fx.const_expr(
+                                                    comb_cfg.epi_mode == "add_rmsnorm"
+                                                ):
+                                                    p_dst_res_va = (
+                                                        p_slot_va
+                                                        + ag_res_base_off
+                                                        + fx.Int64(rank_i32)
+                                                        * fx.Int64(l_rows_i32)
+                                                        * fx.Int64(
+                                                            comb_cfg.model_dim * 2
+                                                        )
+                                                    )
+                                                    copies.append(
+                                                        (
+                                                            ag_self_res_va,
+                                                            p_dst_res_va,
+                                                            owner_res_bytes,
+                                                        )
+                                                    )
+                                                sdma.sdma_put_batched_1d(
+                                                    handles_va,
+                                                    p_i32,
+                                                    copies,
+                                                    p_flag_va,
+                                                    epoch_u64,
+                                                )
+                                            else:
+                                                isa.sys_st_u64(p_flag_va, epoch_u64)
+                                                isa.wait_vmcnt(0)
+                                        else:
+                                            cond_va = ipc_me_va + fx.Int64(
+                                                cl.IPC_COND_FLAGS_BASE
+                                                + (
+                                                    (slot * fx.Int32(8) + p_i32)
+                                                    * fx.Int32(32)
+                                                    + fx.Int32(31)
+                                                )
+                                                * fx.Int32(4)
+                                            )
+                                            sdma.sdma_put_1d(
+                                                handles_va,
+                                                p_i32,
+                                                ag_self_va,
+                                                p_dst_va,
+                                                owner_out_bytes,
+                                                p_flag_va,
+                                                epoch_u64,
+                                                cond_flag_va=cond_va,
+                                            )
+                                isa.wait_vmcnt(0)
+                                isa.agent_st_u32(
+                                    ctrl_slot_va + fx.Int64(cl.CTRL_M_LOCAL * 4),
+                                    fx.Int32(1),
+                                )
+                            else:
+                                while (
+                                    isa.agent_ld_u32(
+                                        ctrl_slot_va + fx.Int64(cl.CTRL_M_LOCAL * 4)
+                                    )
+                                    == fx.Int32(0)
+                                ):
+                                    rocdl.s_sleep(1)
+                    isa.s_barrier()
+                    if wave_in_wg == fx.Int32(0):
+                        sdma.wait_ipc_flags_sys(
+                            ipc_me_va,
+                            cl.PH_COMB_AG,
+                            0,
+                            rank_i32,
+                            epoch_i32,
+                            comb_cfg.world,
+                            lane,
+                            err_va,
+                        )
+                    isa.s_barrier()
+                    eff_valid_per_rank = (
+                        (valid_rows_per_rank_i32 >= fx.Int32(0)).select(
+                            valid_rows_per_rank_i32, l_rows_i32
+                        )
+                        if comb_cfg.input_sp
+                        else l_rows_i32
+                    )
+                    stride_b = grid_x * fx.Int32(cl.BLOCK_THREADS * 16)
+                    base_off_b = (wg_x * fx.Int32(cl.BLOCK_THREADS) + tid) * fx.Int32(
+                        16
+                    )
+                    for p in fx.range_constexpr(comb_cfg.world):
+                        p_i32 = fx.Int32(p)
+                        if p_i32 != rank_i32:
+                            if fx.const_expr(comb_cfg.input_sp):
+                                p_row_start = p_i32 * eff_valid_per_rank
+                                valid_p = eff_valid_per_rank
+                            else:
+                                p_row_start = p_i32 * l_rows_i32
+                                rem_p = t_global_i32 - p_row_start
+                                valid_p = (rem_p > fx.Int32(0)).select(
+                                    (rem_p < l_rows_i32).select(rem_p, l_rows_i32),
+                                    fx.Int32(0),
+                                )
+                            p_bytes = valid_p * fx.Int32(comb_cfg.out_row_bytes)
+                            if p_bytes > fx.Int32(0):
+                                src_p_va = ag_inbox_slot_va + fx.Int64(p) * fx.Int64(
+                                    l_rows_i32
+                                ) * fx.Int64(comb_cfg.out_row_bytes)
+                                dst_p_va = out_va + fx.Int64(p_row_start) * fx.Int64(
+                                    comb_cfg.out_row_bytes
+                                )
+                                src_p_rsrc = isa.buf_rsrc(src_p_va, p_bytes)
+                                dst_p_rsrc = isa.buf_rsrc(dst_p_va, p_bytes)
+                                off_b = base_off_b
+                                while off_b < p_bytes:
+                                    v4_ag = isa.buf_load_v4i32(
+                                        src_p_rsrc, off_b, 0, aux=isa.AUX_SYS
+                                    )
+                                    isa.wait_vmcnt(0)
+                                    isa.buf_store_v4i32(
+                                        v4_ag, dst_p_rsrc, off_b, 0, aux=isa.AUX_SC1
+                                    )
+                                    off_b = off_b + stride_b
+                                if fx.const_expr(scale_row_bytes > 0):
+                                    p_sc_bytes = valid_p * fx.Int32(scale_row_bytes)
+                                    src_sc_va = (
+                                        ag_inbox_slot_va
+                                        + ag_scale_base_off
+                                        + fx.Int64(p)
+                                        * fx.Int64(l_rows_i32)
+                                        * fx.Int64(scale_row_bytes)
+                                    )
+                                    dst_sc_va = out_scale_va + fx.Int64(
+                                        p_row_start
+                                    ) * fx.Int64(scale_row_bytes)
+                                    src_sc_rsrc = isa.buf_rsrc(src_sc_va, p_sc_bytes)
+                                    dst_sc_rsrc = isa.buf_rsrc(dst_sc_va, p_sc_bytes)
+                                    off_s = base_off_b
+                                    while off_s < p_sc_bytes:
+                                        v4_sc = isa.buf_load_v4i32(
+                                            src_sc_rsrc, off_s, 0, aux=isa.AUX_SYS
+                                        )
+                                        isa.wait_vmcnt(0)
+                                        isa.buf_store_v4i32(
+                                            v4_sc,
+                                            dst_sc_rsrc,
+                                            off_s,
+                                            0,
+                                            aux=isa.AUX_SC1,
+                                        )
+                                        off_s = off_s + stride_b
+                                if fx.const_expr(comb_cfg.epi_mode == "add_rmsnorm"):
+                                    p_res_bytes = valid_p * fx.Int32(
+                                        comb_cfg.model_dim * 2
+                                    )
+                                    src_res_va = (
+                                        ag_inbox_slot_va
+                                        + ag_res_base_off
+                                        + fx.Int64(p)
+                                        * fx.Int64(l_rows_i32)
+                                        * fx.Int64(comb_cfg.model_dim * 2)
+                                    )
+                                    dst_res_va = residual_out_va + fx.Int64(
+                                        p_row_start
+                                    ) * fx.Int64(comb_cfg.model_dim * 2)
+                                    src_res_rsrc = isa.buf_rsrc(
+                                        src_res_va, p_res_bytes
+                                    )
+                                    dst_res_rsrc = isa.buf_rsrc(
+                                        dst_res_va, p_res_bytes
+                                    )
+                                    off_r = base_off_b
+                                    while off_r < p_res_bytes:
+                                        v4_r = isa.buf_load_v4i32(
+                                            src_res_rsrc, off_r, 0, aux=isa.AUX_SYS
+                                        )
+                                        isa.wait_vmcnt(0)
+                                        isa.buf_store_v4i32(
+                                            v4_r,
+                                            dst_res_rsrc,
+                                            off_r,
+                                            0,
+                                            aux=isa.AUX_SC1,
+                                        )
+                                        off_r = off_r + stride_b
+                    _emit_clear_next_ctrl_and_inc_epoch(
+                        ctrl_va,
+                        ctrl_slot_va,
+                        epoch_va,
+                        epoch_i32,
+                        peer_ipc_tab_va,
+                        rank_i32,
+                        tid,
+                        wg_x,
+                        grid_x,
+                        world=comb_cfg.world,
+                        output_sp=comb_cfg.output_sp,
+                        done_word_offset=cl.CTRL_P1_WGS_DONE,
+                    )
+                elif fx.const_expr(comb_cfg.output_sp or comb_cfg.world == 1):
+                    _emit_clear_next_ctrl_and_inc_epoch(
+                        ctrl_va,
+                        ctrl_slot_va,
+                        epoch_va,
+                        epoch_i32,
+                        peer_ipc_tab_va,
+                        rank_i32,
+                        tid,
+                        wg_x,
+                        grid_x,
+                        world=comb_cfg.world,
+                        output_sp=comb_cfg.output_sp,
+                        done_word_offset=cl.CTRL_ALL_DONE,
+                    )
+
+        rocdl.sched_barrier(0)
+
+    @flyc.jit
+    def _launch(
+        ctx_ptrs_va: fx.Int64,
+        xq_va: fx.Int64,
+        xs_va: fx.Int64,
+        w1_va: fx.Int64,
+        w1s_va: fx.Int64,
+        w2_va: fx.Int64,
+        w2s_va: fx.Int64,
+        sorted_eids_va: fx.Int64,
+        disp_send_idx_va: fx.Int64,
+        disp_send_cnts_va: fx.Int64,
+        ctrl_va: fx.Int64,
+        ipc_me_va: fx.Int64,
+        epoch_va: fx.Int64,
+        out_va: fx.Int64,
+        out_scale_va: fx.Int64,
+        residual_va: fx.Int64,
+        residual_out_va: fx.Int64,
+        norm_weight_va: fx.Int64,
+        t_in_i32: fx.Int32,
+        t_global_i32: fx.Int32,
+        l_rows_i32: fx.Int32,
+        valid_owner_rows_i32: fx.Int32,
+        valid_rows_per_rank_i32: fx.Int32,
+        m_partial_rows_i32: fx.Int32,
+        max_tiles_i32: fx.Int32,
+        xq_b_i32: fx.Int32,
+        xs_b_i32: fx.Int32,
+        rank_i32: fx.Int32,
+        use_route_i32: fx.Int32,
+        use_s8_i32: fx.Int32,
+        situ_beta1: fx.Float32,
+        situ_beta2: fx.Float32,
+        clamp_limit: fx.Float32,
+        eps_f32: fx.Float32,
+        stream: fx.Stream = _DEFAULT_STREAM,
+    ):
+        _smallt_kernel(
+            ctx_ptrs_va,
+            xq_va,
+            xs_va,
+            w1_va,
+            w1s_va,
+            w2_va,
+            w2s_va,
+            sorted_eids_va,
+            disp_send_idx_va,
+            disp_send_cnts_va,
+            ctrl_va,
+            ipc_me_va,
+            epoch_va,
+            out_va,
+            out_scale_va,
+            residual_va,
+            residual_out_va,
+            norm_weight_va,
+            t_in_i32,
+            t_global_i32,
+            l_rows_i32,
+            valid_owner_rows_i32,
+            valid_rows_per_rank_i32,
+            m_partial_rows_i32,
+            max_tiles_i32,
+            xq_b_i32,
+            xs_b_i32,
+            rank_i32,
+            use_route_i32,
+            use_s8_i32,
+            situ_beta1,
+            situ_beta2,
+            clamp_limit,
+            eps_f32,
+        ).launch(grid=(cl.NUM_CUS, 1, 1), block=(cl.BLOCK_THREADS, 1, 1), stream=stream)
+
+    return isa.fast_launcher(_launch)
+
+
 def get_compiled_pipeline(key: PipelineKey) -> dict:
     """Compile and cache all kernels for a PipelineKey."""
     cached = _PIPELINE_CACHE.get(key)
@@ -4179,7 +7015,16 @@ def get_compiled_pipeline(key: PipelineKey) -> dict:
         windows=win_widths,
     )
 
-    pipelined_owner_reduce = (
+    band_pipelined_ag = (
+        (not key.small_t_fused)
+        and (world > 1)
+        and comb_cfg.dense_combine
+        and (not comb_cfg.output_sp)
+        and (key.epi_mode != "raw_bf16")
+        and (not (world == 2 and key.tp2_relays > 0))
+        and (n_win >= 2)
+    )
+    pipelined_owner_reduce = band_pipelined_ag or (
         (not key.small_t_fused)
         and (world > 1)
         and comb_cfg.dense_combine
@@ -4189,6 +7034,29 @@ def get_compiled_pipeline(key: PipelineKey) -> dict:
         and (not comb_cfg.compress_ag_int4)
         and (not (world == 2 and key.tp2_relays > 0))
         and (n_win >= 2)
+    )
+
+    if key.ep_size >= 4:
+        k_g2 = 26
+    elif key.ep_size == 2:
+        k_g2 = 24
+    elif key.topk >= 12:
+        k_g2 = 20
+    else:
+        k_g2 = 22
+
+    gemm1_lds_bytes = g1.compute_gemm1_lds_bytes(gemm1_cfg)
+    use_grandpipe = (
+        (not key.small_t_fused)
+        and (world > 1)
+        and (not key.fuse_w0_on_p1)
+        and (gemm1_lds_bytes > (cl.MAX_LDS_BYTES // 2))
+        and (band_pipelined_ag or (not comb_cfg.compress_ag_int4))
+    )
+    use_small_t_grandpipe = (
+        key.small_t_fused_lds_h
+        and (world > 1)
+        and (not comb_cfg.compress_ag_int4)
     )
 
     bundle = {
@@ -4204,89 +7072,114 @@ def get_compiled_pipeline(key: PipelineKey) -> dict:
         "build_tile_meta": _compile_build_tile_meta_kernel(
             e_loc, block_m_sort, bm_gemm1, gemm2_bm
         ),
-        "ksum_win": _compile_ksum_win_wrapper(
+        "pipelined_owner_reduce": pipelined_owner_reduce,
+        "band_pipelined_ag": band_pipelined_ag,
+    }
+
+    if key.ep_size > 1:
+        bundle["compact_ep_route"] = _compile_compact_ep_route_kernels(key.topk)
+
+    if use_small_t_grandpipe:
+        bundle["small_t_grandpipe"] = _compile_small_t_grandpipe_wrapper(
+            gemm1_cfg,
+            gemm2_cfg,
+            comb_cfg,
+            key.disp_slot0_off,
+            key.disp_slot_bytes,
+            key.comb_slot0_off,
+            key.comb_slot_bytes,
+            key.ag_slot0_off,
+            key.ag_slot_bytes,
+            dense_mode=key.dense_mode,
+            g_exp=key.g_exp,
+        )
+    elif use_grandpipe:
+        bundle["grandpipe"] = _compile_grandpipe_persistent_wrapper(
+            gemm1_cfg,
+            gemm2_cfg,
+            comb_cfg,
+            key.disp_slot0_off,
+            key.disp_slot_bytes,
+            key.comb_slot0_off,
+            key.comb_slot_bytes,
+            key.ag_slot0_off,
+            key.ag_slot_bytes,
+            k_gemm2=k_g2,
+            dense_mode=key.dense_mode,
+            g_exp=key.g_exp,
+            pipelined_owner_reduce=pipelined_owner_reduce,
+            band_pipelined_ag=band_pipelined_ag,
+        )
+    else:
+        bundle["ksum_win"] = _compile_ksum_win_wrapper(
             comb_cfg, key.comb_slot0_off, key.comb_slot_bytes
-        ),
-        "combine_epi": _compile_combine_epi_wrapper(
+        )
+        bundle["combine_epi"] = _compile_combine_epi_wrapper(
             comb_cfg,
             key.comb_slot0_off,
             key.comb_slot_bytes,
             key.ag_slot0_off,
             key.ag_slot_bytes,
             pipelined_owner_reduce=pipelined_owner_reduce,
-        ),
-        "pipelined_owner_reduce": pipelined_owner_reduce,
-    }
-
-    if key.ep_size > 1:
-        bundle["compact_ep_route"] = _compile_compact_ep_route_kernels(key.topk)
-
-    if key.small_t_fused_lds_h:
-        bundle["fused_g1_g2"] = _compile_fused_g1_g2_lds_h_wrapper(
-            gemm1_cfg,
-            gemm2_cfg,
-            use_disp_inbox=use_disp_inbox,
-            disp_slot0_off=key.disp_slot0_off,
-            disp_slot_bytes=key.disp_slot_bytes,
         )
-    else:
-        if key.fuse_w0_on_p1:
-            g2_w0_cfg = g2.Gemm2Config(
-                model_dim=key.model_dim,
-                inter_dim_loc=key.inter_dim_loc,
-                num_experts_loc=e_loc,
-                topk=key.topk,
-                bd_win=win_widths[0],
-                h_dtype=key.h_dtype,
-                w2_dtype=key.w2_dtype,
-                p_dtype=key.p_dtype,
-                mode="long_k_pingpong",
-                bm_total=bm_gemm1,
-                compact_partials=(key.ep_size > 1),
-                p_streaming_nt=gemm2_cfg.p_streaming_nt,
-            )
-            bundle["gemm1_plus_w0"] = _compile_fused_g1_g2_lds_h_wrapper(
+        if key.small_t_fused_lds_h:
+            bundle["fused_g1_g2"] = _compile_fused_g1_g2_lds_h_wrapper(
                 gemm1_cfg,
-                g2_w0_cfg,
-                use_disp_inbox=use_disp_inbox,
-                disp_slot0_off=key.disp_slot0_off,
-                disp_slot_bytes=key.disp_slot_bytes,
-                also_write_global_h=True,
-            )
-        else:
-            bundle["gemm1"] = _compile_gemm1_wrapper(
-                gemm1_cfg,
-                use_disp_inbox=use_disp_inbox,
-                disp_slot0_off=key.disp_slot0_off,
-                disp_slot_bytes=key.disp_slot_bytes,
-            )
-        if (not key.small_t_fused) and world > 1:
-            if key.ep_size >= 4:
-                k_g2 = 26
-            elif key.ep_size == 2:
-                k_g2 = 24
-            elif key.topk >= 12:
-                k_g2 = 20
-            else:
-                k_g2 = 22
-            bundle["persistent_p2"] = _compile_persistent_phase2_wrapper(
                 gemm2_cfg,
-                comb_cfg,
-                key.comb_slot0_off,
-                key.comb_slot_bytes,
-                key.ag_slot0_off,
-                key.ag_slot_bytes,
-                k_gemm2=k_g2,
-                fuse_w0_on_p1=key.fuse_w0_on_p1,
-                pipelined_owner_reduce=pipelined_owner_reduce,
+                use_disp_inbox=use_disp_inbox,
+                disp_slot0_off=key.disp_slot0_off,
+                disp_slot_bytes=key.disp_slot_bytes,
             )
         else:
-            bundle["gemm2_win"] = _compile_gemm2_win_wrapper(gemm2_cfg)
+            if key.fuse_w0_on_p1:
+                g2_w0_cfg = g2.Gemm2Config(
+                    model_dim=key.model_dim,
+                    inter_dim_loc=key.inter_dim_loc,
+                    num_experts_loc=e_loc,
+                    topk=key.topk,
+                    bd_win=win_widths[0],
+                    h_dtype=key.h_dtype,
+                    w2_dtype=key.w2_dtype,
+                    p_dtype=key.p_dtype,
+                    mode="long_k_pingpong",
+                    bm_total=bm_gemm1,
+                    compact_partials=(key.ep_size > 1),
+                    p_streaming_nt=gemm2_cfg.p_streaming_nt,
+                )
+                bundle["gemm1_plus_w0"] = _compile_fused_g1_g2_lds_h_wrapper(
+                    gemm1_cfg,
+                    g2_w0_cfg,
+                    use_disp_inbox=use_disp_inbox,
+                    disp_slot0_off=key.disp_slot0_off,
+                    disp_slot_bytes=key.disp_slot_bytes,
+                    also_write_global_h=True,
+                )
+            else:
+                bundle["gemm1"] = _compile_gemm1_wrapper(
+                    gemm1_cfg,
+                    use_disp_inbox=use_disp_inbox,
+                    disp_slot0_off=key.disp_slot0_off,
+                    disp_slot_bytes=key.disp_slot_bytes,
+                )
+            if (not key.small_t_fused) and world > 1:
+                bundle["persistent_p2"] = _compile_persistent_phase2_wrapper(
+                    gemm2_cfg,
+                    comb_cfg,
+                    key.comb_slot0_off,
+                    key.comb_slot_bytes,
+                    key.ag_slot0_off,
+                    key.ag_slot_bytes,
+                    k_gemm2=k_g2,
+                    fuse_w0_on_p1=key.fuse_w0_on_p1,
+                    pipelined_owner_reduce=pipelined_owner_reduce,
+                )
+            else:
+                bundle["gemm2_win"] = _compile_gemm2_win_wrapper(gemm2_cfg)
 
-    if world > 1 and (not key.output_sp) and key.compress_ag_int4:
-        bundle["output_ag"] = _compile_output_ag_wrapper(
-            comb_cfg, key.ag_slot0_off, key.ag_slot_bytes
-        )
+        if world > 1 and (not key.output_sp) and key.compress_ag_int4:
+            bundle["output_ag"] = _compile_output_ag_wrapper(
+                comb_cfg, key.ag_slot0_off, key.ag_slot_bytes
+            )
 
     if world > 1 and key.input_sp:
         if key.output_sp:
@@ -5168,7 +8061,7 @@ def run_grand_moe_pipeline(
         tok_part_off_va = 0
         route_dst_row_va = 0
 
-    if world > 1 and input_sp:
+    if world > 1 and input_sp and ("grandpipe" not in bundle) and ("small_t_grandpipe" not in bundle):
         bundle["disp_unpack_xq_xs"](
             ctx.ipc_me_va,
             0 if dense_mode else ctx.disp_peer_counts.data_ptr(),
@@ -5221,9 +8114,93 @@ def run_grand_moe_pipeline(
                     stream=r_stream,
                 )
 
-    # 5 & 6. Compute + ksum + 1-hop Combine transport
+    # 5 & 6 & 7. Single-launch GrandPipe / Small-T GrandPipe or multi-kernel fallback
     bd_win = bundle["bd_win"]
     n_win = bundle["n_win"]
+    if "small_t_grandpipe" in bundle:
+        bundle["small_t_grandpipe"](
+            ctx.ctx_ptrs_tab.data_ptr(),
+            xq_gemm1.data_ptr(),
+            xs_gemm1.data_ptr(),
+            w1.data_ptr(),
+            w1_scale.data_ptr(),
+            w2.data_ptr(),
+            w2_scale.data_ptr(),
+            sorted_eids_g1.data_ptr(),
+            ctx.disp_send_idx.data_ptr(),
+            ctx.disp_send_cnts.data_ptr(),
+            ctx.ctrl.data_ptr(),
+            ctx.ipc_me_va,
+            ctx.epoch_buf.data_ptr(),
+            out.data_ptr(),
+            out_scale.data_ptr() if out_scale is not None else 0,
+            residual.data_ptr() if residual is not None else 0,
+            residual_out.data_ptr() if residual_out is not None else 0,
+            norm_weight.data_ptr() if norm_weight is not None else 0,
+            t_in_gemm1,
+            t_global,
+            l_rows,
+            valid_owner_rows,
+            valid_rows_per_rank if dense_mode else l_rows,
+            m_partial_rows,
+            max_tiles_g1,
+            xq_local.shape[1],
+            xs_local.shape[1],
+            rank,
+            1 if ctx.ep_size > 1 else 0,
+            1 if p_dtype == "fp8" else 0,
+            float(situ_beta1),
+            float(situ_beta2),
+            float(clamp_limit),
+            float(eps),
+            stream=cur_stream,
+        )
+        return
+    if "grandpipe" in bundle:
+        bundle["grandpipe"](
+            ctx.ctx_ptrs_tab.data_ptr(),
+            xq_gemm1.data_ptr(),
+            xs_gemm1.data_ptr(),
+            w1.data_ptr(),
+            w1_scale.data_ptr(),
+            w2.data_ptr(),
+            w2_scale.data_ptr(),
+            sorted_eids_g1.data_ptr(),
+            ctx.mgroup_tab.data_ptr(),
+            ctx.total_m_tiles_buf.data_ptr(),
+            exp_tile_offs_g2.data_ptr(),
+            active_exps_g2.data_ptr(),
+            num_active_exps_g2.data_ptr(),
+            ctx.disp_send_idx.data_ptr(),
+            ctx.disp_send_cnts.data_ptr(),
+            ctx.ctrl.data_ptr(),
+            ctx.ipc_me_va,
+            ctx.epoch_buf.data_ptr(),
+            out.data_ptr(),
+            out_scale.data_ptr() if out_scale is not None else 0,
+            residual.data_ptr() if residual is not None else 0,
+            residual_out.data_ptr() if residual_out is not None else 0,
+            norm_weight.data_ptr() if norm_weight is not None else 0,
+            t_in_gemm1,
+            t_global,
+            l_rows,
+            valid_owner_rows,
+            valid_rows_per_rank if dense_mode else l_rows,
+            m_partial_rows,
+            max_tiles_g1,
+            xq_local.shape[1],
+            xs_local.shape[1],
+            rank,
+            1 if ctx.ep_size > 1 else 0,
+            1 if p_dtype == "fp8" else 0,
+            float(situ_beta1),
+            float(situ_beta2),
+            float(clamp_limit),
+            float(eps),
+            stream=cur_stream,
+        )
+        return
+
     if small_t_fused_lds_h:
         p_win_va = ctx.p_buf[0].data_ptr()
         s8_win_va = ctx.s8_buf[0].data_ptr() if p_dtype == "fp8" else 0
