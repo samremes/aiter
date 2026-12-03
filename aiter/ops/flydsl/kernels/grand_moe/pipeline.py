@@ -1527,6 +1527,7 @@ def _compile_gemm2_win_wrapper(cfg: g2.Gemm2Config):
             g2_mgroup_tab_va=g2_mgroup_tab_va,
             total_g2_tiles_va=total_g2_tiles_va,
             bd_win_i32=bd_win_i32,
+            h_aux=isa.AUX_NONE,
         )
 
     @flyc.jit
@@ -1857,6 +1858,7 @@ def _compile_persistent_phase2_wrapper(
                 total_g2_tiles_va=_cptr(20),
                 win_widths=win_widths,
                 start_win=1 if fuse_w0_on_p1 else 0,
+                h_aux=isa.AUX_NONE,
             )
             # Final-window producer drain: all 256 WGs participate in ksum+SDMA on w = n_win - 1
             w_fin = fx.Int32(comb_cfg.n_win - 1)
@@ -5159,6 +5161,7 @@ def _compile_grandpipe_persistent_wrapper(
                         total_g2_tiles_va=_cptr(20),
                         win_widths=win_widths,
                         start_win=0,
+                        h_aux=isa.AUX_SC1,
                     )
                     if fx.const_expr(not (band_pipelined_ag or prenorm_win_int4_ag)):
                         w_fin = fx.Int32(comb_cfg.n_win - 1)
@@ -8614,11 +8617,16 @@ def run_grand_moe_pipeline(
         and (not bundle.get("pipelined_owner_reduce", False))
         and (comb_cfg_epi.world * 3 <= 63)
     )
-    p2_grid_x = (
-        max(1, min(valid_owner_rows, cl.NUM_CUS * 2))
-        if (use_coop8_p2 and valid_owner_rows > 0)
-        else cl.NUM_CUS
+    fuse_ag_epi = (
+        (world > 1)
+        and (not comb_cfg_epi.output_sp)
+        and (not comb_cfg_epi.compress_ag_int4)
     )
+    if use_coop8_p2 and valid_owner_rows > 0:
+        min_p2_wgs = cl.NUM_CUS if fuse_ag_epi else 32
+        p2_grid_x = max(min_p2_wgs, min(valid_owner_rows, cl.NUM_CUS * 2))
+    else:
+        p2_grid_x = cl.NUM_CUS
     bundle["combine_epi"](
         ctx.ipc_me_va,
         ctx.peer_ipc_tab.data_ptr(),

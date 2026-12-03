@@ -231,6 +231,32 @@ def v_max3_abs_f32(a: fx.Float32, b: fx.Float32, c: fx.Float32) -> fx.Float32:
     )
 
 
+def v_med3_i32_0_hi(x: fx.Int32, hi: fx.Int32) -> fx.Int32:
+    """Clamp signed i32 to [0, hi] in 1 VOP3 instruction (hi in SGPR)."""
+    return fx.Int32(
+        _llvm.inline_asm(
+            T.i32,
+            [fx.Int32(x).ir_value(), fx.Int32(hi).ir_value()],
+            "v_med3_i32 $0, $1, 0, $2",
+            "=v,v,s",
+            has_side_effects=False,
+        )
+    )
+
+
+def v_med3_f32_0_hi(x: fx.Float32, hi: fx.Float32) -> fx.Float32:
+    """Clamp f32 to [0.0, hi] in 1 VOP3 instruction (hi in SGPR)."""
+    return fx.Float32(
+        _llvm.inline_asm(
+            T.f32,
+            [fx.Float32(x).ir_value(), fx.Float32(hi).ir_value()],
+            "v_med3_f32 $0, $1, 0, $2",
+            "=v,v,s",
+            has_side_effects=False,
+        )
+    )
+
+
 def dpp_amax_2(val_f32: fx.Float32, *, nonneg: bool = False) -> fx.Float32:
     """1-instruction 2-lane pair absmax butterfly using DPP only."""
     v = fx.Float32(val_f32) if nonneg else fx.Float32(fmath.absf(fx.Float32(val_f32)))
@@ -290,7 +316,7 @@ def _e8m0_from_amax_inv(
     inv_f32 = fx.Int32(inv_max_norm_bits).bitcast(fx.Float32)
     wi = v_mul_f32_scalar(fx.Float32(amax_f32), inv_f32).bitcast(fx.Int32)
     bexp = (wi + fx.Int32(0x7FFFFF)).shrui(fx.Int32(23))
-    e8m0 = fx.Int32(fx.min(fx.Uint32(bexp), fx.Uint32(254)))
+    e8m0 = (fx.Uint32(bexp) < 254).select(bexp, fx.Int32(254))
     scale_f32 = (e8m0 << fx.Int32(23)).bitcast(fx.Float32)
     return e8m0, scale_f32
 
