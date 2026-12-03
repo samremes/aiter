@@ -2512,7 +2512,7 @@ def emit_gemm1_8w_body(
                             + (col_g >> fx.Int32(1))
                             + q_lane * fx.Int32(4)
                         )
-                        isa.buf_store_i32(pk, hq_rsrc, h_off, 0, aux=isa.AUX_NT)
+                        isa.buf_store_i32(pk, hq_rsrc, h_off, 0, aux=isa.AUX_SC1_NT)
                     if q_lane == fx.Int32(0):
                         _lds_st_i8(
                             lds_base_i32,
@@ -2588,7 +2588,7 @@ def emit_gemm1_8w_body(
                                 + col_g
                                 + c_in_16 * fx.Int32(4)
                             )
-                            isa.buf_store_i32(pk, hq_rsrc, h_off, 0, aux=isa.AUX_NT)
+                            isa.buf_store_i32(pk, hq_rsrc, h_off, 0, aux=isa.AUX_SC1_NT)
                     t_idx = t_idx + fx.Int32(32)
 
             isa.s_barrier()
@@ -2663,7 +2663,7 @@ def emit_gemm1_8w_body(
                                 hss_rsrc,
                                 dw_off * fx.Int32(4),
                                 0,
-                                aux=isa.AUX_NONE,
+                                aux=isa.AUX_SC1,
                             )
                         dw_i = dw_i + fx.Int32(cl.BLOCK_THREADS)
                 else:
@@ -2722,7 +2722,7 @@ def emit_gemm1_8w_body(
                                 hss_rsrc,
                                 dw_off * fx.Int32(4) + k_half * fx.Int32(2),
                                 0,
-                                aux=isa.AUX_NONE,
+                                aux=isa.AUX_SC1,
                             )
                         h_i = h_i + fx.Int32(cl.BLOCK_THREADS)
             else:
@@ -2765,7 +2765,7 @@ def emit_gemm1_8w_body(
                                 + d_loc * fx.Int32(4)
                             )
                             isa.buf_store_i32(
-                                pk_sc, hss_rsrc, off_b, 0, aux=isa.AUX_NONE
+                                pk_sc, hss_rsrc, off_b, 0, aux=isa.AUX_SC1
                             )
                         dw_i = dw_i + fx.Int32(cl.BLOCK_THREADS)
                 else:
@@ -2790,7 +2790,7 @@ def emit_gemm1_8w_body(
                                 + n_slice * fx.Int32(N_GRP32)
                                 + d_loc * fx.Int32(2)
                             )
-                            _buf_store_i16(pk16, hss_rsrc, off_b, 0, aux=isa.AUX_NONE)
+                            _buf_store_i16(pk16, hss_rsrc, off_b, 0, aux=isa.AUX_SC1)
                         h_i = h_i + fx.Int32(cl.BLOCK_THREADS)
 
             if const_expr(CLAIM_NEEDS_POST_BARRIER):

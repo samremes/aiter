@@ -3237,7 +3237,8 @@ def _compile_combine_epi_wrapper(
                                     cond_va = ipc_me_va + fx.Int64(
                                         cl.IPC_COND_FLAGS_BASE
                                         + (
-                                            (slot * fx.Int32(8) + p_i32) * fx.Int32(32)
+                                            (slot * fx.Int32(8) + p_i32)
+                                            * fx.Int32(cl.MAX_IPC_SUB_IDX)
                                             + fx.Int32(31)
                                         )
                                         * fx.Int32(4)
@@ -3754,7 +3755,8 @@ def _compile_output_ag_wrapper(
                         cond_va = ipc_me_va + fx.Int64(
                             cl.IPC_COND_FLAGS_BASE
                             + (
-                                (slot * fx.Int32(8) + p_i32) * fx.Int32(32)
+                                (slot * fx.Int32(8) + p_i32)
+                                * fx.Int32(cl.MAX_IPC_SUB_IDX)
                                 + fx.Int32(31)
                             )
                             * fx.Int32(4)
@@ -4870,6 +4872,7 @@ def _compile_grandpipe_persistent_wrapper(
     g_exp: int,
     pipelined_owner_reduce: bool,
     band_pipelined_ag: bool,
+    prenorm_win_int4_ag: bool = False,
 ):
     """Single-launch persistent GrandPipe (Phase 0 unpack -> Phase 1 G1 -> Phase 2 P2 -> Phase 3 Epi+AG)."""
     g1_lds = g1.compute_gemm1_lds_bytes(gemm1_cfg)
@@ -4887,6 +4890,7 @@ def _compile_grandpipe_persistent_wrapper(
         and (not comb_cfg.output_sp)
         and (not comb_cfg.compress_ag_int4)
         and (not band_pipelined_ag)
+        and (not prenorm_win_int4_ag)
     )
     direct_raw_bf16_pipe = (
         pipelined_owner_reduce
@@ -4908,7 +4912,7 @@ def _compile_grandpipe_persistent_wrapper(
         f"_E{gemm1_cfg.num_experts_loc}_W{comb_cfg.world}_{gemm1_cfg.a_dtype}{gemm1_cfg.w1_dtype}"
         f"_{gemm1_cfg.h_dtype}{gemm2_cfg.w2_dtype}_{gemm2_cfg.p_dtype}_{comb_cfg.wire_format}"
         f"_k{k_gemm2}_dm{int(dense_mode)}_g{g_exp}_por{int(pipelined_owner_reduce)}"
-        f"_bpag{int(band_pipelined_ag)}_{comb_cfg.epi_mode}_{comb_cfg.out_dtype}"
+        f"_bpag{int(band_pipelined_ag)}_pw4{int(prenorm_win_int4_ag)}_{comb_cfg.epi_mode}_{comb_cfg.out_dtype}"
         f"_isp{int(comb_cfg.input_sp)}_osp{int(comb_cfg.output_sp)}_c4{int(comb_cfg.compress_ag_int4)}"
     )
 
@@ -5102,7 +5106,7 @@ def _compile_grandpipe_persistent_wrapper(
                     cfg=gemm1_cfg,
                 )
                 _grid_barrier_256(
-                    ctrl_slot_va, tid, word_offset=cl.CTRL_G1_DONE, flush_l2=True
+                    ctrl_slot_va, tid, word_offset=cl.CTRL_G1_DONE, flush_l2=False
                 )
 
         rocdl.sched_barrier(0)
@@ -5156,7 +5160,7 @@ def _compile_grandpipe_persistent_wrapper(
                         win_widths=win_widths,
                         start_win=0,
                     )
-                    if fx.const_expr(not band_pipelined_ag):
+                    if fx.const_expr(not (band_pipelined_ag or prenorm_win_int4_ag)):
                         w_fin = fx.Int32(comb_cfg.n_win - 1)
                         need_rdy_fin = fx.Int32(
                             cl.NUM_CUS if comb_cfg.n_win == 1 else n_prod
@@ -5235,7 +5239,9 @@ def _compile_grandpipe_persistent_wrapper(
                         active_wgs_per_xcd=fx.Int32(cl.CUS_PER_XCD),
                     )
                     n_ksum_wins = (
-                        comb_cfg.n_win - 1 if band_pipelined_ag else comb_cfg.n_win
+                        comb_cfg.n_win - 1
+                        if (band_pipelined_ag or prenorm_win_int4_ag)
+                        else comb_cfg.n_win
                     )
                     w = fx.Int32(0)
                     while w < fx.Int32(n_ksum_wins):
@@ -5258,7 +5264,7 @@ def _compile_grandpipe_persistent_wrapper(
                         ) * fx.Int64(l_rows_u) * fx.Int64(comb_cfg.rect_x)
                         is_fin = (
                             (w == fx.Int32(comb_cfg.n_win - 1))
-                            if not band_pipelined_ag
+                            if not (band_pipelined_ag or prenorm_win_int4_ag)
                             else (fx.Int32(0) != fx.Int32(0))
                         )
                         cons_wg = (slot_in_xcd - fx.Int32(k_gemm2)) * fx.Int32(
@@ -5309,6 +5315,74 @@ def _compile_grandpipe_persistent_wrapper(
                                 )
                                 isa.agent_atomic_add_i32(cred_va, fx.Int32(1))
 
+                        if fx.const_expr(prenorm_win_int4_ag):
+                            if w < fx.Int32(comb_cfg.n_win - 1):
+                                wave_in_wg = tid // fx.Int32(64)
+                                lane = tid % fx.Int32(64)
+                                if wave_in_wg == fx.Int32(0):
+                                    if lane == fx.Int32(0):
+                                        enc_done_wait_va = ctrl_slot_va + fx.Int64(
+                                            (cl.CTRL_ENC_DONE_BASE + w) * 4
+                                        )
+                                        while isa.agent_ld_u32(
+                                            enc_done_wait_va
+                                        ) < fx.Int32(n_cons):
+                                            rocdl.s_sleep(1)
+                                    sdma.wait_ipc_flags_sys(
+                                        ipc_me_va,
+                                        cl.PH_COMB_1HOP,
+                                        w,
+                                        rank_i32,
+                                        epoch_i32,
+                                        comb_cfg.world,
+                                        lane,
+                                        err_va,
+                                    )
+                                isa.s_barrier()
+                                col_off_prev, bd_prev = _win_col_off_and_bd(w)
+                                comb_inbox_slot_va = (
+                                    ipc_me_va
+                                    + fx.Int64(comb_slot0_off)
+                                    + fx.Int64(slot) * fx.Int64(comb_slot_bytes)
+                                )
+                                ag_inbox_slot_va = (
+                                    ipc_me_va
+                                    + fx.Int64(ag_slot0_off)
+                                    + fx.Int64(slot) * fx.Int64(ag_slot_bytes)
+                                )
+                                l_rows_u_ag = (l_rows_i32 + fx.Int32(3)) // fx.Int32(4)
+                                n_chunks_all = comb_cfg.model_dim // 512
+                                ag_self_va = ag_inbox_slot_va + fx.Int64(
+                                    rank_i32
+                                ) * fx.Int64(l_rows_u_ag) * fx.Int64(
+                                    n_chunks_all
+                                ) * fx.Int64(
+                                    cl.INT4_BLOCK_BYTES
+                                )
+                                cons_wave_id = (
+                                    cons_wg * fx.Int32(cl.WAVES_PER_WG) + wave_in_wg
+                                )
+                                ce.emit_prenorm_win_int4_ag_reduce_win_8w(
+                                    lds_base,
+                                    comb_inbox_slot_va,
+                                    ag_self_va,
+                                    ctrl_slot_va,
+                                    peer_ipc_tab_va,
+                                    handles_va,
+                                    w,
+                                    col_off_prev,
+                                    bd_prev,
+                                    l_rows_i32,
+                                    valid_owner_rows_i32,
+                                    rank_i32,
+                                    epoch_i32,
+                                    cons_wave_id,
+                                    n_cons * cl.WAVES_PER_WG,
+                                    cfg=comb_cfg,
+                                    ag_slot0_off=ag_slot0_off,
+                                    ag_slot_bytes=ag_slot_bytes,
+                                )
+
                         if fx.const_expr(pipelined_owner_reduce):
                             w_red = w if band_pipelined_ag else (w - fx.Int32(1))
                             do_red = (
@@ -5320,6 +5394,15 @@ def _compile_grandpipe_persistent_wrapper(
                                 wave_in_wg = tid // fx.Int32(64)
                                 lane = tid % fx.Int32(64)
                                 if wave_in_wg == fx.Int32(0):
+                                    if fx.const_expr(band_pipelined_ag):
+                                        if lane == fx.Int32(0):
+                                            enc_done_wait_va = ctrl_slot_va + fx.Int64(
+                                                (cl.CTRL_ENC_DONE_BASE + w_red) * 4
+                                            )
+                                            while isa.agent_ld_u32(
+                                                enc_done_wait_va
+                                            ) < fx.Int32(n_cons):
+                                                rocdl.s_sleep(1)
                                     sdma.wait_ipc_flags_sys(
                                         ipc_me_va,
                                         cl.PH_COMB_1HOP,
@@ -5567,6 +5650,133 @@ def _compile_grandpipe_persistent_wrapper(
                         comb_slot_bytes=comb_slot_bytes,
                         ag_slot0_off=ag_slot0_off,
                         ag_slot_bytes=ag_slot_bytes,
+                    )
+                elif fx.const_expr(prenorm_win_int4_ag):
+                    w_fin = fx.Int32(comb_cfg.n_win - 1)
+                    is_even_fin = (w_fin & fx.Int32(1)) == fx.Int32(0)
+                    p_win_fin_va = is_even_fin.select(p_out_0_va, p_out_1_va)
+                    s8_win_fin_va = is_even_fin.select(s8_out_0_va, s8_out_1_va)
+                    col_off_fin, bd_fin = _win_col_off_and_bd(w_fin)
+                    l_rows_u = l_rows_i32 // fx.Int32(comb_cfg.wire_unit_rows)
+                    send_buf_fin_va = send_buf_va + fx.Int64(w_fin) * fx.Int64(
+                        comb_cfg.world
+                    ) * fx.Int64(l_rows_u) * fx.Int64(comb_cfg.rect_x)
+                    ce.emit_ksum_and_send_win_8w(
+                        lds_base,
+                        p_win_fin_va,
+                        s8_win_fin_va,
+                        tok_part_off_va,
+                        disp_recv_order_va,
+                        disp_peer_counts_va,
+                        send_buf_fin_va,
+                        ipc_me_va,
+                        peer_ipc_tab_va,
+                        handles_va,
+                        ctrl_va,
+                        err_va,
+                        w_fin,
+                        col_off_fin,
+                        t_global_i32,
+                        l_rows_i32,
+                        rank_i32,
+                        epoch_i32,
+                        cfg=comb_cfg,
+                        comb_slot0_off=comb_slot0_off,
+                        comb_slot_bytes=comb_slot_bytes,
+                        valid_rows_per_rank_i32=valid_rows_per_rank_i32,
+                        relay_bounce_tab_va=relay_bounce_tab_va,
+                        relay_poll_tab_va=relay_poll_tab_va,
+                        bd_win_i32=bd_fin,
+                        active_wg_id_i32=wg_x,
+                        active_num_wgs_i32=fx.Int32(cl.NUM_CUS),
+                    )
+                    isa.wait_vmcnt_barrier(0)
+                    wave_in_wg = tid // fx.Int32(64)
+                    lane = tid % fx.Int32(64)
+                    if wave_in_wg == fx.Int32(0):
+                        sdma.wait_ipc_flags_sys(
+                            ipc_me_va,
+                            cl.PH_COMB_1HOP,
+                            w_fin,
+                            rank_i32,
+                            epoch_i32,
+                            comb_cfg.world,
+                            lane,
+                            err_va,
+                        )
+                    _grid_barrier_256(
+                        ctrl_slot_va,
+                        tid,
+                        word_offset=cl.CTRL_AG_BAND_DONE_BASE + 4,
+                    )
+                    comb_inbox_slot_va = (
+                        ipc_me_va
+                        + fx.Int64(comb_slot0_off)
+                        + fx.Int64(slot) * fx.Int64(comb_slot_bytes)
+                    )
+                    ag_inbox_slot_va = (
+                        ipc_me_va
+                        + fx.Int64(ag_slot0_off)
+                        + fx.Int64(slot) * fx.Int64(ag_slot_bytes)
+                    )
+                    n_chunks_all = comb_cfg.model_dim // 512
+                    ag_self_va = ag_inbox_slot_va + fx.Int64(rank_i32) * fx.Int64(
+                        l_rows_u
+                    ) * fx.Int64(n_chunks_all) * fx.Int64(cl.INT4_BLOCK_BYTES)
+                    wg_wave_id = wg_x * fx.Int32(cl.WAVES_PER_WG) + wave_in_wg
+                    ce.emit_prenorm_win_int4_ag_reduce_win_8w(
+                        lds_base,
+                        comb_inbox_slot_va,
+                        ag_self_va,
+                        ctrl_slot_va,
+                        peer_ipc_tab_va,
+                        handles_va,
+                        w_fin,
+                        col_off_fin,
+                        bd_fin,
+                        l_rows_i32,
+                        valid_owner_rows_i32,
+                        rank_i32,
+                        epoch_i32,
+                        wg_wave_id,
+                        cl.NUM_CUS * cl.WAVES_PER_WG,
+                        cfg=comb_cfg,
+                        ag_slot0_off=ag_slot0_off,
+                        ag_slot_bytes=ag_slot_bytes,
+                    )
+                    isa.s_barrier()
+                    ce.emit_prenorm_win_int4_ag_coop8_epi_8w(
+                        lds_base,
+                        ag_inbox_slot_va,
+                        ctrl_slot_va,
+                        ipc_me_va,
+                        residual_va,
+                        residual_out_va,
+                        norm_weight_va,
+                        out_va,
+                        err_va,
+                        t_global_i32,
+                        l_rows_i32,
+                        valid_rows_per_rank_i32,
+                        rank_i32,
+                        epoch_i32,
+                        eps_f32,
+                        cfg=comb_cfg,
+                        num_wgs=cl.NUM_CUS,
+                    )
+                    _emit_clear_next_ctrl_and_inc_epoch(
+                        ctrl_va,
+                        ctrl_slot_va,
+                        epoch_va,
+                        epoch_i32,
+                        peer_ipc_tab_va,
+                        rank_i32,
+                        tid,
+                        wg_x,
+                        grid_x,
+                        world=comb_cfg.world,
+                        output_sp=comb_cfg.output_sp,
+                        done_word_offset=cl.CTRL_ALL_DONE,
                     )
                 else:
                     ce.emit_combine_and_epilogue_8w(
@@ -6382,7 +6592,7 @@ def _compile_small_t_grandpipe_wrapper(
                         isa.wait_vmcnt_barrier(0)
                     s_tile = _claim_tile()
                 _grid_barrier_256(
-                    ctrl_slot_va, tid, word_offset=cl.CTRL_G1_DONE, flush_l2=True
+                    ctrl_slot_va, tid, word_offset=cl.CTRL_G1_DONE, flush_l2=False
                 )
 
         rocdl.sched_barrier(0)
@@ -6989,8 +7199,10 @@ def get_compiled_pipeline(key: PipelineKey) -> dict:
         bm_total=gemm2_bm,
         compact_partials=(key.ep_size > 1),
         p_streaming_nt=(
-            (world > 1 and not key.small_t_fused)
+            (n_win >= 3)
+            or (world > 1 and not key.small_t_fused)
             or (key.ep_size <= 2 and not key.small_t_fused)
+            or (key.small_t_fused_lds_h and world > 1)
         ),
     )
 
@@ -7015,15 +7227,8 @@ def get_compiled_pipeline(key: PipelineKey) -> dict:
         windows=win_widths,
     )
 
-    band_pipelined_ag = (
-        (not key.small_t_fused)
-        and (world > 1)
-        and comb_cfg.dense_combine
-        and (not comb_cfg.output_sp)
-        and (key.epi_mode != "raw_bf16")
-        and (not (world == 2 and key.tp2_relays > 0))
-        and (n_win >= 2)
-    )
+    prenorm_win_int4_ag = False
+    band_pipelined_ag = False
     pipelined_owner_reduce = band_pipelined_ag or (
         (not key.small_t_fused)
         and (world > 1)
@@ -7049,15 +7254,13 @@ def get_compiled_pipeline(key: PipelineKey) -> dict:
     use_grandpipe = (
         (not key.small_t_fused)
         and (world > 1)
+        and (not comb_cfg.output_sp)
+        and (key.epi_mode == "raw_bf16")
         and (not key.fuse_w0_on_p1)
         and (gemm1_lds_bytes > (cl.MAX_LDS_BYTES // 2))
-        and (band_pipelined_ag or (not comb_cfg.compress_ag_int4))
-    )
-    use_small_t_grandpipe = (
-        key.small_t_fused_lds_h
-        and (world > 1)
         and (not comb_cfg.compress_ag_int4)
     )
+    use_small_t_grandpipe = False
 
     bundle = {
         "bd_win": bd_win,
@@ -7074,6 +7277,7 @@ def get_compiled_pipeline(key: PipelineKey) -> dict:
         ),
         "pipelined_owner_reduce": pipelined_owner_reduce,
         "band_pipelined_ag": band_pipelined_ag,
+        "prenorm_win_int4_ag": prenorm_win_int4_ag,
     }
 
     if key.ep_size > 1:
@@ -7109,6 +7313,7 @@ def get_compiled_pipeline(key: PipelineKey) -> dict:
             g_exp=key.g_exp,
             pipelined_owner_reduce=pipelined_owner_reduce,
             band_pipelined_ag=band_pipelined_ag,
+            prenorm_win_int4_ag=prenorm_win_int4_ag,
         )
     else:
         bundle["ksum_win"] = _compile_ksum_win_wrapper(

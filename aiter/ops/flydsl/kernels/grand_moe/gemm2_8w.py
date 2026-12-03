@@ -554,7 +554,7 @@ def _emit_mode_c1(
             g_voff = in_bounds.select(
                 (row0 + r_loc) * fx.Int32(I_h_bytes) + c_byte, fx.Int32(cl.DROP_OFF)
             )
-            isa.buf_dma_lds_16b(lds_dst_w, hq_rsrc, g_voff, 0, uniform_lds=True, aux=isa.AUX_NONE)
+            isa.buf_dma_lds_16b(lds_dst_w, hq_rsrc, g_voff, 0, uniform_lds=True, aux=isa.AUX_SC1)
 
     # Helper to load hss [2*sn8_d], rw [4], dst_row [1] into Vectors/Int32
     def _load_hss_rw_dst(t_idx: fx.Int32):
@@ -576,7 +576,7 @@ def _emit_mode_c1(
                     ) * fx.Int32(256)
                     hs_flat.append(
                         isa.buf_load_i32(
-                            hss_rsrc, lane * fx.Int32(4), soff, aux=isa.AUX_NONE
+                            hss_rsrc, lane * fx.Int32(4), soff, aux=isa.AUX_SC1
                         )
                     )
 
@@ -1356,7 +1356,7 @@ def _emit_mode_c2_or_c3(
                     r_abs * fx.Int32(I_h_bytes) + kb_idx * fx.Int32(bk_h_bytes) + c_loc,
                     fx.Int32(cl.DROP_OFF),
                 )
-                isa.buf_dma_lds_16b(lds_dst_w, hq_rsrc, g_voff, 0, uniform_lds=True, aux=isa.AUX_NONE)
+                isa.buf_dma_lds_16b(lds_dst_w, hq_rsrc, g_voff, 0, uniform_lds=True, aux=isa.AUX_SC1)
 
             for ch in range_constexpr(n_chunks):
                 wave_off = ch * 4096
@@ -1419,7 +1419,7 @@ def _emit_mode_c2_or_c3(
                 hss_voff = (r_hss < row_end).select(
                     lane * fx.Int32(4) + soff, fx.Int32(cl.DROP_OFF)
                 )
-                hs_list.append(isa.buf_load_i32(hss_rsrc, hss_voff, 0, aux=isa.AUX_NONE))
+                hs_list.append(isa.buf_load_i32(hss_rsrc, hss_voff, 0, aux=isa.AUX_SC1))
         return ws_list, hs_list
 
     def _resolve_dst_row_c2(s_pos: fx.Int32) -> fx.Int32:

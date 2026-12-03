@@ -322,9 +322,14 @@ def sdma_put_1d(
     cond_flag_va: fx.Int64 | None = None,
     signal: str = "atomic_pkt",
     mp: bool = True,
+    q_sub: int = 0,
 ) -> None:
     """Submit a 1D COPY_LINEAR (+ optional COND_EXE guard for 0-byte safety)."""
-    h_row_va = handles_va + fx.Int64(q_row) * fx.Int64(cl.H_ROW_BYTES)
+    eff_row = (fx.Int32(q_row) < fx.Int32(8)).select(
+        fx.Int32(q_row) * fx.Int32(cl.Q_PER_PEER) + fx.Int32(q_sub),
+        fx.Int32(q_row),
+    )
+    h_row_va = handles_va + fx.Int64(eff_row) * fx.Int64(cl.H_ROW_BYTES)
     base, slot_va, ok = sdma_reserve_slot(h_row_va, cl.SDMA_SLOT_BYTES, mp=mp)
     if ok != fx.Int32(0):
         ring_bytes = isa.agent_ld_u64(h_row_va + fx.Int64(cl.H_RING_BYTES * 8))
@@ -367,9 +372,14 @@ def sdma_signal_only(
     *,
     signal: str = "atomic_pkt",
     mp: bool = True,
+    q_sub: int = 0,
 ) -> None:
     """Submit a 0-copy [ATOMIC_SWAP64 + NOPs] signal packet on SDMA ring q_row."""
-    h_row_va = handles_va + fx.Int64(q_row) * fx.Int64(cl.H_ROW_BYTES)
+    eff_row = (fx.Int32(q_row) < fx.Int32(8)).select(
+        fx.Int32(q_row) * fx.Int32(cl.Q_PER_PEER) + fx.Int32(q_sub),
+        fx.Int32(q_row),
+    )
+    h_row_va = handles_va + fx.Int64(eff_row) * fx.Int64(cl.H_ROW_BYTES)
     base, slot_va, ok = sdma_reserve_slot(h_row_va, cl.SDMA_SLOT_BYTES, mp=mp)
     if ok != fx.Int32(0):
         ring_bytes = isa.agent_ld_u64(h_row_va + fx.Int64(cl.H_RING_BYTES * 8))
@@ -395,9 +405,14 @@ def sdma_put_2d_subwin(
     *,
     signal: str = "atomic_pkt",
     mp: bool = True,
+    q_sub: int = 0,
 ) -> None:
     """Submit a 20-DW SDMA_PKT_COPY_LARGE_SUB_WINDOW (sub_op=36) + signal."""
-    h_row_va = handles_va + fx.Int64(q_row) * fx.Int64(cl.H_ROW_BYTES)
+    eff_row = (fx.Int32(q_row) < fx.Int32(8)).select(
+        fx.Int32(q_row) * fx.Int32(cl.Q_PER_PEER) + fx.Int32(q_sub),
+        fx.Int32(q_row),
+    )
+    h_row_va = handles_va + fx.Int64(eff_row) * fx.Int64(cl.H_ROW_BYTES)
     base, slot_va, ok = sdma_reserve_slot(h_row_va, cl.SDMA_SLOT_BYTES, mp=mp)
     if ok != fx.Int32(0):
         ring_bytes = isa.agent_ld_u64(h_row_va + fx.Int64(cl.H_RING_BYTES * 8))
@@ -445,13 +460,18 @@ def sdma_put_batched_1d(
     epoch_u64: fx.Int64,
     *,
     mp: bool = True,
+    q_sub: int = 0,
 ) -> None:
     """Batch 1 <= N <= 7 COPY_LINEAR packets + 1 ATOMIC_SWAP64 into one 256B slot."""
     n = len(copies)
     if not (1 <= n <= 7):
         raise ValueError(f"sdma_put_batched_1d supports 1 <= N <= 7 copies, got {n}")
 
-    h_row_va = handles_va + fx.Int64(q_row) * fx.Int64(cl.H_ROW_BYTES)
+    eff_row = (fx.Int32(q_row) < fx.Int32(8)).select(
+        fx.Int32(q_row) * fx.Int32(cl.Q_PER_PEER) + fx.Int32(q_sub),
+        fx.Int32(q_row),
+    )
+    h_row_va = handles_va + fx.Int64(eff_row) * fx.Int64(cl.H_ROW_BYTES)
     base, slot_va, pad_base, pad_next, has_pad, ok = _sdma_reserve_slot_with_pad(
         h_row_va, cl.SDMA_BATCH_SLOT_BYTES, mp=mp
     )
@@ -794,7 +814,7 @@ class GrandSdmaQueues:
         src_kfd, src_gid = _kfd_node_for_hip_device(peer_hip_devices[rank])
         src_hnode = self._hsakmt_node(src_gid)
 
-        # Primary peer queues: rows 0 .. world - 1
+        # Primary peer queues: rows peer * Q_PER_PEER + q_sub
         for peer in range(world):
             if peer == rank:
                 continue
@@ -804,15 +824,16 @@ class GrandSdmaQueues:
                 raise RuntimeError(
                     f"No even SDMA engines for KFD {src_kfd} -> {dst_kfd}"
                 )
-            eng = engs[peer % len(engs)]
-            self._create_row(
-                row=peer,
-                hsakmt_node=src_hnode,
-                engine_id=eng,
-                peer=peer,
-                priority=priority,
-                poll_ready_va=poll_ready_va,
-            )
+            for q_sub in range(cl.Q_PER_PEER):
+                eng = engs[(peer + q_sub) % len(engs)]
+                self._create_row(
+                    row=peer * cl.Q_PER_PEER + q_sub,
+                    hsakmt_node=src_hnode,
+                    engine_id=eng,
+                    peer=peer,
+                    priority=priority,
+                    poll_ready_va=poll_ready_va,
+                )
 
         # TP2 source-to-relay outbound queues: rows 8 .. 8 + R - 1
         for r_idx in range(tp2_relays):
@@ -1009,5 +1030,6 @@ class GrandSdmaQueues:
             self._opened = False
 
     def __del__(self) -> None:
-        with contextlib.suppress(Exception):
-            self.close()
+        if contextlib is not None:
+            with contextlib.suppress(Exception):
+                self.close()
