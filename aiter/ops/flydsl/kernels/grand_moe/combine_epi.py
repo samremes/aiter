@@ -19,6 +19,9 @@ from . import ctrl_layout as cl
 from . import sdma_device as sdma
 
 _INT4_LDS_STRIDE_PER_WAVE = 1216  # 76 * 16 B >= 1168 B
+AG_MXFP8_BLOCK_BYTES = (
+    4 * cl.MXFP8_CHUNK_BYTES
+)  # 4 * 528 = 2112 B ([4 rows x 512 cols])
 _DEFAULT_I32_NEG1 = fx.Int32(-1)
 _DEFAULT_I32_256 = fx.Int32(256)
 _DEFAULT_I64_0 = fx.Int64(0)
@@ -46,6 +49,7 @@ class CombineEpiConfig:
     compress_ag_int4: bool = False
     p_streaming_nt: bool = False
     windows: tuple[int, ...] | None = None
+    ag_wire_format: str = "int4"
 
     def __post_init__(self) -> None:
         if self.model_dim <= 0 or self.model_dim % 512 != 0:
@@ -82,6 +86,8 @@ class CombineEpiConfig:
             raise ValueError(f"Unsupported p_dtype={self.p_dtype!r}")
         if self.wire_format not in ("int4", "mxfp8", "bf16"):
             raise ValueError(f"Unsupported wire_format={self.wire_format!r}")
+        if self.ag_wire_format not in ("int4", "mxfp8"):
+            raise ValueError(f"Unsupported ag_wire_format={self.ag_wire_format!r}")
         if self.epi_mode not in ("raw_bf16", "rmsnorm_only", "add_rmsnorm"):
             raise ValueError(f"Unsupported epi_mode={self.epi_mode!r}")
         if self.out_dtype not in ("bf16", "fp8", "fp4"):
@@ -130,21 +136,34 @@ class CombineEpiConfig:
         return self.model_dim // 2
 
 
+def can_use_coop8_p2(
+    cfg: CombineEpiConfig, *, pipelined_owner_reduce: bool = False
+) -> bool:
+    """Return True when Phase 3 can use 8-wave cooperative owner-row epilogue."""
+    return (
+        cfg.dense_combine
+        and (cfg.wire_format == "int4")
+        and (cfg.epi_mode in ("rmsnorm_only", "add_rmsnorm", "raw_bf16"))
+        and (cfg.out_dtype == "bf16")
+        and (not cfg.compress_ag_int4)
+        and (not pipelined_owner_reduce)
+        and (cfg.world * 3 <= 63)
+    )
+
+
 def combine_epi_lds_bytes(cfg: CombineEpiConfig) -> int:
     """Required LDS bytes per 8-wave workgroup for CombineEpiConfig."""
     ksum_lds = (
         cl.WAVES_PER_WG * _INT4_LDS_STRIDE_PER_WAVE if cfg.wire_format == "int4" else 0
     )
-    use_coop8_p2 = (
-        cfg.dense_combine
-        and (cfg.wire_format == "int4")
-        and (cfg.epi_mode == "rmsnorm_only")
-        and (cfg.out_dtype == "bf16")
-        and (not cfg.compress_ag_int4)
-        and (cfg.world * 3 <= 63)
-    )
+    use_coop8_p2 = can_use_coop8_p2(cfg)
     if use_coop8_p2:
-        epi_lds = (cfg.model_dim // 512) * 2048 + 16
+        if cfg.epi_mode == "raw_bf16":
+            epi_lds = 0
+        elif cfg.model_dim <= 8192:
+            epi_lds = 64
+        else:
+            epi_lds = (cfg.model_dim // 512) * 2048 + 64
     else:
         epi_lds = cfg.model_dim * 2 if cfg.epi_mode != "raw_bf16" else 0
     return max(16, ksum_lds, epi_lds)
@@ -210,9 +229,9 @@ def _dpp_amax_4lane(val_f32: fx.Float32) -> fx.Float32:
     poison = _llvm.PoisonOp(T.i32).res
     for ctrl in (0xB1, 0x4E):
         vi = v.bitcast(fx.Int32).ir_value()
-        peer = fx.Int32(rocdl.update_dpp(T.i32, poison, vi, ctrl, 0xF, 0xF, True)).bitcast(
-            fx.Float32
-        )
+        peer = fx.Int32(
+            rocdl.update_dpp(T.i32, poison, vi, ctrl, 0xF, 0xF, True)
+        ).bitcast(fx.Float32)
         v = v.maximumf(peer)
     return v
 
@@ -231,9 +250,9 @@ def _wave_sum_f32(val_f32: fx.Float32) -> fx.Float32:
     poison = _llvm.PoisonOp(T.i32).res
     for ctrl in (0xB1, 0x4E, 0x141, 0x140):
         vi = v.bitcast(fx.Int32).ir_value()
-        peer = fx.Int32(rocdl.update_dpp(T.i32, poison, vi, ctrl, 0xF, 0xF, True)).bitcast(
-            fx.Float32
-        )
+        peer = fx.Int32(
+            rocdl.update_dpp(T.i32, poison, vi, ctrl, 0xF, 0xF, True)
+        ).bitcast(fx.Float32)
         v = v + peer
     p16_0, p16_1 = isa.permlane16_swap_b32(v.bitcast(fx.Int32), v.bitcast(fx.Int32))
     v = p16_0.bitcast(fx.Float32) + p16_1.bitcast(fx.Float32)
@@ -520,6 +539,76 @@ def _encode_mxfp8_row_to_dst(
             dst_soff,
             aux=aux,
         )
+
+
+@flyc.jit
+def _encode_mxfp8_block4_to_dst(
+    acc0: tuple[fx.Float32, ...],
+    acc1: tuple[fx.Float32, ...],
+    lane: fx.Int32,
+    dst_rsrc,
+    dst_soff: fx.Int32,
+    *,
+    aux: int,
+) -> None:
+    """Encode 4x512 f32s (acc0=rows 0,1; acc1=rows 2,3; 16 elems/lane) into 2112 B MXFP8 block.
+
+    Layout: [0..2048) = 4 rows x 512 B fp8_e4m3; [2048..2112) = 4 rows x 16 B e8m0 scales.
+    """
+    lane_mod32 = lane & fx.Int32(31)
+    is_hi_pair = lane >= fx.Int32(32)
+    poison = _llvm.PoisonOp(T.i32).res
+
+    def _encode_pair(vals16: tuple[fx.Float32, ...], row_base_pair: int) -> None:
+        amax = fx.Float32(0.0)
+        for i in fx.range_constexpr(16):
+            amax = amax.maximumf(fmath.absf(vals16[i]))
+        # 2-lane butterfly (quad_perm 0xB1 swaps 2g <-> 2g+1 -> 32-element MXFP8 group)
+        peer_amax = fx.Int32(
+            rocdl.update_dpp(
+                T.i32, poison, amax.bitcast(fx.Int32).ir_value(), 0xB1, 0xF, 0xF, True
+            )
+        ).bitcast(fx.Float32)
+        g_amax = amax.maximumf(peer_amax)
+        e8m0, qscale = isa.e8m0_from_amax_fp8(g_amax)
+
+        w0 = isa.pack_fp8x4_f32(vals16[0:4], qscale)
+        w1 = isa.pack_fp8x4_f32(vals16[4:8], qscale)
+        w2 = isa.pack_fp8x4_f32(vals16[8:12], qscale)
+        w3 = isa.pack_fp8x4_f32(vals16[12:16], qscale)
+        r_in_blk = is_hi_pair.select(
+            fx.Int32(row_base_pair + 1), fx.Int32(row_base_pair)
+        )
+        isa.buf_store_v4i32(
+            fx.Vector.from_elements([w0, w1, w2, w3], fx.Int32),
+            dst_rsrc,
+            r_in_blk * fx.Int32(512) + lane_mod32 * fx.Int32(16),
+            dst_soff,
+            aux=aux,
+        )
+
+        # Gather 8 e8m0 scale bytes per 16-lane row (lanes 0,2,4,6 -> d_lo; 8,10,12,14 -> d_hi)
+        b0 = isa.dpp_row_share_b32(e8m0, 0) & fx.Int32(0xFF)
+        b1 = isa.dpp_row_share_b32(e8m0, 2) & fx.Int32(0xFF)
+        b2 = isa.dpp_row_share_b32(e8m0, 4) & fx.Int32(0xFF)
+        b3 = isa.dpp_row_share_b32(e8m0, 6) & fx.Int32(0xFF)
+        d_lo = b0 | (b1 << fx.Int32(8)) | (b2 << fx.Int32(16)) | (b3 << fx.Int32(24))
+        b4 = isa.dpp_row_share_b32(e8m0, 8) & fx.Int32(0xFF)
+        b5 = isa.dpp_row_share_b32(e8m0, 10) & fx.Int32(0xFF)
+        b6 = isa.dpp_row_share_b32(e8m0, 12) & fx.Int32(0xFF)
+        b7 = isa.dpp_row_share_b32(e8m0, 14) & fx.Int32(0xFF)
+        d_hi = b4 | (b5 << fx.Int32(8)) | (b6 << fx.Int32(16)) | (b7 << fx.Int32(24))
+        if (lane_mod32 & fx.Int32(15)) == fx.Int32(0):
+            sc_voff = (
+                fx.Int32(2048)
+                + r_in_blk * fx.Int32(16)
+                + (lane_mod32 >> fx.Int32(4)) * fx.Int32(8)
+            )
+            isa.buf_store_i32(d_lo, dst_rsrc, sc_voff, dst_soff, aux=aux)
+            isa.buf_store_i32(d_hi, dst_rsrc, sc_voff + fx.Int32(4), dst_soff, aux=aux)
+
+    _encode_pair(acc0, 0)
+    _encode_pair(acc1, 2)
 
 
 def _encode_bf16_row_to_dst(
@@ -948,6 +1037,7 @@ def _ksum_pair_16_elems(
     topk: int,
     p_dtype: str,
     p_streaming_nt: bool = False,
+    ep_size: int = 1,
 ) -> tuple[tuple[fx.Float32, ...], tuple[fx.Float32, ...]]:
     """Overlapped ksum for Pair 0 (t01) and Pair 1 (t23), prefetching Pair 1 across Pair 0's tail."""
     p_aux = isa.AUX_SC1_NT if p_streaming_nt else isa.AUX_NT
@@ -974,9 +1064,8 @@ def _ksum_pair_16_elems(
 
     acc0 = [fx.Float32(0.0)] * 16
     acc1 = [fx.Float32(0.0)] * 16
-    pipe = 8
+    pipe_p1 = min(8, topk)
     use_batched_s8 = p_dtype == "fp8"
-    n_nxt_loads = (pipe + 1) if use_batched_s8 else (pipe * 2)
     bd_i32 = fx.Int32(bd_win)
     sc_aux = isa.AUX_SC1 if p_aux == isa.AUX_SC1_NT else isa.AUX_NONE
     lane = fx.Int32(gpu.thread_id("x")) & fx.Int32(63)
@@ -990,7 +1079,7 @@ def _ksum_pair_16_elems(
     s8_bperm_base = ((lane & fx.Int32(32)) + (lane_mod32 >> fx.Int32(3))) << fx.Int32(2)
     s8_shift = ((lane_mod32 >> fx.Int32(1)) & fx.Int32(3)) << fx.Int32(3)
 
-    def _issue_p1_batch(row_base: fx.Int32):
+    def _issue_p1_batch(row_base: fx.Int32, b_sz: int):
         if fx.const_expr(use_batched_s8):
             p_v4s = [
                 isa.buf_load_v4i32(
@@ -999,10 +1088,17 @@ def _ksum_pair_16_elems(
                     0,
                     aux=p_aux,
                 )
-                for p in fx.range_constexpr(pipe)
+                for p in fx.range_constexpr(b_sz)
             ]
             s8_col_b = (col_in_512 >> fx.Int32(9)) << fx.Int32(4)
-            s8_voff = (row_base + s8_r_off) * s8_stride + s8_col_b + s8_dw_off
+            s8_voff = (
+                (s8_r_off < fx.Int32(b_sz)).select(
+                    (row_base + s8_r_off) * s8_stride + s8_col_b + s8_dw_off,
+                    fx.Int32(cl.DROP_OFF),
+                )
+                if fx.const_expr(b_sz < 8)
+                else ((row_base + s8_r_off) * s8_stride + s8_col_b + s8_dw_off)
+            )
             s8_b = isa.buf_load_i32(s8_rsrc, s8_voff, 0, aux=sc_aux)
             return p_v4s, s8_b
         slots_bf = [
@@ -1015,11 +1111,11 @@ def _ksum_pair_16_elems(
                 p_dtype=p_dtype,
                 aux=p_aux,
             )
-            for p in fx.range_constexpr(pipe)
+            for p in fx.range_constexpr(b_sz)
         ]
         return slots_bf, fx.Int32(0)
 
-    def _accum_p1_batch(acc_pk, p_slots, s8_in: fx.Int32):
+    def _accum_p1_batch(acc_pk, p_slots, s8_in: fx.Int32, b_sz: int):
         out_pk = [acc_pk[i] for i in fx.range_constexpr(8)]
         if fx.const_expr(use_batched_s8):
             sc_q = [
@@ -1032,9 +1128,9 @@ def _ksum_pair_16_elems(
                 )
                 for p in fx.range_constexpr(2)
             ]
-            for p in fx.range_constexpr(pipe):
+            for p in fx.range_constexpr(b_sz):
                 sc_dw_p = sc_q[p & 1]
-                if fx.const_expr(p + 2 < pipe):
+                if fx.const_expr(p + 2 < b_sz):
                     sc_q[p & 1] = fx.Int32(
                         rocdl.ds_bpermute(
                             T.i32,
@@ -1056,7 +1152,7 @@ def _ksum_pair_16_elems(
                     out_pk[2 * i] = out_pk[2 * i] + v_lo
                     out_pk[2 * i + 1] = out_pk[2 * i + 1] + v_hi
             return out_pk
-        for p in fx.range_constexpr(pipe):
+        for p in fx.range_constexpr(b_sz):
             vals_pk = _unpack_partial_16_loads_pk(
                 p_slots[p], col_in_512, p_dtype=p_dtype
             )
@@ -1064,30 +1160,31 @@ def _ksum_pair_16_elems(
                 out_pk[i] = out_pk[i] + vals_pk[i]
         return out_pk
 
-    if (k_cnt0 >= fx.Int32(pipe)) & (k_cnt1 >= fx.Int32(pipe)):
+    def _run_pair_batched(b_sz: int):
+        n_nxt_b = (b_sz + 1) if use_batched_s8 else (b_sz * 2)
         acc0_pk = [fx.full(2, 0.0, fx.Float32)] * 8
         acc1_pk = [fx.full(2, 0.0, fx.Float32)] * 8
-        p_cur, s8_cur = _issue_p1_batch(row_start0)
-        j0 = fx.Int32(pipe)
-        while (j0 + fx.Int32(pipe)) <= k_cnt0:
-            p_nxt, s8_nxt = _issue_p1_batch(row_start0 + j0)
+        p_cur, s8_cur = _issue_p1_batch(row_start0, b_sz)
+        j0 = fx.Int32(b_sz)
+        while (j0 + fx.Int32(b_sz)) <= k_cnt0:
+            p_nxt, s8_nxt = _issue_p1_batch(row_start0 + j0, b_sz)
             rocdl.sched_barrier(0)
-            isa.wait_vmcnt(n_nxt_loads)
+            isa.wait_vmcnt(n_nxt_b)
             rocdl.sched_barrier(0)
-            res0_pk = _accum_p1_batch(acc0_pk, p_cur, s8_cur)
+            res0_pk = _accum_p1_batch(acc0_pk, p_cur, s8_cur, b_sz)
             for i in fx.range_constexpr(8):
                 acc0_pk[i] = res0_pk[i]
-            for p in fx.range_constexpr(pipe):
+            for p in fx.range_constexpr(b_sz):
                 p_cur[p] = p_nxt[p]
             s8_cur = s8_nxt
-            j0 = j0 + fx.Int32(pipe)
+            j0 = j0 + fx.Int32(b_sz)
 
-        # Prefetch Pair 1's first `pipe` slots while unpacking Pair 0's final `pipe` slots
-        p_p1, s8_p1 = _issue_p1_batch(row_start1)
+        # Prefetch Pair 1's first `b_sz` slots while unpacking Pair 0's final `b_sz` slots
+        p_p1, s8_p1 = _issue_p1_batch(row_start1, b_sz)
         rocdl.sched_barrier(0)
-        isa.wait_vmcnt(n_nxt_loads)
+        isa.wait_vmcnt(n_nxt_b)
         rocdl.sched_barrier(0)
-        res0_pk = _accum_p1_batch(acc0_pk, p_cur, s8_cur)
+        res0_pk = _accum_p1_batch(acc0_pk, p_cur, s8_cur, b_sz)
         for i in fx.range_constexpr(8):
             acc0_pk[i] = res0_pk[i]
         while j0 < k_cnt0:
@@ -1107,22 +1204,22 @@ def _ksum_pair_16_elems(
             j0 = j0 + fx.Int32(1)
 
         # Pair 1 main loop (starts with p_p1 already in flight)
-        j1 = fx.Int32(pipe)
-        while (j1 + fx.Int32(pipe)) <= k_cnt1:
-            p_nxt, s8_nxt = _issue_p1_batch(row_start1 + j1)
+        j1 = fx.Int32(b_sz)
+        while (j1 + fx.Int32(b_sz)) <= k_cnt1:
+            p_nxt, s8_nxt = _issue_p1_batch(row_start1 + j1, b_sz)
             rocdl.sched_barrier(0)
-            isa.wait_vmcnt(n_nxt_loads)
+            isa.wait_vmcnt(n_nxt_b)
             rocdl.sched_barrier(0)
-            res1_pk = _accum_p1_batch(acc1_pk, p_p1, s8_p1)
+            res1_pk = _accum_p1_batch(acc1_pk, p_p1, s8_p1, b_sz)
             for i in fx.range_constexpr(8):
                 acc1_pk[i] = res1_pk[i]
-            for p in fx.range_constexpr(pipe):
+            for p in fx.range_constexpr(b_sz):
                 p_p1[p] = p_nxt[p]
             s8_p1 = s8_nxt
-            j1 = j1 + fx.Int32(pipe)
+            j1 = j1 + fx.Int32(b_sz)
         isa.wait_vmcnt(0)
         rocdl.sched_barrier(0)
-        res1_pk = _accum_p1_batch(acc1_pk, p_p1, s8_p1)
+        res1_pk = _accum_p1_batch(acc1_pk, p_p1, s8_p1, b_sz)
         for i in fx.range_constexpr(8):
             acc1_pk[i] = res1_pk[i]
         while j1 < k_cnt1:
@@ -1140,11 +1237,79 @@ def _ksum_pair_16_elems(
             for i in fx.range_constexpr(8):
                 acc1_pk[i] = acc1_pk[i] + vals_pk[i]
             j1 = j1 + fx.Int32(1)
+        out0 = [fx.Float32(0.0)] * 16
+        out1 = [fx.Float32(0.0)] * 16
         for i in fx.range_constexpr(8):
-            acc0[2 * i] = fx.Float32(acc0_pk[i][0])
-            acc0[2 * i + 1] = fx.Float32(acc0_pk[i][1])
-            acc1[2 * i] = fx.Float32(acc1_pk[i][0])
-            acc1[2 * i + 1] = fx.Float32(acc1_pk[i][1])
+            out0[2 * i] = fx.Float32(acc0_pk[i][0])
+            out0[2 * i + 1] = fx.Float32(acc0_pk[i][1])
+            out1[2 * i] = fx.Float32(acc1_pk[i][0])
+            out1[2 * i + 1] = fx.Float32(acc1_pk[i][1])
+        return out0, out1
+
+    if fx.const_expr(pipe_p1 >= 2):
+        if (k_cnt0 >= fx.Int32(pipe_p1)) & (k_cnt1 >= fx.Int32(pipe_p1)):
+            acc0, acc1 = _run_pair_batched(pipe_p1)
+        elif fx.const_expr(ep_size > 1 and pipe_p1 > 2):
+            if (k_cnt0 >= fx.Int32(2)) & (k_cnt1 >= fx.Int32(2)):
+                acc0, acc1 = _run_pair_batched(2)
+            else:
+                acc0 = list(
+                    _ksum_row_16_elems(
+                        p_rsrc,
+                        s8_rsrc,
+                        tok_part_off_va,
+                        t01,
+                        col_in_512,
+                        lane_mod32,
+                        bd_win=bd_win,
+                        topk=topk,
+                        p_dtype=p_dtype,
+                        p_streaming_nt=p_streaming_nt,
+                    )
+                )
+                acc1 = list(
+                    _ksum_row_16_elems(
+                        p_rsrc,
+                        s8_rsrc,
+                        tok_part_off_va,
+                        t23,
+                        col_in_512,
+                        lane_mod32,
+                        bd_win=bd_win,
+                        topk=topk,
+                        p_dtype=p_dtype,
+                        p_streaming_nt=p_streaming_nt,
+                    )
+                )
+        else:
+            acc0 = list(
+                _ksum_row_16_elems(
+                    p_rsrc,
+                    s8_rsrc,
+                    tok_part_off_va,
+                    t01,
+                    col_in_512,
+                    lane_mod32,
+                    bd_win=bd_win,
+                    topk=topk,
+                    p_dtype=p_dtype,
+                    p_streaming_nt=p_streaming_nt,
+                )
+            )
+            acc1 = list(
+                _ksum_row_16_elems(
+                    p_rsrc,
+                    s8_rsrc,
+                    tok_part_off_va,
+                    t23,
+                    col_in_512,
+                    lane_mod32,
+                    bd_win=bd_win,
+                    topk=topk,
+                    p_dtype=p_dtype,
+                    p_streaming_nt=p_streaming_nt,
+                )
+            )
     else:
         acc0 = list(
             _ksum_row_16_elems(
@@ -1209,10 +1374,11 @@ def _trigger_band_transport(
     slot = epoch_i32 & fx.Int32(1)
     epoch_u64 = fx.Int64(fx.Uint32(epoch_i32))
     rect_x_rt = fx.Int32(cfg.rect_x) if rect_x_i32 is None else fx.Int32(rect_x_i32)
-    eff_sub_idx = win_idx_i32 if flag_sub_idx_i32 is None else fx.Int32(flag_sub_idx_i32)
+    eff_sub_idx = (
+        win_idx_i32 if flag_sub_idx_i32 is None else fx.Int32(flag_sub_idx_i32)
+    )
     flag_off = (
-        fx.Int64(cl.PH_COMB_1HOP) * fx.Int64(cl.MAX_IPC_SUB_IDX)
-        + fx.Int64(eff_sub_idx)
+        fx.Int64(cl.PH_COMB_1HOP) * fx.Int64(cl.MAX_IPC_SUB_IDX) + fx.Int64(eff_sub_idx)
     ) * fx.Int64(cl.MAX_WORLD_RANKS * 8) + fx.Int64(rank_i32) * fx.Int64(8)
     peer_flag_va = peer_ipc_va + flag_off
 
@@ -1389,9 +1555,7 @@ def emit_ksum_and_send_win_8w(
     wg_x = fx.Int32(gpu.block_id("x"))
     grid_x = fx.Int32(gpu.grid_dim.x)
     eff_wg = wg_x if active_wg_id_i32 is None else fx.Int32(active_wg_id_i32)
-    eff_num_wgs = (
-        grid_x if active_num_wgs_i32 is None else fx.Int32(active_num_wgs_i32)
-    )
+    eff_num_wgs = grid_x if active_num_wgs_i32 is None else fx.Int32(active_num_wgs_i32)
     wave_in_wg = tid // fx.Int32(64)
     lane = tid % fx.Int32(64)
     total_waves = eff_num_wgs * fx.Int32(cl.WAVES_PER_WG)
@@ -1636,6 +1800,7 @@ def emit_ksum_and_send_win_8w(
                                 topk=cfg.topk,
                                 p_dtype=cfg.p_dtype,
                                 p_streaming_nt=cfg.p_streaming_nt,
+                                ep_size=cfg.ep_size,
                             )
                             acc0 = list(a0_t)
                             acc1 = list(a1_t)
@@ -1827,9 +1992,7 @@ def emit_ksum_and_send_win_8w(
                 if (cfg.world > 1) and (~is_self):
                     isa.wait_vmcnt(0)
                     done_prev = _wave_atomic_add_i32(done_va, c_done, lane)
-                    if ((done_prev + c_done) == chunks_for_b) & (
-                        lane == fx.Int32(0)
-                    ):
+                    if ((done_prev + c_done) == chunks_for_b) & (lane == fx.Int32(0)):
                         need_trigger = fx.Int32(1)
 
         if need_trigger != fx.Int32(0):
@@ -1892,8 +2055,7 @@ def emit_ksum_and_send_win_8w(
                         row_start_u_i32=b_start_u,
                         row_count_u_i32=t_act_u_t,
                         flag_sub_idx_i32=(
-                            fx.Int32(cl.PH_COMB_1HOP_BAND_BASE)
-                            + fx.Int32(band_idx_i32)
+                            fx.Int32(cl.PH_COMB_1HOP_BAND_BASE) + fx.Int32(band_idx_i32)
                             if band_idx_i32 is not None
                             else None
                         ),
@@ -2104,9 +2266,7 @@ def _emit_combine_compress_ag_int4(
     u_owner_va: fx.Int64 = fx.Int64(0),
 ) -> None:
     n_chunks = cfg.model_dim // 512
-    win_widths = (
-        cfg.windows if cfg.windows is not None else (cfg.bd_win,) * cfg.n_win
-    )
+    win_widths = cfg.windows if cfg.windows is not None else (cfg.bd_win,) * cfg.n_win
     n_chunks_pre = (
         (cfg.model_dim - win_widths[-1]) // 512 if pipelined_owner_reduce else 0
     )
@@ -2697,15 +2857,7 @@ def emit_combine_and_epilogue_8w(
                 win_w = win_w + fx.Int32(cl.WAVES_PER_WG)
         isa.s_barrier()
 
-    use_coop8_p2 = (
-        cfg.dense_combine
-        and (cfg.wire_format == "int4")
-        and (cfg.epi_mode == "rmsnorm_only")
-        and (cfg.out_dtype == "bf16")
-        and (not cfg.compress_ag_int4)
-        and (not pipelined_owner_reduce)
-        and (cfg.world * 3 <= 63)
-    )
+    use_coop8_p2 = can_use_coop8_p2(cfg, pipelined_owner_reduce=pipelined_owner_reduce)
 
     eff_wt_lds = lds_base_i32 if lds_wt_base_i32 is None else lds_wt_base_i32
     # 2. Preload norm_weight[0..D] into LDS once per WG (skip for use_coop8_p2, raw_bf16, compress_ag_int4)
@@ -2817,9 +2969,7 @@ def emit_combine_and_epilogue_8w(
 
     # 4. Wave-independent row claiming & 1-pass register-resident epilogue
     n_chunks = cfg.model_dim // 512
-    win_widths = (
-        cfg.windows if cfg.windows is not None else (cfg.bd_win,) * cfg.n_win
-    )
+    win_widths = cfg.windows if cfg.windows is not None else (cfg.bd_win,) * cfg.n_win
     n_chunks_pre = (
         (cfg.model_dim - win_widths[-1]) // 512 if pipelined_owner_reduce else 0
     )
@@ -2872,16 +3022,53 @@ def emit_combine_and_epilogue_8w(
         ag_self_rsrc = (
             isa.buf_rsrc(ag_self_va, owner_out_bytes) if need_ag else out_rsrc
         )
-        wt_rsrc = isa.buf_rsrc(norm_weight_va, cfg.model_dim * 2)
-        sq_stage_base = lds_base_i32
-        rstd_lds_addr = sq_stage_base + fx.Int32(n_chunks * 2048)
+        wt_rsrc = (
+            isa.buf_rsrc(norm_weight_va, cfg.model_dim * 2)
+            if cfg.epi_mode != "raw_bf16"
+            else out_rsrc
+        )
+        res_in_rsrc = (
+            isa.buf_rsrc(owner_residual_va, owner_res_bytes)
+            if cfg.epi_mode == "add_rmsnorm"
+            else out_rsrc
+        )
+        res_out_rsrc = (
+            isa.buf_rsrc(owner_residual_out_va, owner_res_bytes)
+            if cfg.epi_mode == "add_rmsnorm"
+            else out_rsrc
+        )
+        ag_self_res_rsrc = (
+            isa.buf_rsrc(ag_self_res_va, owner_res_bytes)
+            if (cfg.epi_mode == "add_rmsnorm" and need_ag)
+            else res_out_rsrc
+        )
+        has_res_out = residual_out_va != fx.Int64(0)
+        lds_sq_base = lds_base_i32
+        sq_stage_base = lds_base_i32 + fx.Int32(64)
         max_cpw = (n_chunks + 7) // 8
         n_loads_per_chunk = cfg.world * 2
+        res_loads_per_chunk = 1 if cfg.epi_mode == "add_rmsnorm" else 0
+        n_loads_1c = n_loads_per_chunk + res_loads_per_chunk
+        n_loads_2c = 2 * n_loads_1c
         one_pk = fx.full(2, 1.0, fx.Float32)
         is_gb_lane = lane < fx.Int32(8)
         is_ew_lane = lane == fx.Int32(8)
         gb_bperm_idx = (lane >> fx.Int32(3)) << fx.Int32(2)
         gb_shift = ((lane >> fx.Int32(1)) & fx.Int32(3)) << fx.Int32(3)
+
+        # Preload row-independent norm_weight chunks once per wave
+        wt_vecs = []
+        if fx.const_expr(cfg.epi_mode != "raw_bf16"):
+            for k in fx.range_constexpr(max_cpw):
+                ck = fx.Int32(k * 8) + wave_in_wg
+                wt_voff = (ck < fx.Int32(n_chunks)).select(
+                    ck * fx.Int32(1024) + lane * fx.Int32(16),
+                    fx.Int32(cl.DROP_OFF),
+                )
+                wt_vecs.append(
+                    isa.buf_load_v4i32(wt_rsrc, wt_voff, 0, aux=isa.AUX_NONE)
+                )
+            isa.wait_vmcnt(0)
 
         def _issue_chunk_coop(
             c_rt: fx.Int32,
@@ -2904,7 +3091,7 @@ def emit_combine_and_epilogue_8w(
                 raw_c.append((nib_dw, meta_dw))
             return raw_c
 
-        def _decode_chunk_to_lds(raw_c, c_rt: fx.Int32):
+        def _decode_chunk_pk(raw_c):
             acc_c = [fx.full(2, 0.0, fx.Float32)] * 4
             # Pipeline ds_bpermute 2-ahead (+2 VGPRs) to hide ~20-cycle LDS latency
             # behind 8x cvt_off_f32_i4 + 4x v_pk_fma_f32.
@@ -2932,221 +3119,389 @@ def emit_combine_and_epilogue_8w(
                     ew_val = fx.Int32(rocdl.readlane(T.i32, meta_dw.ir_value(), 8))
                     gb = (gb_dw >> gb_shift) & fx.Int32(0xFF)
                     step16d = _decode_step16d_f32(gb, ew_val)
-                    step_pk = fx.Vector.from_elements(
-                        [step16d, step16d], fx.Float32
-                    )
+                    step_pk = fx.Vector.from_elements([step16d, step16d], fx.Float32)
                     raw_pk = _decode_int4x8_raw_pk(nib_dw)
                     for j in fx.range_constexpr(4):
                         if fx.const_expr(g == 0):
                             acc_c[j] = raw_pk[j] * step_pk
                         else:
                             acc_c[j] = acc_c[j] + raw_pk[j] * step_pk
-            v4_lo = fx.Vector.from_elements(
-                [
-                    fx.Float32(acc_c[0][0]).bitcast(fx.Int32),
-                    fx.Float32(acc_c[0][1]).bitcast(fx.Int32),
-                    fx.Float32(acc_c[1][0]).bitcast(fx.Int32),
-                    fx.Float32(acc_c[1][1]).bitcast(fx.Int32),
-                ],
-                fx.Int32,
-            )
-            v4_hi = fx.Vector.from_elements(
-                [
-                    fx.Float32(acc_c[2][0]).bitcast(fx.Int32),
-                    fx.Float32(acc_c[2][1]).bitcast(fx.Int32),
-                    fx.Float32(acc_c[3][0]).bitcast(fx.Int32),
-                    fx.Float32(acc_c[3][1]).bitcast(fx.Int32),
-                ],
-                fx.Int32,
-            )
-            c_lds = sq_stage_base + c_rt * fx.Int32(2048) + lane * fx.Int32(16)
-            _lds_store_v4i32(c_lds, v4_lo)
-            _lds_store_v4i32(c_lds + fx.Int32(1024), v4_hi)
-            return v4_lo, v4_hi
+            return acc_c
 
-        z4_init = fx.full(4, 0, fx.Int32)
-        keep_v4_in_vgpr = max_cpw == 2 and (2 * n_loads_per_chunk <= 63)
-        r_loc = remapped_wg
-        rstd_par = fx.Int32(0)
-        while r_loc < valid_owner_rows_i32:
-            row_u = r_loc // fx.Int32(cfg.wire_unit_rows)
-            row_in_blk = r_loc % fx.Int32(cfg.wire_unit_rows)
-            nib_voff = row_in_blk * fx.Int32(256) + lane * fx.Int32(4)
-            meta_voff = is_gb_lane.select(
-                fx.Int32(1024) + row_in_blk * fx.Int32(32) + lane * fx.Int32(4),
-                is_ew_lane.select(
-                    fx.Int32(1152) + row_in_blk * fx.Int32(4),
-                    fx.Int32(cl.DROP_OFF),
-                ),
-            )
-            v4_lo_0 = z4_init
-            v4_hi_0 = z4_init
-            v4_lo_1 = z4_init
-            v4_hi_1 = z4_init
-            if fx.const_expr(keep_v4_in_vgpr):
-                c0 = wave_in_wg
-                c1 = wave_in_wg + fx.Int32(8)
-                has_c1 = c1 < fx.Int32(n_chunks)
-                raw0 = _issue_chunk_coop(c0, row_u, nib_voff, meta_voff)
-                if has_c1:
-                    raw1 = _issue_chunk_coop(c1, row_u, nib_voff, meta_voff)
-                    rocdl.sched_barrier(0)
-                    isa.wait_vmcnt(n_loads_per_chunk)
-                    rocdl.sched_barrier(0)
-                    v4_lo_0, v4_hi_0 = _decode_chunk_to_lds(raw0, c0)
-                    rocdl.sched_barrier(0)
-                    isa.wait_vmcnt(0)
-                    rocdl.sched_barrier(0)
-                    v4_lo_1, v4_hi_1 = _decode_chunk_to_lds(raw1, c1)
-                else:
-                    rocdl.sched_barrier(0)
-                    isa.wait_vmcnt(0)
-                    rocdl.sched_barrier(0)
-                    v4_lo_0, v4_hi_0 = _decode_chunk_to_lds(raw0, c0)
+        def _apply_residual_and_store(
+            acc_c, v4_res, c_rt: fx.Int32, row_soff: fx.Int32
+        ):
+            res_words: list[fx.Int32] = []
+            out_acc = []
+            for w_i in fx.range_constexpr(4):
+                r_lo, r_hi = _unpack_bf16x2(fx.Int32(v4_res[w_i]))
+                r_pk = fx.Vector.from_elements([r_lo, r_hi], fx.Float32)
+                h_pk = acc_c[w_i] + r_pk
+                out_acc.append(h_pk)
+                res_words.append(_pack_bf16x2(fx.Float32(h_pk[0]), fx.Float32(h_pk[1])))
+            v4_res_out = fx.Vector.from_elements(res_words, fx.Int32)
+            col_voff = c_rt * fx.Int32(1024) + lane * fx.Int32(16)
+            if has_res_out:
+                isa.buf_store_v4i32(
+                    v4_res_out, res_out_rsrc, col_voff, row_soff, aux=isa.AUX_NT
+                )
+                if fx.const_expr(need_ag):
+                    isa.buf_store_v4i32(
+                        v4_res_out,
+                        ag_self_res_rsrc,
+                        col_voff,
+                        row_soff,
+                        aux=isa.AUX_SYS,
+                    )
+            return out_acc
+
+        def _store_norm_or_raw(
+            acc_c,
+            c_rt: fx.Int32,
+            row_soff: fx.Int32,
+            v4_wt,
+            rstd_pk,
+        ) -> None:
+            words: list[fx.Int32] = []
+            if fx.const_expr(cfg.epi_mode == "raw_bf16"):
+                for w_i in fx.range_constexpr(4):
+                    words.append(
+                        _pack_bf16x2(
+                            fx.Float32(acc_c[w_i][0]), fx.Float32(acc_c[w_i][1])
+                        )
+                    )
             else:
+                for w_i in fx.range_constexpr(4):
+                    w_lo, w_hi = _unpack_bf16x2(fx.Int32(v4_wt[w_i]))
+                    w_pk = fx.Vector.from_elements([w_lo, w_hi], fx.Float32)
+                    if fx.const_expr(cfg.unit_offset_norm):
+                        w_pk = w_pk + one_pk
+                    out_pk = (acc_c[w_i] * rstd_pk) * w_pk
+                    words.append(
+                        _pack_bf16x2(fx.Float32(out_pk[0]), fx.Float32(out_pk[1]))
+                    )
+            v4_out = fx.Vector.from_elements(words, fx.Int32)
+            col_voff = c_rt * fx.Int32(1024) + lane * fx.Int32(16)
+            isa.buf_store_v4i32(v4_out, out_rsrc, col_voff, row_soff, aux=isa.AUX_NT)
+            if fx.const_expr(need_ag):
+                isa.buf_store_v4i32(
+                    v4_out, ag_self_rsrc, col_voff, row_soff, aux=isa.AUX_SYS
+                )
+
+        use_2row_prefetch = (max_cpw <= 2) and (
+            (n_loads_2c if max_cpw == 2 else n_loads_1c) <= 63
+        )
+        if fx.const_expr(use_2row_prefetch):
+            c0 = wave_in_wg
+            has_c0 = c0 < fx.Int32(n_chunks)
+            c1 = wave_in_wg + fx.Int32(8)
+            has_c1 = c1 < fx.Int32(n_chunks)
+            z_raw = [(fx.Int32(0), fx.Int32(0))] * cfg.world
+            z_v4 = fx.full(4, 0, fx.Int32)
+            z_acc = [fx.full(2, 0.0, fx.Float32)] * 4
+
+            def _issue_row_coop(r_idx: fx.Int32):
+                row_u = r_idx // fx.Int32(cfg.wire_unit_rows)
+                row_in_blk = r_idx % fx.Int32(cfg.wire_unit_rows)
+                nib_voff = row_in_blk * fx.Int32(256) + lane * fx.Int32(4)
+                meta_voff = is_gb_lane.select(
+                    fx.Int32(1024) + row_in_blk * fx.Int32(32) + lane * fx.Int32(4),
+                    is_ew_lane.select(
+                        fx.Int32(1152) + row_in_blk * fx.Int32(4),
+                        fx.Int32(cl.DROP_OFF),
+                    ),
+                )
+                row_soff = r_idx * fx.Int32(cfg.model_dim * 2)
+                raw0 = list(z_raw)
+                res0 = z_v4
+                if has_c0:
+                    raw0 = _issue_chunk_coop(c0, row_u, nib_voff, meta_voff)
+                    if fx.const_expr(cfg.epi_mode == "add_rmsnorm"):
+                        res0 = isa.buf_load_v4i32(
+                            res_in_rsrc,
+                            c0 * fx.Int32(1024) + lane * fx.Int32(16),
+                            row_soff,
+                            aux=isa.AUX_NT,
+                        )
+                raw1 = list(z_raw)
+                res1 = z_v4
+                if fx.const_expr(max_cpw == 2):  # noqa: SIM102
+                    if has_c1:
+                        raw1 = _issue_chunk_coop(c1, row_u, nib_voff, meta_voff)
+                        if fx.const_expr(cfg.epi_mode == "add_rmsnorm"):
+                            res1 = isa.buf_load_v4i32(
+                                res_in_rsrc,
+                                c1 * fx.Int32(1024) + lane * fx.Int32(16),
+                                row_soff,
+                                aux=isa.AUX_NT,
+                            )
+                return raw0, raw1, res0, res1
+
+            r_cur = remapped_wg
+            if r_cur < valid_owner_rows_i32:
+                raw0_cur, raw1_cur, res0_cur, res1_cur = _issue_row_coop(r_cur)
+                rstd_par = fx.Int32(0)
+                while r_cur < valid_owner_rows_i32:
+                    r_nxt = r_cur + grid_x_epi
+                    has_nxt = r_nxt < valid_owner_rows_i32
+                    raw0_nxt = list(z_raw)
+                    raw1_nxt = list(z_raw)
+                    res0_nxt = z_v4
+                    res1_nxt = z_v4
+                    if has_nxt:
+                        raw0_nxt, raw1_nxt, res0_nxt, res1_nxt = _issue_row_coop(r_nxt)
+                        rocdl.sched_barrier(0)
+                        if fx.const_expr(max_cpw == 2):
+                            if has_c1:
+                                isa.wait_vmcnt(n_loads_2c)
+                            else:
+                                isa.wait_vmcnt(n_loads_1c)
+                        else:
+                            if has_c0:
+                                isa.wait_vmcnt(n_loads_1c)
+                            else:
+                                isa.wait_vmcnt(0)
+                        rocdl.sched_barrier(0)
+                    else:
+                        rocdl.sched_barrier(0)
+                        isa.wait_vmcnt(0)
+                        rocdl.sched_barrier(0)
+
+                    out_row_soff = r_cur * fx.Int32(cfg.out_row_bytes)
+                    acc0 = list(z_acc)
+                    acc1 = list(z_acc)
+                    sq_w = fx.Float32(0.0)
+                    if has_c0:
+                        acc0 = _decode_chunk_pk(raw0_cur)
+                        if fx.const_expr(cfg.epi_mode == "add_rmsnorm"):
+                            acc0 = _apply_residual_and_store(
+                                acc0, res0_cur, c0, out_row_soff
+                            )
+                        if fx.const_expr(cfg.epi_mode != "raw_bf16"):
+                            for j in fx.range_constexpr(4):
+                                e0 = fx.Float32(acc0[j][0])
+                                e1 = fx.Float32(acc0[j][1])
+                                sq_w = sq_w + e0 * e0 + e1 * e1
+                    if fx.const_expr(max_cpw == 2):  # noqa: SIM102
+                        if has_c1:
+                            acc1 = _decode_chunk_pk(raw1_cur)
+                            if fx.const_expr(cfg.epi_mode == "add_rmsnorm"):
+                                acc1 = _apply_residual_and_store(
+                                    acc1, res1_cur, c1, out_row_soff
+                                )
+                            if fx.const_expr(cfg.epi_mode != "raw_bf16"):
+                                for j in fx.range_constexpr(4):
+                                    e0 = fx.Float32(acc1[j][0])
+                                    e1 = fx.Float32(acc1[j][1])
+                                    sq_w = sq_w + e0 * e0 + e1 * e1
+
+                    rstd_pk = one_pk
+                    if fx.const_expr(cfg.epi_mode != "raw_bf16"):
+                        w_sq = _wave_sum_f32(sq_w)
+                        sq_slot_base = lds_sq_base + rstd_par * fx.Int32(32)
+                        if lane == fx.Int32(0):
+                            _lds_store_i32(
+                                sq_slot_base + wave_in_wg * fx.Int32(4),
+                                w_sq.bitcast(fx.Int32),
+                            )
+                        isa.wait_lgkmcnt(0)
+                        rocdl.sched_barrier(0)
+                        rocdl.s_barrier()
+                        rocdl.sched_barrier(0)
+                        total_sq = fx.Float32(0.0)
+                        for wv in fx.range_constexpr(cl.WAVES_PER_WG):
+                            total_sq = total_sq + _lds_load_i32(
+                                sq_slot_base + fx.Int32(wv * 4)
+                            ).bitcast(fx.Float32)
+                        isa.wait_lgkmcnt(0)
+                        rstd = fx.Float32(
+                            fmath.rsqrt(
+                                total_sq * fx.Float32(1.0 / float(cfg.model_dim))
+                                + eps_f32
+                            )
+                        )
+                        rstd_pk = fx.Vector.from_elements([rstd, rstd], fx.Float32)
+
+                    if has_c0:
+                        _store_norm_or_raw(
+                            acc0,
+                            c0,
+                            out_row_soff,
+                            (
+                                wt_vecs[0]
+                                if fx.const_expr(cfg.epi_mode != "raw_bf16")
+                                else z_v4
+                            ),
+                            rstd_pk,
+                        )
+                    if fx.const_expr(max_cpw == 2):  # noqa: SIM102
+                        if has_c1:
+                            _store_norm_or_raw(
+                                acc1,
+                                c1,
+                                out_row_soff,
+                                (
+                                    wt_vecs[1]
+                                    if fx.const_expr(cfg.epi_mode != "raw_bf16")
+                                    else z_v4
+                                ),
+                                rstd_pk,
+                            )
+
+                    r_cur = r_nxt
+                    for g in fx.range_constexpr(cfg.world):
+                        raw0_cur[g] = raw0_nxt[g]
+                        if fx.const_expr(max_cpw == 2):
+                            raw1_cur[g] = raw1_nxt[g]
+                    res0_cur = res0_nxt
+                    res1_cur = res1_nxt
+                    rstd_par = rstd_par ^ fx.Int32(1)
+        else:
+            # Generic fallback for D > 8192 (max_cpw > 2)
+            r_loc = remapped_wg
+            while r_loc < valid_owner_rows_i32:
+                row_u = r_loc // fx.Int32(cfg.wire_unit_rows)
+                row_in_blk = r_loc % fx.Int32(cfg.wire_unit_rows)
+                nib_voff = row_in_blk * fx.Int32(256) + lane * fx.Int32(4)
+                meta_voff = is_gb_lane.select(
+                    fx.Int32(1024) + row_in_blk * fx.Int32(32) + lane * fx.Int32(4),
+                    is_ew_lane.select(
+                        fx.Int32(1152) + row_in_blk * fx.Int32(4),
+                        fx.Int32(cl.DROP_OFF),
+                    ),
+                )
+                out_row_soff = r_loc * fx.Int32(cfg.out_row_bytes)
+                sq_w = fx.Float32(0.0)
                 for k in fx.range_constexpr(max_cpw):
                     ck = fx.Int32(k * 8) + wave_in_wg
                     if ck < fx.Int32(n_chunks):
                         raw_k = _issue_chunk_coop(ck, row_u, nib_voff, meta_voff)
+                        res_k = (
+                            isa.buf_load_v4i32(
+                                res_in_rsrc,
+                                ck * fx.Int32(1024) + lane * fx.Int32(16),
+                                out_row_soff,
+                                aux=isa.AUX_NT,
+                            )
+                            if fx.const_expr(cfg.epi_mode == "add_rmsnorm")
+                            else fx.full(4, 0, fx.Int32)
+                        )
                         rocdl.sched_barrier(0)
                         isa.wait_vmcnt(0)
                         rocdl.sched_barrier(0)
-                        _decode_chunk_to_lds(raw_k, ck)
-
-            # Prefetch each wave's own norm_weight chunks from L1/L2 while wave 0 computes sq_sum
-            wt_vecs = []
-            for k in fx.range_constexpr(max_cpw):
-                ck = fx.Int32(k * 8) + wave_in_wg
-                wt_voff = (ck < fx.Int32(n_chunks)).select(
-                    ck * fx.Int32(1024) + lane * fx.Int32(16),
-                    fx.Int32(cl.DROP_OFF),
-                )
-                wt_vecs.append(
-                    isa.buf_load_v4i32(wt_rsrc, wt_voff, 0, aux=isa.AUX_NONE)
-                )
-
-            rstd_slot_addr = (
-                rstd_lds_addr + rstd_par * fx.Int32(4)
-                if fx.const_expr(keep_v4_in_vgpr)
-                else rstd_lds_addr
-            )
-            isa.wait_lgkmcnt(0)
-            rocdl.sched_barrier(0)
-            rocdl.s_barrier()
-            rocdl.sched_barrier(0)
-            if wave_in_wg == fx.Int32(0):
-                sq_sum_pre = fx.Float32(0.0)
-                c0_lds = sq_stage_base + lane * fx.Int32(16)
-                v4_lo_cur = _lds_load_v4i32(c0_lds)
-                v4_hi_cur = _lds_load_v4i32(c0_lds + fx.Int32(1024))
-                for c in fx.range_constexpr(n_chunks):
-                    if fx.const_expr(c + 1 < n_chunks):
-                        cn_lds = (
-                            sq_stage_base
-                            + fx.Int32((c + 1) * 2048)
-                            + lane * fx.Int32(16)
-                        )
-                        v4_lo_nxt = _lds_load_v4i32(cn_lds)
-                        v4_hi_nxt = _lds_load_v4i32(cn_lds + fx.Int32(1024))
-                        isa.wait_lgkmcnt(2)
-                    else:
-                        isa.wait_lgkmcnt(0)
-                    for e in fx.range_constexpr(4):
-                        val_e = fx.Int32(v4_lo_cur[e]).bitcast(fx.Float32)
-                        sq_sum_pre = sq_sum_pre + val_e * val_e
-                    for e in fx.range_constexpr(4):
-                        val_e = fx.Int32(v4_hi_cur[e]).bitcast(fx.Float32)
-                        sq_sum_pre = sq_sum_pre + val_e * val_e
-                    if fx.const_expr(c + 1 < n_chunks):
-                        v4_lo_cur = v4_lo_nxt
-                        v4_hi_cur = v4_hi_nxt
-                total_sq = _wave_sum_f32(sq_sum_pre)
-                rstd_val = fx.Float32(
-                    fmath.rsqrt(
-                        total_sq * fx.Float32(1.0 / float(cfg.model_dim)) + eps_f32
-                    )
-                )
-                if lane == fx.Int32(0):
-                    _lds_store_i32(rstd_slot_addr, rstd_val.bitcast(fx.Int32))
-            isa.wait_lgkmcnt(0)
-            rocdl.sched_barrier(0)
-            rocdl.s_barrier()
-            rocdl.sched_barrier(0)
-
-            rstd = _lds_load_i32_asm(rstd_slot_addr).bitcast(fx.Float32)
-            isa.wait_lgkmcnt(0)
-            isa.wait_vmcnt(0)
-            rstd_pk = fx.Vector.from_elements([rstd, rstd], fx.Float32)
-            out_row_soff = r_loc * fx.Int32(cfg.out_row_bytes)
-            v4_lo_keep = [v4_lo_0, v4_lo_1]
-            v4_hi_keep = [v4_hi_0, v4_hi_1]
-            for k in fx.range_constexpr(max_cpw):
-                ck = fx.Int32(k * 8) + wave_in_wg
-                if ck < fx.Int32(n_chunks):
-                    if fx.const_expr(keep_v4_in_vgpr):
-                        v4_lo = v4_lo_keep[k]
-                        v4_hi = v4_hi_keep[k]
-                    else:
-                        c_lds = (
-                            sq_stage_base
-                            + ck * fx.Int32(2048)
-                            + lane * fx.Int32(16)
-                        )
-                        v4_lo = _lds_load_v4i32(c_lds)
-                        v4_hi = _lds_load_v4i32(c_lds + fx.Int32(1024))
-                        isa.wait_lgkmcnt(0)
-                    v4_wt = wt_vecs[k]
-                    words: list[fx.Int32] = []
-                    for w_i in fx.range_constexpr(4):
-                        w_lo, w_hi = _unpack_bf16x2(fx.Int32(v4_wt[w_i]))
-                        w_pk = fx.Vector.from_elements([w_lo, w_hi], fx.Float32)
-                        if fx.const_expr(cfg.unit_offset_norm):
-                            w_pk = w_pk + one_pk
-                        if fx.const_expr(w_i < 2):
-                            v0 = fx.Int32(v4_lo[2 * w_i]).bitcast(fx.Float32)
-                            v1 = fx.Int32(v4_lo[2 * w_i + 1]).bitcast(fx.Float32)
+                        acc_k = _decode_chunk_pk(raw_k)
+                        if fx.const_expr(cfg.epi_mode == "add_rmsnorm"):
+                            acc_k = _apply_residual_and_store(
+                                acc_k, res_k, ck, out_row_soff
+                            )
+                        if fx.const_expr(cfg.epi_mode == "raw_bf16"):
+                            _store_norm_or_raw(
+                                acc_k, ck, out_row_soff, fx.full(4, 0, fx.Int32), one_pk
+                            )
                         else:
-                            v0 = fx.Int32(v4_hi[2 * (w_i - 2)]).bitcast(fx.Float32)
-                            v1 = fx.Int32(v4_hi[2 * (w_i - 2) + 1]).bitcast(
-                                fx.Float32
+                            for j in fx.range_constexpr(4):
+                                e0 = fx.Float32(acc_k[j][0])
+                                e1 = fx.Float32(acc_k[j][1])
+                                sq_w = sq_w + e0 * e0 + e1 * e1
+                            v4_lo = fx.Vector.from_elements(
+                                [
+                                    fx.Float32(acc_k[0][0]).bitcast(fx.Int32),
+                                    fx.Float32(acc_k[0][1]).bitcast(fx.Int32),
+                                    fx.Float32(acc_k[1][0]).bitcast(fx.Int32),
+                                    fx.Float32(acc_k[1][1]).bitcast(fx.Int32),
+                                ],
+                                fx.Int32,
                             )
-                        v_pk = fx.Vector.from_elements([v0, v1], fx.Float32)
-                        out_pk = (v_pk * rstd_pk) * w_pk
-                        words.append(
-                            _pack_bf16x2(
-                                fx.Float32(out_pk[0]), fx.Float32(out_pk[1])
+                            v4_hi = fx.Vector.from_elements(
+                                [
+                                    fx.Float32(acc_k[2][0]).bitcast(fx.Int32),
+                                    fx.Float32(acc_k[2][1]).bitcast(fx.Int32),
+                                    fx.Float32(acc_k[3][0]).bitcast(fx.Int32),
+                                    fx.Float32(acc_k[3][1]).bitcast(fx.Int32),
+                                ],
+                                fx.Int32,
                             )
+                            c_lds = (
+                                sq_stage_base
+                                + ck * fx.Int32(2048)
+                                + lane * fx.Int32(16)
+                            )
+                            _lds_store_v4i32(c_lds, v4_lo)
+                            _lds_store_v4i32(c_lds + fx.Int32(1024), v4_hi)
+                if fx.const_expr(cfg.epi_mode != "raw_bf16"):
+                    w_sq = _wave_sum_f32(sq_w)
+                    if lane == fx.Int32(0):
+                        _lds_store_i32(
+                            lds_sq_base + wave_in_wg * fx.Int32(4),
+                            w_sq.bitcast(fx.Int32),
                         )
-                    v4_out = fx.Vector.from_elements(words, fx.Int32)
-                    isa.buf_store_v4i32(
-                        v4_out,
-                        out_rsrc,
-                        ck * fx.Int32(1024) + lane * fx.Int32(16),
-                        out_row_soff,
-                        aux=isa.AUX_NT,
+                    isa.wait_lgkmcnt(0)
+                    isa.s_barrier()
+                    total_sq = fx.Float32(0.0)
+                    for wv in fx.range_constexpr(cl.WAVES_PER_WG):
+                        total_sq = total_sq + _lds_load_i32(
+                            lds_sq_base + fx.Int32(wv * 4)
+                        ).bitcast(fx.Float32)
+                    isa.wait_lgkmcnt(0)
+                    rstd = fx.Float32(
+                        fmath.rsqrt(
+                            total_sq * fx.Float32(1.0 / float(cfg.model_dim)) + eps_f32
+                        )
                     )
-                    if fx.const_expr(need_ag):
-                        isa.buf_store_v4i32(
-                            v4_out,
-                            ag_self_rsrc,
-                            ck * fx.Int32(1024) + lane * fx.Int32(16),
-                            out_row_soff,
-                            aux=isa.AUX_SYS,
-                        )
-            r_loc = r_loc + grid_x_epi
-            if fx.const_expr(keep_v4_in_vgpr):
-                rstd_par = rstd_par ^ fx.Int32(1)
-            elif r_loc < valid_owner_rows_i32:
-                isa.s_barrier()
+                    rstd_pk = fx.Vector.from_elements([rstd, rstd], fx.Float32)
+                    for k in fx.range_constexpr(max_cpw):
+                        ck = fx.Int32(k * 8) + wave_in_wg
+                        if ck < fx.Int32(n_chunks):
+                            c_lds = (
+                                sq_stage_base
+                                + ck * fx.Int32(2048)
+                                + lane * fx.Int32(16)
+                            )
+                            v4_lo = _lds_load_v4i32(c_lds)
+                            v4_hi = _lds_load_v4i32(c_lds + fx.Int32(1024))
+                            isa.wait_lgkmcnt(0)
+                            acc_k = [
+                                fx.Vector.from_elements(
+                                    [
+                                        fx.Int32(v4_lo[0]).bitcast(fx.Float32),
+                                        fx.Int32(v4_lo[1]).bitcast(fx.Float32),
+                                    ],
+                                    fx.Float32,
+                                ),
+                                fx.Vector.from_elements(
+                                    [
+                                        fx.Int32(v4_lo[2]).bitcast(fx.Float32),
+                                        fx.Int32(v4_lo[3]).bitcast(fx.Float32),
+                                    ],
+                                    fx.Float32,
+                                ),
+                                fx.Vector.from_elements(
+                                    [
+                                        fx.Int32(v4_hi[0]).bitcast(fx.Float32),
+                                        fx.Int32(v4_hi[1]).bitcast(fx.Float32),
+                                    ],
+                                    fx.Float32,
+                                ),
+                                fx.Vector.from_elements(
+                                    [
+                                        fx.Int32(v4_hi[2]).bitcast(fx.Float32),
+                                        fx.Int32(v4_hi[3]).bitcast(fx.Float32),
+                                    ],
+                                    fx.Float32,
+                                ),
+                            ]
+                            _store_norm_or_raw(
+                                acc_k, ck, out_row_soff, wt_vecs[k], rstd_pk
+                            )
+                    isa.s_barrier()
+                r_loc = r_loc + grid_x_epi
         return
 
     wg_x_epi = fx.Int32(gpu.block_id("x"))
     grid_x_epi = fx.Int32(gpu.grid_dim.x)
     total_waves_epi = grid_x_epi * fx.Int32(cl.WAVES_PER_WG)
     eff_r_start = fx.Int32(0) if row_start_i32 is None else fx.Int32(row_start_i32)
-    eff_r_end = (
-        valid_owner_rows_i32 if row_end_i32 is None else fx.Int32(row_end_i32)
-    )
+    eff_r_end = valid_owner_rows_i32 if row_end_i32 is None else fx.Int32(row_end_i32)
     r_loc = eff_r_start + wave_in_wg * grid_x_epi + wg_x_epi
     while r_loc < eff_r_end:
         if fx.const_expr(True):
@@ -3158,14 +3513,12 @@ def emit_combine_and_epilogue_8w(
             if fx.const_expr(cfg.dense_combine):
                 row_u = r_loc // fx.Int32(cfg.wire_unit_rows)
                 row_in_blk = r_loc % fx.Int32(cfg.wire_unit_rows)
-                n_loads_per_chunk = cfg.world * (
-                    1 if cfg.wire_format == "bf16" else 3
-                )
-                use_2ahead_p2 = (
-                    (n_chunks - n_chunks_pre >= 3)
-                    and (2 * n_loads_per_chunk <= 63)
+                n_loads_per_chunk = cfg.world * (1 if cfg.wire_format == "bf16" else 3)
+                use_2ahead_p2 = (n_chunks - n_chunks_pre >= 3) and (
+                    2 * n_loads_per_chunk <= 63
                 )
                 if fx.const_expr(use_2ahead_p2):
+
                     def _issue_chunk_p2(c_idx_p2: int):
                         raw_c = []
                         for g in fx.range_constexpr(cfg.world):
@@ -3491,7 +3844,9 @@ def emit_combine_and_epilogue_8w(
                         )
                         isa.wait_vmcnt(0)
                         total_sq = total_sq + sq_w_i32.bitcast(fx.Float32)
-                elif fx.const_expr(cfg.epi_mode == "rmsnorm_only" and cfg.dense_combine):
+                elif fx.const_expr(
+                    cfg.epi_mode == "rmsnorm_only" and cfg.dense_combine
+                ):
                     sq_sum = sq_sum_pre
                     total_sq = _wave_sum_f32(sq_sum)
                 else:
@@ -3542,9 +3897,7 @@ def emit_combine_and_epilogue_8w(
                 for c in fx.range_constexpr(n_chunks):
                     if fx.const_expr(c + 1 < n_chunks):
                         v4_wt_nxt = _lds_load_v4i32(
-                            eff_wt_lds
-                            + fx.Int32((c + 1) * 1024)
-                            + lane * fx.Int32(16)
+                            eff_wt_lds + fx.Int32((c + 1) * 1024) + lane * fx.Int32(16)
                         )
                         isa.wait_lgkmcnt(1)
                     else:
@@ -3752,20 +4105,16 @@ def compile_combine_epi_8w(cfg: CombineEpiConfig):
         cl.WAVES_PER_WG * _INT4_LDS_STRIDE_PER_WAVE if cfg.wire_format == "int4" else 0,
     )
     ksum_lds_words = (ksum_lds_bytes + 3) // 4
-    use_coop8_p2 = (
-        cfg.dense_combine
-        and (cfg.wire_format == "int4")
-        and (cfg.epi_mode == "rmsnorm_only")
-        and (cfg.out_dtype == "bf16")
-        and (not cfg.compress_ag_int4)
-        and (cfg.world * 3 <= 63)
-    )
-    epi_lds_bytes = max(
-        16,
-        ((cfg.model_dim // 512) * 2048 + 16)
-        if use_coop8_p2
-        else (cfg.model_dim * 2 if cfg.epi_mode != "raw_bf16" else 0),
-    )
+    use_coop8_p2 = can_use_coop8_p2(cfg)
+    if use_coop8_p2:
+        if cfg.epi_mode == "raw_bf16":
+            epi_lds_bytes = 16
+        elif cfg.model_dim <= 8192:
+            epi_lds_bytes = 64
+        else:
+            epi_lds_bytes = (cfg.model_dim // 512) * 2048 + 64
+    else:
+        epi_lds_bytes = max(16, cfg.model_dim * 2 if cfg.epi_mode != "raw_bf16" else 0)
     epi_lds_words = (epi_lds_bytes + 3) // 4
     suffix = (
         f"D{cfg.model_dim}_B{cfg.bd_win}_W{cfg.world}"
@@ -3854,12 +4203,10 @@ def compile_combine_epi_8w(cfg: CombineEpiConfig):
                 grid_x = fx.Int32(gpu.grid_dim.x)
                 wave_in_wg = tid // fx.Int32(64)
                 lane = tid % fx.Int32(64)
-                remapped_wg = (
-                    ((grid_x & fx.Int32(7)) == fx.Int32(0)).select(
-                        (wg_x & fx.Int32(7)) * grid_x.shrui(fx.Int32(3))
-                        + wg_x.shrui(fx.Int32(3)),
-                        wg_x,
-                    )
+                remapped_wg = ((grid_x & fx.Int32(7)) == fx.Int32(0)).select(
+                    (wg_x & fx.Int32(7)) * grid_x.shrui(fx.Int32(3))
+                    + wg_x.shrui(fx.Int32(3)),
+                    wg_x,
                 )
                 global_wave = remapped_wg * fx.Int32(cl.WAVES_PER_WG) + wave_in_wg
                 total_waves = grid_x * fx.Int32(cl.WAVES_PER_WG)
@@ -3901,9 +4248,9 @@ def compile_combine_epi_8w(cfg: CombineEpiConfig):
                 if chunks_per_band > fx.Int32(0):
                     q_it = total_chunks // total_waves
                     rem_it = total_chunks % total_waves
-                    item_start = global_wave * q_it + (
-                        global_wave < rem_it
-                    ).select(global_wave, rem_it)
+                    item_start = global_wave * q_it + (global_wave < rem_it).select(
+                        global_wave, rem_it
+                    )
                     item_cnt = q_it + (global_wave < rem_it).select(
                         fx.Int32(1), fx.Int32(0)
                     )
@@ -3944,9 +4291,7 @@ def compile_combine_epi_8w(cfg: CombineEpiConfig):
 
                             p_in_w = (
                                 p_in_va
-                                + fx.Int64(w_cur)
-                                * fx.Int64(m_part_rows)
-                                * p_win_stride
+                                + fx.Int64(w_cur) * fx.Int64(m_part_rows) * p_win_stride
                             )
                             s8_in_w = (
                                 s8_in_va
@@ -4015,7 +4360,7 @@ def compile_combine_epi_8w(cfg: CombineEpiConfig):
                                 if p_aux_p1 == isa.AUX_SC1_NT
                                 else isa.AUX_NONE
                             )
-                            pipe_p1 = 8
+                            pipe_p1 = min(8, cfg.topk)
                             use_batched_s8_p1 = cfg.p_dtype == "fp8"
                             n_nxt_loads_p1 = (
                                 (pipe_p1 + 1) if use_batched_s8_p1 else (pipe_p1 * 2)
@@ -4030,7 +4375,9 @@ def compile_combine_epi_8w(cfg: CombineEpiConfig):
                             s8_bperm_base_p1 = (
                                 (lane & fx.Int32(32)) + (lane_mod32 >> fx.Int32(3))
                             ) << fx.Int32(2)
-                            s8_shift_p1 = ((lane_mod32 >> fx.Int32(1)) & fx.Int32(3)) << fx.Int32(3)
+                            s8_shift_p1 = (
+                                (lane_mod32 >> fx.Int32(1)) & fx.Int32(3)
+                            ) << fx.Int32(3)
 
                             def _issue_p1_batch(row_base: fx.Int32, col_b: fx.Int32):
                                 if fx.const_expr(use_batched_s8_p1):
@@ -4045,9 +4392,18 @@ def compile_combine_epi_8w(cfg: CombineEpiConfig):
                                     ]
                                     s8_col_b = (col_b >> fx.Int32(9)) << fx.Int32(4)
                                     s8_voff = (
-                                        (row_base + s8_r_off_p1) * s8_stride_p1
-                                        + s8_col_b
-                                        + s8_dw_off_p1
+                                        (s8_r_off_p1 < fx.Int32(pipe_p1)).select(
+                                            (row_base + s8_r_off_p1) * s8_stride_p1
+                                            + s8_col_b
+                                            + s8_dw_off_p1,
+                                            fx.Int32(cl.DROP_OFF),
+                                        )
+                                        if fx.const_expr(pipe_p1 < 8)
+                                        else (
+                                            (row_base + s8_r_off_p1) * s8_stride_p1
+                                            + s8_col_b
+                                            + s8_dw_off_p1
+                                        )
                                     )
                                     s8_b = isa.buf_load_i32(
                                         s8_rsrc, s8_voff, 0, aux=sc_aux_p1
@@ -4067,23 +4423,25 @@ def compile_combine_epi_8w(cfg: CombineEpiConfig):
                                 ]
                                 return slots_bf, fx.Int32(0)
 
-                            def _accum_p1_batch(acc_pk, p_slots, s8_in: fx.Int32, col_b: fx.Int32):
+                            def _accum_p1_batch(
+                                acc_pk, p_slots, s8_in: fx.Int32, col_b: fx.Int32
+                            ):
                                 out_pk = [acc_pk[i] for i in fx.range_constexpr(8)]
                                 if fx.const_expr(use_batched_s8_p1):
                                     # Pipeline ds_bpermute 2-ahead (+2 VGPRs) to hide ~20-cycle LDS latency
                                     # behind 8x cvt_scalef32_pk_f32_fp8 + 8x v_pk_add_f32.
+                                    n_sc_q = min(2, pipe_p1)
                                     sc_q = [
                                         fx.Int32(
                                             rocdl.ds_bpermute(
                                                 T.i32,
                                                 (
-                                                    s8_bperm_base_p1
-                                                    + fx.Int32(p * 16)
+                                                    s8_bperm_base_p1 + fx.Int32(p * 16)
                                                 ).ir_value(),
                                                 s8_in.ir_value(),
                                             )
                                         )
-                                        for p in fx.range_constexpr(2)
+                                        for p in fx.range_constexpr(n_sc_q)
                                     ]
                                     for p in fx.range_constexpr(pipe_p1):
                                         sc_dw_p = sc_q[p & 1]
@@ -4212,7 +4570,9 @@ def compile_combine_epi_8w(cfg: CombineEpiConfig):
 
                                 # Inter-chunk prefetch: issue next col's Pair 0 first pipe_p1 loads BEFORE Pair 1 tail unpack + INT4 encode + AUX_SYS stores
                                 if fx.const_expr(prefetch_next):
-                                    p_next_p0, s8_next_p0 = _issue_p1_batch(rs0, col_nxt)
+                                    p_next_p0, s8_next_p0 = _issue_p1_batch(
+                                        rs0, col_nxt
+                                    )
                                     rocdl.sched_barrier(0)
                                     isa.wait_vmcnt(n_nxt_loads_p1)
                                     rocdl.sched_barrier(0)
@@ -4221,9 +4581,7 @@ def compile_combine_epi_8w(cfg: CombineEpiConfig):
                                     s8_next_p0 = s8_p1
                                     isa.wait_vmcnt(0)
 
-                                res1_pk = _accum_p1_batch(
-                                    acc1_pk, p_p1, s8_p1, col_c
-                                )
+                                res1_pk = _accum_p1_batch(acc1_pk, p_p1, s8_p1, col_c)
                                 for i in fx.range_constexpr(8):
                                     acc1_pk[i] = res1_pk[i]
                                 while j1 < kc1:
@@ -4284,7 +4642,12 @@ def compile_combine_epi_8w(cfg: CombineEpiConfig):
                                     if cfg.input_sp
                                     else t23 < t_global_i32
                                 )
-                                if v01 & v23:
+                                all_v0123 = fx.Int64(
+                                    rocdl.ballot(
+                                        fx.Int64.ir_type, (v01 & v23).ir_value()
+                                    )
+                                ) == fx.Int64(-1)
+                                if all_v0123:
                                     rs0_u = fx.Int32(0)
                                     kc0_u = fx.Int32(0)
                                     rs1_u = fx.Int32(0)
@@ -4314,13 +4677,19 @@ def compile_combine_epi_8w(cfg: CombineEpiConfig):
                                         rs1_u = t23 * fx.Int32(cfg.topk)
                                         kc1_u = fx.Int32(cfg.topk)
 
-                                    if (kc0_u >= fx.Int32(pipe_p1)) & (
-                                        kc1_u >= fx.Int32(pipe_p1)
-                                    ):
-                                        col_c = (
-                                            unit_col * fx.Int32(512)
-                                            + lane_mod32 * fx.Int32(16)
+                                    all_pipe_ok = fx.Int64(
+                                        rocdl.ballot(
+                                            fx.Int64.ir_type,
+                                            (
+                                                (kc0_u >= fx.Int32(pipe_p1))
+                                                & (kc1_u >= fx.Int32(pipe_p1))
+                                            ).ir_value(),
                                         )
+                                    ) == fx.Int64(-1)
+                                    if fx.const_expr(pipe_p1 >= 2) and all_pipe_ok:
+                                        col_c = unit_col * fx.Int32(
+                                            512
+                                        ) + lane_mod32 * fx.Int32(16)
                                         dst_soff_c = (
                                             unit_row * dst_pitch
                                             + unit_col * fx.Int32(cfg.wire_unit_bytes)
@@ -4328,17 +4697,19 @@ def compile_combine_epi_8w(cfg: CombineEpiConfig):
                                         p_pipe, s8_pipe = _issue_p1_batch(rs0_u, col_c)
                                         while (c_idx + fx.Int32(1)) < row_c_end:
                                             col_nxt = col_c + fx.Int32(512)
-                                            p_nxt_pipe, s8_nxt_pipe = _run_p1_chunk_body(
-                                                p_pipe,
-                                                s8_pipe,
-                                                rs0_u,
-                                                kc0_u,
-                                                rs1_u,
-                                                kc1_u,
-                                                col_c,
-                                                dst_soff_c,
-                                                prefetch_next=True,
-                                                col_nxt=col_nxt,
+                                            p_nxt_pipe, s8_nxt_pipe = (
+                                                _run_p1_chunk_body(
+                                                    p_pipe,
+                                                    s8_pipe,
+                                                    rs0_u,
+                                                    kc0_u,
+                                                    rs1_u,
+                                                    kc1_u,
+                                                    col_c,
+                                                    dst_soff_c,
+                                                    prefetch_next=True,
+                                                    col_nxt=col_nxt,
+                                                )
                                             )
                                             for p in fx.range_constexpr(pipe_p1):
                                                 p_pipe[p] = p_nxt_pipe[p]
@@ -4364,10 +4735,9 @@ def compile_combine_epi_8w(cfg: CombineEpiConfig):
                                     else:
                                         while c_idx < row_c_end:
                                             uc = c_idx % n_unit_cols_rt
-                                            col_in_512 = (
-                                                uc * fx.Int32(512)
-                                                + lane_mod32 * fx.Int32(16)
-                                            )
+                                            col_in_512 = uc * fx.Int32(
+                                                512
+                                            ) + lane_mod32 * fx.Int32(16)
                                             dst_soff = (
                                                 unit_row * dst_pitch
                                                 + uc * fx.Int32(cfg.wire_unit_bytes)
@@ -4384,6 +4754,7 @@ def compile_combine_epi_8w(cfg: CombineEpiConfig):
                                                 topk=cfg.topk,
                                                 p_dtype=cfg.p_dtype,
                                                 p_streaming_nt=cfg.p_streaming_nt,
+                                                ep_size=cfg.ep_size,
                                             )
                                             _encode_int4_block_to_dst(
                                                 a0_t,
@@ -4398,13 +4769,11 @@ def compile_combine_epi_8w(cfg: CombineEpiConfig):
                                 else:
                                     while c_idx < row_c_end:
                                         uc = c_idx % n_unit_cols_rt
-                                        col_in_512 = (
-                                            uc * fx.Int32(512)
-                                            + lane_mod32 * fx.Int32(16)
-                                        )
-                                        dst_soff = (
-                                            unit_row * dst_pitch
-                                            + uc * fx.Int32(cfg.wire_unit_bytes)
+                                        col_in_512 = uc * fx.Int32(
+                                            512
+                                        ) + lane_mod32 * fx.Int32(16)
+                                        dst_soff = unit_row * dst_pitch + uc * fx.Int32(
+                                            cfg.wire_unit_bytes
                                         )
                                         acc0 = [fx.Float32(0.0)] * 16
                                         acc1 = [fx.Float32(0.0)] * 16
@@ -4466,9 +4835,9 @@ def compile_combine_epi_8w(cfg: CombineEpiConfig):
                                     peer_ipc_va_t = isa.agent_ld_u64(
                                         peer_ipc_tab_va + fx.Int64(b) * fx.Int64(8)
                                     )
-                                    send_band_va_t = send_buf_w + fx.Int64(b) * fx.Int64(
-                                        l_rows_unit
-                                    ) * fx.Int64(rect_x_rt)
+                                    send_band_va_t = send_buf_w + fx.Int64(
+                                        b
+                                    ) * fx.Int64(l_rows_unit) * fx.Int64(rect_x_rt)
                                     _trigger_band_transport(
                                         peer_rank=b,
                                         rank_i32=rank_i32,
@@ -4534,8 +4903,7 @@ def compile_combine_epi_8w(cfg: CombineEpiConfig):
                 w_cur = fx.Int32(0)
                 while w_cur < fx.Int32(cfg.n_win):
                     p_in_w = (
-                        p_in_va
-                        + fx.Int64(w_cur) * fx.Int64(m_part_rows) * p_win_stride
+                        p_in_va + fx.Int64(w_cur) * fx.Int64(m_part_rows) * p_win_stride
                     )
                     s8_in_w = (
                         s8_in_va
@@ -5013,7 +5381,7 @@ def compile_output_ag_8w(cfg: CombineEpiConfig):
                                 fx.Int64(cl.IPC_COND_FLAGS_BASE)
                                 + (
                                     (fx.Int64(slot) * fx.Int64(8) + fx.Int64(p_i32))
-                                    * fx.Int64(32)
+                                    * fx.Int64(cl.MAX_IPC_SUB_IDX)
                                     + fx.Int64(31)
                                 )
                                 * fx.Int64(4)
@@ -5033,7 +5401,7 @@ def compile_output_ag_8w(cfg: CombineEpiConfig):
                             fx.Int64(cl.IPC_COND_FLAGS_BASE)
                             + (
                                 (fx.Int64(slot) * fx.Int64(8) + fx.Int64(p_i32))
-                                * fx.Int64(32)
+                                * fx.Int64(cl.MAX_IPC_SUB_IDX)
                                 + fx.Int64(31)
                             )
                             * fx.Int64(4)
@@ -5298,11 +5666,19 @@ def emit_prenorm_win_int4_ag_reduce_win_8w(
     cfg: CombineEpiConfig,
     ag_slot0_off: int,
     ag_slot_bytes: int,
+    ag_wire_format: str | None = None,
 ) -> None:
-    """Decode & sum 1st-hop INT4 window in registers, re-encode to ag_self, and fire 1D AG on q_sub=1."""
+    """Decode & sum 1st-hop window in registers, re-encode to ag_self (INT4 or MXFP8), and fire 1D AG on q_sub=1."""
+    eff_ag_fmt = cfg.ag_wire_format if ag_wire_format is None else ag_wire_format
+    if eff_ag_fmt not in ("int4", "mxfp8"):
+        raise ValueError(f"Unsupported ag_wire_format={eff_ag_fmt!r}")
+    ag_blk_bytes = cl.INT4_BLOCK_BYTES if eff_ag_fmt == "int4" else AG_MXFP8_BLOCK_BYTES
+
     tid = fx.Int32(gpu.thread_id("x"))
     wave_in_wg = tid // fx.Int32(64)
     lane = tid % fx.Int32(64)
+    lane_mod32 = lane & fx.Int32(31)
+    is_hi_pair = lane >= fx.Int32(32)
     lds_wave_base = lds_base_i32 + wave_in_wg * fx.Int32(_INT4_LDS_STRIDE_PER_WAVE)
 
     l_rows_u = (l_rows_i32 + fx.Int32(3)) // fx.Int32(4)
@@ -5313,19 +5689,80 @@ def emit_prenorm_win_int4_ag_reduce_win_8w(
     total_tasks = valid_u_rows * chunks_w
 
     inbox_rsrc = isa.buf_rsrc(comb_inbox_slot_va, 0x7FFFF000)
-    ag_self_win_va = ag_self_va + fx.Int64(l_rows_u) * fx.Int64(
-        chunk_off_w
-    ) * fx.Int64(cl.INT4_BLOCK_BYTES)
-    ag_self_win_bytes = valid_u_rows * chunks_w * fx.Int32(cl.INT4_BLOCK_BYTES)
+    ag_self_win_va = ag_self_va + fx.Int64(l_rows_u) * fx.Int64(chunk_off_w) * fx.Int64(
+        ag_blk_bytes
+    )
+    ag_self_win_bytes = valid_u_rows * chunks_w * fx.Int32(ag_blk_bytes)
     ag_self_rsrc = isa.buf_rsrc(ag_self_win_va, ag_self_win_bytes)
 
-    nib_off_0 = lane * fx.Int32(8)
-    nib_off_1 = fx.Int32(512) + lane * fx.Int32(8)
-    gb_off_0 = fx.Int32(1024) + (lane >> fx.Int32(2)) * fx.Int32(4)
-    gb_off_1 = fx.Int32(1088) + (lane >> fx.Int32(2)) * fx.Int32(4)
-    ew_off_0 = fx.Int32(1152) + (lane >> fx.Int32(5)) * fx.Int32(4)
-    ew_off_1 = fx.Int32(1160) + (lane >> fx.Int32(5)) * fx.Int32(4)
-    gb_shift = (lane & fx.Int32(3)) * fx.Int32(8)
+    r_sub01 = is_hi_pair.select(fx.Int32(1), fx.Int32(0))
+    r_sub23 = is_hi_pair.select(fx.Int32(3), fx.Int32(2))
+
+    # Fast 2-load/peer INT4 reader constants (ds_bpermute + readlane(8/40))
+    is_gb_lane = lane_mod32 < fx.Int32(8)
+    is_ew_lane = lane_mod32 == fx.Int32(8)
+    gb_bperm_idx = ((lane & fx.Int32(32)) + (lane_mod32 >> fx.Int32(2))) << fx.Int32(2)
+    gb_shift = (lane_mod32 & fx.Int32(3)) << fx.Int32(3)
+    nib_voff_0 = r_sub01 * fx.Int32(256) + lane_mod32 * fx.Int32(8)
+    nib_voff_1 = r_sub23 * fx.Int32(256) + lane_mod32 * fx.Int32(8)
+    meta_voff_0 = is_gb_lane.select(
+        fx.Int32(1024) + r_sub01 * fx.Int32(32) + lane_mod32 * fx.Int32(4),
+        is_ew_lane.select(
+            fx.Int32(1152) + r_sub01 * fx.Int32(4), fx.Int32(cl.DROP_OFF)
+        ),
+    )
+    meta_voff_1 = is_gb_lane.select(
+        fx.Int32(1024) + r_sub23 * fx.Int32(32) + lane_mod32 * fx.Int32(4),
+        is_ew_lane.select(
+            fx.Int32(1152) + r_sub23 * fx.Int32(4), fx.Int32(cl.DROP_OFF)
+        ),
+    )
+
+    def _decode_int4_pair_pk(raw_pair):
+        acc_pk = [fx.full(2, 0.0, fx.Float32)] * 8
+        n_pipe_gb = 2 if cfg.world >= 2 else 1
+        gb_q = [
+            fx.Int32(
+                rocdl.ds_bpermute(
+                    T.i32, gb_bperm_idx.ir_value(), raw_pair[g][1].ir_value()
+                )
+            )
+            for g in fx.range_constexpr(n_pipe_gb)
+        ]
+        with fx.fastmath("contract"):
+            for g in fx.range_constexpr(cfg.world):
+                nib_v2, meta_dw = raw_pair[g]
+                gb_dw = gb_q[g & 1] if fx.const_expr(n_pipe_gb == 2) else gb_q[0]
+                if fx.const_expr(g + n_pipe_gb < cfg.world):
+                    gb_q[g & 1] = fx.Int32(
+                        rocdl.ds_bpermute(
+                            T.i32,
+                            gb_bperm_idx.ir_value(),
+                            raw_pair[g + n_pipe_gb][1].ir_value(),
+                        )
+                    )
+                ew_lo = fx.Int32(rocdl.readlane(T.i32, meta_dw.ir_value(), 8))
+                ew_hi = fx.Int32(rocdl.readlane(T.i32, meta_dw.ir_value(), 40))
+                ew_val = is_hi_pair.select(ew_hi, ew_lo)
+                gb = (gb_dw >> gb_shift) & fx.Int32(0xFF)
+                step = _decode_step16d_f32(gb, ew_val)
+                step_pk = fx.Vector.from_elements([step, step], fx.Float32)
+                raw_pk = _decode_int4x8_raw_pk(
+                    fx.Int32(nib_v2[0])
+                ) + _decode_int4x8_raw_pk(fx.Int32(nib_v2[1]))
+                for j in fx.range_constexpr(8):
+                    if fx.const_expr(g == 0):
+                        acc_pk[j] = raw_pk[j] * step_pk
+                    else:
+                        acc_pk[j] = acc_pk[j] + raw_pk[j] * step_pk
+        return acc_pk
+
+    # MXFP8 1st-hop reader constants (16 elems/lane, half-wave per row)
+    is_mxfp8_sc_lane = lane_mod32 < fx.Int32(4)
+    mxfp8_sc_bperm_idx = (
+        (lane & fx.Int32(32)) + (lane_mod32 >> fx.Int32(3))
+    ) << fx.Int32(2)
+    mxfp8_sc_shift = ((lane_mod32 >> fx.Int32(1)) & fx.Int32(3)) << fx.Int32(3)
 
     task_idx = wave_id_i32
     while task_idx < total_tasks:
@@ -5333,71 +5770,159 @@ def emit_prenorm_win_int4_ag_reduce_win_8w(
         c_w = task_idx % chunks_w
         chunk_idx = chunk_off_w + c_w
 
-        raw_peers = []
-        for g in fx.range_constexpr(cfg.world):
-            blk_soff = (fx.Int32(g) * l_rows_u + row_u) * fx.Int32(
-                cfg.d_wire_pitch
-            ) + chunk_idx * fx.Int32(cl.INT4_BLOCK_BYTES)
-            nib0 = isa.buf_load_v2i32(inbox_rsrc, nib_off_0, blk_soff, aux=isa.AUX_SYS)
-            nib1 = isa.buf_load_v2i32(inbox_rsrc, nib_off_1, blk_soff, aux=isa.AUX_SYS)
-            gb0_dw = isa.buf_load_i32(inbox_rsrc, gb_off_0, blk_soff, aux=isa.AUX_SYS)
-            gb1_dw = isa.buf_load_i32(inbox_rsrc, gb_off_1, blk_soff, aux=isa.AUX_SYS)
-            ew0 = isa.buf_load_i32(inbox_rsrc, ew_off_0, blk_soff, aux=isa.AUX_SYS)
-            ew1 = isa.buf_load_i32(inbox_rsrc, ew_off_1, blk_soff, aux=isa.AUX_SYS)
-            raw_peers.append((nib0, nib1, gb0_dw, gb1_dw, ew0, ew1))
-
-        isa.wait_vmcnt(0)
-        rocdl.sched_barrier(0)
-
-        acc0_pk = [fx.full(2, 0.0, fx.Float32)] * 8
-        acc1_pk = [fx.full(2, 0.0, fx.Float32)] * 8
-        with fx.fastmath("contract"):
+        if fx.const_expr(cfg.wire_format == "int4"):
+            raw_p0 = []
             for g in fx.range_constexpr(cfg.world):
-                nib0, nib1, gb0_dw, gb1_dw, ew0, ew1 = raw_peers[g]
-                gb0 = (gb0_dw >> gb_shift) & fx.Int32(0xFF)
-                gb1 = (gb1_dw >> gb_shift) & fx.Int32(0xFF)
-                step0 = _decode_step16d_f32(gb0, ew0)
-                step1 = _decode_step16d_f32(gb1, ew1)
-                step0_pk = fx.Vector.from_elements([step0, step0], fx.Float32)
-                step1_pk = fx.Vector.from_elements([step1, step1], fx.Float32)
-                raw0 = _decode_int4x8_raw_pk(
-                    fx.Int32(nib0[0])
-                ) + _decode_int4x8_raw_pk(fx.Int32(nib0[1]))
-                raw1 = _decode_int4x8_raw_pk(
-                    fx.Int32(nib1[0])
-                ) + _decode_int4x8_raw_pk(fx.Int32(nib1[1]))
-                for j in fx.range_constexpr(8):
-                    if fx.const_expr(g == 0):
-                        acc0_pk[j] = raw0[j] * step0_pk
-                        acc1_pk[j] = raw1[j] * step1_pk
-                    else:
-                        acc0_pk[j] = acc0_pk[j] + raw0[j] * step0_pk
-                        acc1_pk[j] = acc1_pk[j] + raw1[j] * step1_pk
+                blk_soff = (fx.Int32(g) * l_rows_u + row_u) * fx.Int32(
+                    cfg.d_wire_pitch
+                ) + chunk_idx * fx.Int32(cl.INT4_BLOCK_BYTES)
+                nib0 = isa.buf_load_v2i32(
+                    inbox_rsrc, nib_voff_0, blk_soff, aux=isa.AUX_SYS
+                )
+                meta0 = isa.buf_load_i32(
+                    inbox_rsrc, meta_voff_0, blk_soff, aux=isa.AUX_SYS
+                )
+                raw_p0.append((nib0, meta0))
+
+            # Overlap Pair 1's 2*world loads while decoding Pair 0
+            raw_p1 = []
+            for g in fx.range_constexpr(cfg.world):
+                blk_soff = (fx.Int32(g) * l_rows_u + row_u) * fx.Int32(
+                    cfg.d_wire_pitch
+                ) + chunk_idx * fx.Int32(cl.INT4_BLOCK_BYTES)
+                nib1 = isa.buf_load_v2i32(
+                    inbox_rsrc, nib_voff_1, blk_soff, aux=isa.AUX_SYS
+                )
+                meta1 = isa.buf_load_i32(
+                    inbox_rsrc, meta_voff_1, blk_soff, aux=isa.AUX_SYS
+                )
+                raw_p1.append((nib1, meta1))
+
+            rocdl.sched_barrier(0)
+            isa.wait_vmcnt(cfg.world * 2)
+            rocdl.sched_barrier(0)
+            acc0_pk = _decode_int4_pair_pk(raw_p0)
+            rocdl.sched_barrier(0)
+            isa.wait_vmcnt(0)
+            rocdl.sched_barrier(0)
+            acc1_pk = _decode_int4_pair_pk(raw_p1)
+        else:
+            # 1st-hop MXFP8 (wire_unit_rows == 1, 528 B/chunk)
+            row01 = row_u * fx.Int32(4) + r_sub01
+            row23 = row_u * fx.Int32(4) + r_sub23
+            v01 = row01 < valid_owner_rows_i32
+            v23 = row23 < valid_owner_rows_i32
+            fp8_voff0 = v01.select(lane_mod32 * fx.Int32(16), fx.Int32(cl.DROP_OFF))
+            sc_voff0 = (v01 & is_mxfp8_sc_lane).select(
+                fx.Int32(512) + lane_mod32 * fx.Int32(4), fx.Int32(cl.DROP_OFF)
+            )
+            fp8_voff1 = v23.select(lane_mod32 * fx.Int32(16), fx.Int32(cl.DROP_OFF))
+            sc_voff1 = (v23 & is_mxfp8_sc_lane).select(
+                fx.Int32(512) + lane_mod32 * fx.Int32(4), fx.Int32(cl.DROP_OFF)
+            )
+            c_off_m = chunk_idx * fx.Int32(cl.MXFP8_CHUNK_BYTES)
+            raw_m0 = []
+            raw_m1 = []
+            for g in fx.range_constexpr(cfg.world):
+                soff0 = (fx.Int32(g) * l_rows_i32 + row01) * fx.Int32(
+                    cfg.d_wire_pitch
+                ) + c_off_m
+                soff1 = (fx.Int32(g) * l_rows_i32 + row23) * fx.Int32(
+                    cfg.d_wire_pitch
+                ) + c_off_m
+                raw_m0.append(
+                    (
+                        isa.buf_load_v4i32(
+                            inbox_rsrc, fp8_voff0, soff0, aux=isa.AUX_SYS
+                        ),
+                        isa.buf_load_i32(inbox_rsrc, sc_voff0, soff0, aux=isa.AUX_SYS),
+                    )
+                )
+                raw_m1.append(
+                    (
+                        isa.buf_load_v4i32(
+                            inbox_rsrc, fp8_voff1, soff1, aux=isa.AUX_SYS
+                        ),
+                        isa.buf_load_i32(inbox_rsrc, sc_voff1, soff1, aux=isa.AUX_SYS),
+                    )
+                )
+            isa.wait_vmcnt(0)
+            rocdl.sched_barrier(0)
+            acc0_pk = [fx.full(2, 0.0, fx.Float32)] * 8
+            acc1_pk = [fx.full(2, 0.0, fx.Float32)] * 8
+            for g in fx.range_constexpr(cfg.world):
+                v4_0, sc_0 = raw_m0[g]
+                sc_b0 = fx.Int32(
+                    rocdl.ds_bpermute(
+                        T.i32, mxfp8_sc_bperm_idx.ir_value(), sc_0.ir_value()
+                    )
+                )
+                e8m0_0 = (sc_b0 >> mxfp8_sc_shift) & fx.Int32(0xFF)
+                sc_f0 = (e8m0_0 << fx.Int32(23)).bitcast(fx.Float32).ir_value()
+                for i in fx.range_constexpr(4):
+                    w = fx.Int32(v4_0[i]).ir_value()
+                    v_lo = fx.Vector(
+                        rocdl.cvt_scalef32_pk_f32_fp8(T.vec(2, T.f32), w, sc_f0, False)
+                    )
+                    v_hi = fx.Vector(
+                        rocdl.cvt_scalef32_pk_f32_fp8(T.vec(2, T.f32), w, sc_f0, True)
+                    )
+                    acc0_pk[2 * i] = acc0_pk[2 * i] + v_lo
+                    acc0_pk[2 * i + 1] = acc0_pk[2 * i + 1] + v_hi
+
+                v4_1, sc_1 = raw_m1[g]
+                sc_b1 = fx.Int32(
+                    rocdl.ds_bpermute(
+                        T.i32, mxfp8_sc_bperm_idx.ir_value(), sc_1.ir_value()
+                    )
+                )
+                e8m0_1 = (sc_b1 >> mxfp8_sc_shift) & fx.Int32(0xFF)
+                sc_f1 = (e8m0_1 << fx.Int32(23)).bitcast(fx.Float32).ir_value()
+                for i in fx.range_constexpr(4):
+                    w = fx.Int32(v4_1[i]).ir_value()
+                    v_lo = fx.Vector(
+                        rocdl.cvt_scalef32_pk_f32_fp8(T.vec(2, T.f32), w, sc_f1, False)
+                    )
+                    v_hi = fx.Vector(
+                        rocdl.cvt_scalef32_pk_f32_fp8(T.vec(2, T.f32), w, sc_f1, True)
+                    )
+                    acc1_pk[2 * i] = acc1_pk[2 * i] + v_lo
+                    acc1_pk[2 * i + 1] = acc1_pk[2 * i + 1] + v_hi
 
         acc0 = [fx.Float32(acc0_pk[i // 2][i % 2]) for i in range(16)]
         acc1 = [fx.Float32(acc1_pk[i // 2][i % 2]) for i in range(16)]
-        dst_soff = (row_u * chunks_w + c_w) * fx.Int32(cl.INT4_BLOCK_BYTES)
-        _encode_int4_block_to_dst(
-            tuple(acc0),
-            tuple(acc1),
-            lane,
-            lds_wave_base,
-            ag_self_rsrc,
-            dst_soff,
-            aux=isa.AUX_SYS,
-        )
+        dst_soff = (row_u * chunks_w + c_w) * fx.Int32(ag_blk_bytes)
+        if fx.const_expr(eff_ag_fmt == "int4"):
+            _encode_int4_block_to_dst(
+                tuple(acc0),
+                tuple(acc1),
+                lane,
+                lds_wave_base,
+                ag_self_rsrc,
+                dst_soff,
+                aux=isa.AUX_SYS,
+            )
+        else:
+            _encode_mxfp8_block4_to_dst(
+                tuple(acc0),
+                tuple(acc1),
+                lane,
+                ag_self_rsrc,
+                dst_soff,
+                aux=isa.AUX_SYS,
+            )
         task_idx = task_idx + fx.Int32(num_waves)
 
     isa.wait_vmcnt(0)
     if lane == fx.Int32(0):
-        red_done_va = ctrl_slot_va + fx.Int64(
-            (cl.CTRL_RED_DONE_BASE + win_idx_i32) * 4
-        )
+        red_done_va = ctrl_slot_va + fx.Int64((cl.CTRL_RED_DONE_BASE + win_idx_i32) * 4)
         prev_red = isa.agent_atomic_add_i32(red_done_va, fx.Int32(1))
-        if (prev_red + fx.Int32(1)) == fx.Int32(num_waves):
+        if ((prev_red + fx.Int32(1)) == fx.Int32(num_waves)) & (
+            handles_va != fx.Int64(0)
+        ):
             slot = epoch_i32 & fx.Int32(1)
             epoch_u64 = fx.Int64(fx.Uint32(epoch_i32))
-            nbytes_w = valid_u_rows * chunks_w * fx.Int32(cl.INT4_BLOCK_BYTES)
+            nbytes_w = valid_u_rows * chunks_w * fx.Int32(ag_blk_bytes)
             for p in fx.range_constexpr(cfg.world):
                 p_i32 = fx.Int32(p)
                 if p_i32 != rank_i32:
@@ -5412,7 +5937,7 @@ def emit_prenorm_win_int4_ag_reduce_win_8w(
                     p_dst_win_va = p_slot_va + (
                         fx.Int64(rank_i32) * fx.Int64(l_rows_u) * fx.Int64(n_chunks_all)
                         + fx.Int64(l_rows_u) * fx.Int64(chunk_off_w)
-                    ) * fx.Int64(cl.INT4_BLOCK_BYTES)
+                    ) * fx.Int64(ag_blk_bytes)
                     p_flag_va = (
                         p_ipc_va
                         + (
@@ -5458,32 +5983,40 @@ def emit_prenorm_win_int4_ag_coop8_epi_8w(
     *,
     cfg: CombineEpiConfig,
     num_wgs: int = cl.NUM_CUS,
+    ag_wire_format: str | None = None,
 ) -> None:
-    """All-ranks local coop8 INT4 decode + RMSNorm (+ optional residual add) overlapping AG(w_fin)."""
+    """All-ranks local coop8 INT4/MXFP8 decode + raw_bf16/rmsnorm/add_rmsnorm overlapping AG(w_fin)."""
+    eff_ag_fmt = cfg.ag_wire_format if ag_wire_format is None else ag_wire_format
+    if eff_ag_fmt not in ("int4", "mxfp8"):
+        raise ValueError(f"Unsupported ag_wire_format={eff_ag_fmt!r}")
+    ag_blk_bytes = cl.INT4_BLOCK_BYTES if eff_ag_fmt == "int4" else AG_MXFP8_BLOCK_BYTES
+    win_widths = cfg.windows if cfg.windows is not None else (cfg.bd_win,) * cfg.n_win
+
     tid = fx.Int32(gpu.thread_id("x"))
     wg_x = fx.Int32(gpu.block_id("x"))
     wave_in_wg = tid // fx.Int32(64)
     lane = tid % fx.Int32(64)
 
-    wt_bytes = cfg.model_dim * 2
-    lds_wt_base = lds_base_i32
-    lds_sq_base = lds_wt_base + fx.Int32(wt_bytes)
-    lds_wfin_flag = lds_sq_base + fx.Int32(32)
+    # Double-buffered 8-wave sq_sum (64 B LDS total)
+    lds_sq_base = lds_base_i32
 
-    if tid == fx.Int32(0):
-        _lds_store_i32(lds_wfin_flag, fx.Int32(0))
+    n_chunks = cfg.model_dim // 512
+    n_chunks_pre = (cfg.model_dim - win_widths[-1]) // 512
+    max_cpw = (n_chunks + 7) // 8
+    l_rows_u = (l_rows_i32 + fx.Int32(3)) // fx.Int32(4)
 
-    wt_rsrc = isa.buf_rsrc(norm_weight_va, wt_bytes)
-    step_bytes = cl.BLOCK_THREADS * 16
-    wt_loads = []
-    for off_base in fx.range_constexpr(0, wt_bytes, step_bytes):
-        byte_off = fx.Int32(off_base) + tid * fx.Int32(16)
-        wt_voff = (byte_off < fx.Int32(wt_bytes)).select(
-            byte_off, fx.Int32(cl.DROP_OFF)
-        )
-        wt_loads.append(
-            (byte_off, isa.buf_load_v4i32(wt_rsrc, wt_voff, 0, aux=isa.AUX_NONE))
-        )
+    # Preload each wave's own norm_weight vectors directly from L1/L2 while wave 0 waits on AG(0..n_win-2)
+    z_v4 = fx.full(4, 0, fx.Int32)
+    wt_vecs = []
+    if fx.const_expr(cfg.epi_mode != "raw_bf16"):
+        wt_rsrc = isa.buf_rsrc(norm_weight_va, cfg.model_dim * 2)
+        for k in fx.range_constexpr(max_cpw):
+            ck = fx.Int32(k * 8) + wave_in_wg
+            wt_voff = (ck < fx.Int32(n_chunks)).select(
+                ck * fx.Int32(1024) + lane * fx.Int32(16),
+                fx.Int32(cl.DROP_OFF),
+            )
+            wt_vecs.append(isa.buf_load_v4i32(wt_rsrc, wt_voff, 0, aux=isa.AUX_NONE))
 
     if wave_in_wg == fx.Int32(0):
         for w_pre in fx.range_constexpr(cfg.n_win - 1):
@@ -5499,15 +6032,7 @@ def emit_prenorm_win_int4_ag_coop8_epi_8w(
             )
 
     isa.wait_vmcnt(0)
-    for byte_off, v4_wt in wt_loads:
-        if byte_off < fx.Int32(wt_bytes):
-            _lds_store_v4i32(lds_wt_base + byte_off, v4_wt)
     isa.s_barrier()
-
-    n_chunks = cfg.model_dim // 512
-    n_chunks_pre = (cfg.model_dim - cfg.windows[-1]) // 512
-    max_cpw = (n_chunks + 7) // 8
-    l_rows_u = (l_rows_i32 + fx.Int32(3)) // fx.Int32(4)
 
     eff_valid_per_rank = (
         (valid_rows_per_rank_i32 >= fx.Int32(0)).select(
@@ -5518,13 +6043,13 @@ def emit_prenorm_win_int4_ag_coop8_epi_8w(
     )
     owner_stride = eff_valid_per_rank if cfg.input_sp else l_rows_i32
     total_out_rows = (
-        (fx.Int32(cfg.world) * eff_valid_per_rank) if cfg.input_sp else t_global_i32
+        _i32_min(fx.Int32(cfg.world) * eff_valid_per_rank, t_global_i32)
+        if cfg.input_sp
+        else t_global_i32
     )
 
     ag_inbox_rsrc = isa.buf_rsrc(ag_inbox_slot_va, 0x7FFFF000)
-    out_rsrc = isa.buf_rsrc(
-        out_va, total_out_rows * fx.Int32(cfg.model_dim * 2)
-    )
+    out_rsrc = isa.buf_rsrc(out_va, total_out_rows * fx.Int32(cfg.model_dim * 2))
     res_in_rsrc = (
         isa.buf_rsrc(residual_va, total_out_rows * fx.Int32(cfg.model_dim * 2))
         if cfg.epi_mode == "add_rmsnorm"
@@ -5535,19 +6060,27 @@ def emit_prenorm_win_int4_ag_coop8_epi_8w(
         if cfg.epi_mode == "add_rmsnorm"
         else out_rsrc
     )
+    has_res_out = residual_out_va != fx.Int64(0)
 
     # Precompute window chunk offsets at compile time
     win_chunk_offs = []
     cur_c = 0
-    for bd_w in cfg.windows:
+    for bd_w in win_widths:
         win_chunk_offs.append((cur_c, bd_w // 512))
         cur_c += bd_w // 512
 
     one_pk = fx.full(2, 1.0, fx.Float32)
 
-    def _blk_soff(
-        owner_peer: fx.Int32, row_u: fx.Int32, c_rt: fx.Int32
-    ) -> fx.Int32:
+    # Fast 2-load/chunk ag_inbox reader constants
+    is_gb_lane = lane < fx.Int32(8)
+    is_ew_lane = lane == fx.Int32(8)
+    gb_bperm_idx = (lane >> fx.Int32(3)) << fx.Int32(2)
+    gb_shift = ((lane >> fx.Int32(1)) & fx.Int32(3)) << fx.Int32(3)
+    is_sc_lane = lane < fx.Int32(4)
+    sc_bperm_idx = (lane >> fx.Int32(4)) << fx.Int32(2)
+    sc_shift = ((lane >> fx.Int32(2)) & fx.Int32(3)) << fx.Int32(3)
+
+    def _blk_soff(owner_peer: fx.Int32, row_u: fx.Int32, c_rt: fx.Int32) -> fx.Int32:
         win_c_off = fx.Int32(0)
         win_chunks = fx.Int32(win_chunk_offs[0][1])
         for w_idx in fx.range_constexpr(1, cfg.n_win):
@@ -5560,273 +6093,433 @@ def emit_prenorm_win_int4_ag_coop8_epi_8w(
             + l_rows_u * win_c_off
             + row_u * win_chunks
             + (c_rt - win_c_off)
-        ) * fx.Int32(cl.INT4_BLOCK_BYTES)
+        ) * fx.Int32(ag_blk_bytes)
 
-    # Preload wave's norm_weight v4i32 vectors from LDS once
-    wt_vecs = []
-    for k in fx.range_constexpr(max_cpw):
-        ck = fx.Int32(k * 8) + wave_in_wg
-        safe_ck = (ck < fx.Int32(n_chunks)).select(ck, fx.Int32(0))
-        wt_vecs.append(
-            _lds_load_v4i32(lds_wt_base + safe_ck * fx.Int32(1024) + lane * fx.Int32(16))
+    def _issue_ag_chunk(
+        owner_peer: fx.Int32,
+        row_u: fx.Int32,
+        row_in_blk: fx.Int32,
+        c_rt: fx.Int32,
+    ):
+        blk_soff = _blk_soff(owner_peer, row_u, c_rt)
+        if fx.const_expr(eff_ag_fmt == "int4"):
+            nib_voff = row_in_blk * fx.Int32(256) + lane * fx.Int32(4)
+            meta_voff = is_gb_lane.select(
+                fx.Int32(1024) + row_in_blk * fx.Int32(32) + lane * fx.Int32(4),
+                is_ew_lane.select(
+                    fx.Int32(1152) + row_in_blk * fx.Int32(4),
+                    fx.Int32(cl.DROP_OFF),
+                ),
+            )
+            return (
+                isa.buf_load_i32(ag_inbox_rsrc, nib_voff, blk_soff, aux=isa.AUX_SYS),
+                isa.buf_load_i32(ag_inbox_rsrc, meta_voff, blk_soff, aux=isa.AUX_SYS),
+            )
+        fp8_voff = row_in_blk * fx.Int32(512) + lane * fx.Int32(8)
+        sc_voff = is_sc_lane.select(
+            fx.Int32(2048) + row_in_blk * fx.Int32(16) + lane * fx.Int32(4),
+            fx.Int32(cl.DROP_OFF),
         )
-    isa.wait_lgkmcnt(0)
+        return (
+            isa.buf_load_v2i32(ag_inbox_rsrc, fp8_voff, blk_soff, aux=isa.AUX_SYS),
+            isa.buf_load_i32(ag_inbox_rsrc, sc_voff, blk_soff, aux=isa.AUX_SYS),
+        )
 
-    r_out = wg_x
-    while r_out < total_out_rows:
-        owner_peer = r_out // owner_stride
-        owner_r = r_out % owner_stride
-        row_u = owner_r // fx.Int32(4)
-        row_in_blk = owner_r % fx.Int32(4)
-        out_row_soff = r_out * fx.Int32(cfg.model_dim * 2)
+    def _decode_ag_chunk_pk(raw_c):
+        if fx.const_expr(eff_ag_fmt == "int4"):
+            nib_dw, meta_dw = raw_c
+            gb_dw = fx.Int32(
+                rocdl.ds_bpermute(T.i32, gb_bperm_idx.ir_value(), meta_dw.ir_value())
+            )
+            ew_val = fx.Int32(rocdl.readlane(T.i32, meta_dw.ir_value(), 8))
+            gb = (gb_dw >> gb_shift) & fx.Int32(0xFF)
+            step16d = _decode_step16d_f32(gb, ew_val)
+            step_pk = fx.Vector.from_elements([step16d, step16d], fx.Float32)
+            raw_pk = _decode_int4x8_raw_pk(nib_dw)
+            return [raw_pk[j] * step_pk for j in fx.range_constexpr(4)]
+        fp8_v2, sc_dw = raw_c
+        sc_b = fx.Int32(
+            rocdl.ds_bpermute(T.i32, sc_bperm_idx.ir_value(), sc_dw.ir_value())
+        )
+        e8m0 = (sc_b >> sc_shift) & fx.Int32(0xFF)
+        sc = (e8m0 << fx.Int32(23)).bitcast(fx.Float32).ir_value()
+        w0 = fx.Int32(fp8_v2[0]).ir_value()
+        w1 = fx.Int32(fp8_v2[1]).ir_value()
+        return [
+            fx.Vector(rocdl.cvt_scalef32_pk_f32_fp8(T.vec(2, T.f32), w0, sc, False)),
+            fx.Vector(rocdl.cvt_scalef32_pk_f32_fp8(T.vec(2, T.f32), w0, sc, True)),
+            fx.Vector(rocdl.cvt_scalef32_pk_f32_fp8(T.vec(2, T.f32), w1, sc, False)),
+            fx.Vector(rocdl.cvt_scalef32_pk_f32_fp8(T.vec(2, T.f32), w1, sc, True)),
+        ]
 
-        vec_k0 = fx.full(8, 0.0, fx.Float32)
-        vec_k1 = fx.full(8, 0.0, fx.Float32)
-        sq_w = fx.Float32(0.0)
+    def _apply_res_ag(acc_c, v4_res, c_rt: fx.Int32, row_soff: fx.Int32):
+        res_words: list[fx.Int32] = []
+        out_acc = []
+        for w_i in fx.range_constexpr(4):
+            r_lo, r_hi = _unpack_bf16x2(fx.Int32(v4_res[w_i]))
+            r_pk = fx.Vector.from_elements([r_lo, r_hi], fx.Float32)
+            h_pk = acc_c[w_i] + r_pk
+            out_acc.append(h_pk)
+            res_words.append(_pack_bf16x2(fx.Float32(h_pk[0]), fx.Float32(h_pk[1])))
+        if has_res_out:
+            isa.buf_store_v4i32(
+                fx.Vector.from_elements(res_words, fx.Int32),
+                res_out_rsrc,
+                c_rt * fx.Int32(1024) + lane * fx.Int32(16),
+                row_soff,
+                aux=isa.AUX_NT,
+            )
+        return out_acc
+
+    def _store_ag_out(
+        acc_c, c_rt: fx.Int32, row_soff: fx.Int32, v4_wt, rstd_pk
+    ) -> None:
+        out_words: list[fx.Int32] = []
+        if fx.const_expr(cfg.epi_mode == "raw_bf16"):
+            for w_i in fx.range_constexpr(4):
+                out_words.append(
+                    _pack_bf16x2(fx.Float32(acc_c[w_i][0]), fx.Float32(acc_c[w_i][1]))
+                )
+        else:
+            for w_i in fx.range_constexpr(4):
+                w_lo, w_hi = _unpack_bf16x2(fx.Int32(v4_wt[w_i]))
+                w_pk = fx.Vector.from_elements([w_lo, w_hi], fx.Float32)
+                if fx.const_expr(cfg.unit_offset_norm):
+                    w_pk = w_pk + one_pk
+                out_pk = (acc_c[w_i] * rstd_pk) * w_pk
+                out_words.append(
+                    _pack_bf16x2(fx.Float32(out_pk[0]), fx.Float32(out_pk[1]))
+                )
+        isa.buf_store_v4i32(
+            fx.Vector.from_elements(out_words, fx.Int32),
+            out_rsrc,
+            c_rt * fx.Int32(1024) + lane * fx.Int32(16),
+            row_soff,
+            aux=isa.AUX_NT,
+        )
+
+    c0 = wave_in_wg
+    has_c0 = c0 < fx.Int32(n_chunks)
+    c1 = wave_in_wg + fx.Int32(8)
+    has_c1 = c1 < fx.Int32(n_chunks)
+    z_acc = [fx.full(2, 0.0, fx.Float32)] * 4
+    z_raw_ag = (
+        (fx.Int32(0), fx.Int32(0))
+        if eff_ag_fmt == "int4"
+        else (fx.full(2, 0, fx.Int32), fx.Int32(0))
+    )
+    n_ag_loads_1c = 2 + (1 if cfg.epi_mode == "add_rmsnorm" else 0)
+    n_ag_loads_2c = 2 * n_ag_loads_1c
+
+    # Row 0 (peeled): overlaps pre-w_fin decode with AG(w_fin) arrival
+    if wg_x < total_out_rows:
+        owner_peer0 = wg_x // owner_stride
+        owner_r0 = wg_x % owner_stride
+        row_u0 = owner_r0 // fx.Int32(4)
+        row_in_blk0 = owner_r0 % fx.Int32(4)
+        out_row_soff0 = wg_x * fx.Int32(cfg.model_dim * 2)
+
+        acc0_0 = list(z_acc)
+        acc1_0 = list(z_acc)
+        sq_w0 = fx.Float32(0.0)
 
         # Stage 1: pre-w_fin chunks (0 .. n_chunks_pre - 1) while AG(w_fin) is in flight
-        c0 = wave_in_wg
-        c1 = wave_in_wg + fx.Int32(8)
         if fx.const_expr(n_chunks_pre > 0):
             if c0 < fx.Int32(n_chunks_pre):
-                raw0 = _issue_wire_8_loads(
-                    ag_inbox_rsrc,
-                    _blk_soff(owner_peer, row_u, c0),
-                    row_in_blk,
-                    lane,
-                    wire_format="int4",
-                )
-                if fx.const_expr(cfg.epi_mode == "add_rmsnorm"):
-                    v4_r0 = isa.buf_load_v4i32(
+                raw0 = _issue_ag_chunk(owner_peer0, row_u0, row_in_blk0, c0)
+                v4_r0 = (
+                    isa.buf_load_v4i32(
                         res_in_rsrc,
                         c0 * fx.Int32(1024) + lane * fx.Int32(16),
-                        out_row_soff,
+                        out_row_soff0,
                         aux=isa.AUX_NT,
                     )
+                    if fx.const_expr(cfg.epi_mode == "add_rmsnorm")
+                    else z_v4
+                )
                 isa.wait_vmcnt(0)
-                dec0 = _unpack_wire_8_loads(raw0, lane, wire_format="int4")
+                acc0_0 = _decode_ag_chunk_pk(raw0)
                 if fx.const_expr(cfg.epi_mode == "add_rmsnorm"):
-                    res_words0: list[fx.Int32] = []
-                    h_list0: list[fx.Float32] = []
-                    for w_i in fx.range_constexpr(4):
-                        r_lo, r_hi = _unpack_bf16x2(fx.Int32(v4_r0[w_i]))
-                        h_lo = dec0[2 * w_i] + r_lo
-                        h_hi = dec0[2 * w_i + 1] + r_hi
-                        h_list0.append(h_lo)
-                        h_list0.append(h_hi)
-                        res_words0.append(_pack_bf16x2(h_lo, h_hi))
-                    isa.buf_store_v4i32(
-                        fx.Vector.from_elements(res_words0, fx.Int32),
-                        res_out_rsrc,
-                        c0 * fx.Int32(1024) + lane * fx.Int32(16),
-                        out_row_soff,
-                        aux=isa.AUX_NT,
-                    )
-                    vec_k0 = fx.Vector.from_elements(h_list0, fx.Float32)
-                else:
-                    vec_k0 = fx.Vector.from_elements(dec0, fx.Float32)
-                for e in fx.range_constexpr(8):
-                    ve0 = fx.Float32(vec_k0[e])
-                    sq_w = sq_w + ve0 * ve0
+                    acc0_0 = _apply_res_ag(acc0_0, v4_r0, c0, out_row_soff0)
+                if fx.const_expr(cfg.epi_mode != "raw_bf16"):
+                    for j in fx.range_constexpr(4):
+                        e0 = fx.Float32(acc0_0[j][0])
+                        e1 = fx.Float32(acc0_0[j][1])
+                        sq_w0 = sq_w0 + e0 * e0 + e1 * e1
 
-            if fx.const_expr(max_cpw > 1):
+            if fx.const_expr(max_cpw > 1):  # noqa: SIM102
                 if c1 < fx.Int32(n_chunks_pre):
-                    raw1 = _issue_wire_8_loads(
-                        ag_inbox_rsrc,
-                        _blk_soff(owner_peer, row_u, c1),
-                        row_in_blk,
-                        lane,
-                        wire_format="int4",
-                    )
-                    if fx.const_expr(cfg.epi_mode == "add_rmsnorm"):
-                        v4_r1 = isa.buf_load_v4i32(
+                    raw1 = _issue_ag_chunk(owner_peer0, row_u0, row_in_blk0, c1)
+                    v4_r1 = (
+                        isa.buf_load_v4i32(
                             res_in_rsrc,
                             c1 * fx.Int32(1024) + lane * fx.Int32(16),
-                            out_row_soff,
+                            out_row_soff0,
                             aux=isa.AUX_NT,
                         )
-                    isa.wait_vmcnt(0)
-                    dec1 = _unpack_wire_8_loads(raw1, lane, wire_format="int4")
-                    if fx.const_expr(cfg.epi_mode == "add_rmsnorm"):
-                        res_words1: list[fx.Int32] = []
-                        h_list1: list[fx.Float32] = []
-                        for w_i in fx.range_constexpr(4):
-                            r_lo, r_hi = _unpack_bf16x2(fx.Int32(v4_r1[w_i]))
-                            h_lo = dec1[2 * w_i] + r_lo
-                            h_hi = dec1[2 * w_i + 1] + r_hi
-                            h_list1.append(h_lo)
-                            h_list1.append(h_hi)
-                            res_words1.append(_pack_bf16x2(h_lo, h_hi))
-                        isa.buf_store_v4i32(
-                            fx.Vector.from_elements(res_words1, fx.Int32),
-                            res_out_rsrc,
-                            c1 * fx.Int32(1024) + lane * fx.Int32(16),
-                            out_row_soff,
-                            aux=isa.AUX_NT,
-                        )
-                        vec_k1 = fx.Vector.from_elements(h_list1, fx.Float32)
-                    else:
-                        vec_k1 = fx.Vector.from_elements(dec1, fx.Float32)
-                    for e in fx.range_constexpr(8):
-                        ve1 = fx.Float32(vec_k1[e])
-                        sq_w = sq_w + ve1 * ve1
-
-        # Stage 2: ensure w_fin AG + self reduction have arrived (cached in LDS)
-        if _lds_load_i32(lds_wfin_flag) == fx.Int32(0):
-            if wave_in_wg == fx.Int32(0):
-                if lane == fx.Int32(0):
-                    self_fin_va = ctrl_slot_va + fx.Int64(
-                        (cl.CTRL_RED_DONE_BASE + cfg.n_win - 1) * 4
+                        if fx.const_expr(cfg.epi_mode == "add_rmsnorm")
+                        else z_v4
                     )
-                    while isa.agent_ld_u32(self_fin_va) < fx.Int32(
-                        num_wgs * cl.WAVES_PER_WG
-                    ):
-                        rocdl.s_sleep(1)
-                sdma.wait_ipc_flags_sys(
-                    ipc_me_va,
-                    cl.PH_COMB_AG,
-                    fx.Int32(cfg.n_win - 1),
-                    rank_i32,
-                    epoch_i32,
-                    cfg.world,
-                    lane,
-                    err_va,
+                    isa.wait_vmcnt(0)
+                    acc1_0 = _decode_ag_chunk_pk(raw1)
+                    if fx.const_expr(cfg.epi_mode == "add_rmsnorm"):
+                        acc1_0 = _apply_res_ag(acc1_0, v4_r1, c1, out_row_soff0)
+                    if fx.const_expr(cfg.epi_mode != "raw_bf16"):
+                        for j in fx.range_constexpr(4):
+                            e0 = fx.Float32(acc1_0[j][0])
+                            e1 = fx.Float32(acc1_0[j][1])
+                            sq_w0 = sq_w0 + e0 * e0 + e1 * e1
+
+        # Stage 2: wait for w_fin AG + self reduction once per WG
+        if wave_in_wg == fx.Int32(0):
+            if lane == fx.Int32(0):
+                self_fin_va = ctrl_slot_va + fx.Int64(
+                    (cl.CTRL_RED_DONE_BASE + cfg.n_win - 1) * 4
                 )
-                if lane == fx.Int32(0):
-                    _lds_store_i32(lds_wfin_flag, fx.Int32(1))
-            isa.s_barrier()
+                while isa.agent_ld_u32(self_fin_va) < fx.Int32(
+                    num_wgs * cl.WAVES_PER_WG
+                ):
+                    rocdl.s_sleep(1)
+            sdma.wait_ipc_flags_sys(
+                ipc_me_va,
+                cl.PH_COMB_AG,
+                fx.Int32(cfg.n_win - 1),
+                rank_i32,
+                epoch_i32,
+                cfg.world,
+                lane,
+                err_va,
+            )
+        isa.s_barrier()
 
         # Stage 3: w_fin chunks (n_chunks_pre .. n_chunks - 1)
-        if (c0 >= fx.Int32(n_chunks_pre)) & (c0 < fx.Int32(n_chunks)):
-            raw0_f = _issue_wire_8_loads(
-                ag_inbox_rsrc,
-                _blk_soff(owner_peer, row_u, c0),
-                row_in_blk,
-                lane,
-                wire_format="int4",
-            )
-            if fx.const_expr(cfg.epi_mode == "add_rmsnorm"):
-                v4_rf0 = isa.buf_load_v4i32(
+        if (c0 >= fx.Int32(n_chunks_pre)) & has_c0:
+            raw0_f = _issue_ag_chunk(owner_peer0, row_u0, row_in_blk0, c0)
+            v4_rf0 = (
+                isa.buf_load_v4i32(
                     res_in_rsrc,
                     c0 * fx.Int32(1024) + lane * fx.Int32(16),
-                    out_row_soff,
+                    out_row_soff0,
                     aux=isa.AUX_NT,
                 )
+                if fx.const_expr(cfg.epi_mode == "add_rmsnorm")
+                else z_v4
+            )
             isa.wait_vmcnt(0)
-            dec0_f = _unpack_wire_8_loads(raw0_f, lane, wire_format="int4")
+            acc0_0 = _decode_ag_chunk_pk(raw0_f)
             if fx.const_expr(cfg.epi_mode == "add_rmsnorm"):
-                res_words0_f: list[fx.Int32] = []
-                h_list0_f: list[fx.Float32] = []
-                for w_i in fx.range_constexpr(4):
-                    r_lo, r_hi = _unpack_bf16x2(fx.Int32(v4_rf0[w_i]))
-                    h_lo = dec0_f[2 * w_i] + r_lo
-                    h_hi = dec0_f[2 * w_i + 1] + r_hi
-                    h_list0_f.append(h_lo)
-                    h_list0_f.append(h_hi)
-                    res_words0_f.append(_pack_bf16x2(h_lo, h_hi))
-                isa.buf_store_v4i32(
-                    fx.Vector.from_elements(res_words0_f, fx.Int32),
-                    res_out_rsrc,
-                    c0 * fx.Int32(1024) + lane * fx.Int32(16),
-                    out_row_soff,
-                    aux=isa.AUX_NT,
-                )
-                vec_k0 = fx.Vector.from_elements(h_list0_f, fx.Float32)
-            else:
-                vec_k0 = fx.Vector.from_elements(dec0_f, fx.Float32)
-            for e in fx.range_constexpr(8):
-                ve0 = fx.Float32(vec_k0[e])
-                sq_w = sq_w + ve0 * ve0
+                acc0_0 = _apply_res_ag(acc0_0, v4_rf0, c0, out_row_soff0)
+            if fx.const_expr(cfg.epi_mode != "raw_bf16"):
+                for j in fx.range_constexpr(4):
+                    e0 = fx.Float32(acc0_0[j][0])
+                    e1 = fx.Float32(acc0_0[j][1])
+                    sq_w0 = sq_w0 + e0 * e0 + e1 * e1
 
-        if fx.const_expr(max_cpw > 1):
-            if (c1 >= fx.Int32(n_chunks_pre)) & (c1 < fx.Int32(n_chunks)):
-                raw1_f = _issue_wire_8_loads(
-                    ag_inbox_rsrc,
-                    _blk_soff(owner_peer, row_u, c1),
-                    row_in_blk,
-                    lane,
-                    wire_format="int4",
-                )
-                if fx.const_expr(cfg.epi_mode == "add_rmsnorm"):
-                    v4_rf1 = isa.buf_load_v4i32(
+        if fx.const_expr(max_cpw > 1):  # noqa: SIM102
+            if (c1 >= fx.Int32(n_chunks_pre)) & has_c1:
+                raw1_f = _issue_ag_chunk(owner_peer0, row_u0, row_in_blk0, c1)
+                v4_rf1 = (
+                    isa.buf_load_v4i32(
                         res_in_rsrc,
                         c1 * fx.Int32(1024) + lane * fx.Int32(16),
-                        out_row_soff,
+                        out_row_soff0,
                         aux=isa.AUX_NT,
                     )
+                    if fx.const_expr(cfg.epi_mode == "add_rmsnorm")
+                    else z_v4
+                )
                 isa.wait_vmcnt(0)
-                dec1_f = _unpack_wire_8_loads(raw1_f, lane, wire_format="int4")
+                acc1_0 = _decode_ag_chunk_pk(raw1_f)
                 if fx.const_expr(cfg.epi_mode == "add_rmsnorm"):
-                    res_words1_f: list[fx.Int32] = []
-                    h_list1_f: list[fx.Float32] = []
-                    for w_i in fx.range_constexpr(4):
-                        r_lo, r_hi = _unpack_bf16x2(fx.Int32(v4_rf1[w_i]))
-                        h_lo = dec1_f[2 * w_i] + r_lo
-                        h_hi = dec1_f[2 * w_i + 1] + r_hi
-                        h_list1_f.append(h_lo)
-                        h_list1_f.append(h_hi)
-                        res_words1_f.append(_pack_bf16x2(h_lo, h_hi))
-                    isa.buf_store_v4i32(
-                        fx.Vector.from_elements(res_words1_f, fx.Int32),
-                        res_out_rsrc,
-                        c1 * fx.Int32(1024) + lane * fx.Int32(16),
-                        out_row_soff,
-                        aux=isa.AUX_NT,
-                    )
-                    vec_k1 = fx.Vector.from_elements(h_list1_f, fx.Float32)
-                else:
-                    vec_k1 = fx.Vector.from_elements(dec1_f, fx.Float32)
-                for e in fx.range_constexpr(8):
-                    ve1 = fx.Float32(vec_k1[e])
-                    sq_w = sq_w + ve1 * ve1
+                    acc1_0 = _apply_res_ag(acc1_0, v4_rf1, c1, out_row_soff0)
+                if fx.const_expr(cfg.epi_mode != "raw_bf16"):
+                    for j in fx.range_constexpr(4):
+                        e0 = fx.Float32(acc1_0[j][0])
+                        e1 = fx.Float32(acc1_0[j][1])
+                        sq_w0 = sq_w0 + e0 * e0 + e1 * e1
 
-        # Stage 4: WG sq_sum -> rstd -> norm_weight -> out
-        w_sq = _wave_sum_f32(sq_w)
-        if lane == fx.Int32(0):
-            _lds_store_i32(lds_sq_base + wave_in_wg * fx.Int32(4), w_sq.bitcast(fx.Int32))
-        isa.s_barrier()
-
-        total_sq = fx.Float32(0.0)
-        for wv in fx.range_constexpr(cl.WAVES_PER_WG):
-            total_sq = total_sq + _lds_load_i32(
-                lds_sq_base + fx.Int32(wv * 4)
-            ).bitcast(fx.Float32)
-        isa.wait_lgkmcnt(0)
-        isa.s_barrier()
-        rstd = fx.Float32(
-            fmath.rsqrt(
-                total_sq * fx.Float32(1.0 / float(cfg.model_dim)) + eps_f32
+        rstd_pk0 = one_pk
+        if fx.const_expr(cfg.epi_mode != "raw_bf16"):
+            w_sq0 = _wave_sum_f32(sq_w0)
+            if lane == fx.Int32(0):
+                _lds_store_i32(
+                    lds_sq_base + wave_in_wg * fx.Int32(4),
+                    w_sq0.bitcast(fx.Int32),
+                )
+            isa.wait_lgkmcnt(0)
+            rocdl.s_barrier()
+            total_sq0 = fx.Float32(0.0)
+            for wv in fx.range_constexpr(cl.WAVES_PER_WG):
+                total_sq0 = total_sq0 + _lds_load_i32(
+                    lds_sq_base + fx.Int32(wv * 4)
+                ).bitcast(fx.Float32)
+            isa.wait_lgkmcnt(0)
+            rstd0 = fx.Float32(
+                fmath.rsqrt(
+                    total_sq0 * fx.Float32(1.0 / float(cfg.model_dim)) + eps_f32
+                )
             )
-        )
-        rstd_pk = fx.Vector.from_elements([rstd, rstd], fx.Float32)
+            rstd_pk0 = fx.Vector.from_elements([rstd0, rstd0], fx.Float32)
 
-        vec_k_list = [vec_k0, vec_k1]
-        for k in fx.range_constexpr(max_cpw):
-            ck = fx.Int32(k * 8) + wave_in_wg
-            if ck < fx.Int32(n_chunks):
-                v4_wt = wt_vecs[k]
-                v_cur = vec_k_list[k]
-                out_words: list[fx.Int32] = []
-                for w_i in fx.range_constexpr(4):
-                    w_lo, w_hi = _unpack_bf16x2(fx.Int32(v4_wt[w_i]))
-                    w_pk = fx.Vector.from_elements([w_lo, w_hi], fx.Float32)
-                    if fx.const_expr(cfg.unit_offset_norm):
-                        w_pk = w_pk + one_pk
-                    v_pk = fx.Vector.from_elements(
-                        [fx.Float32(v_cur[2 * w_i]), fx.Float32(v_cur[2 * w_i + 1])],
-                        fx.Float32,
-                    )
-                    out_pk = (v_pk * rstd_pk) * w_pk
-                    out_words.append(
-                        _pack_bf16x2(fx.Float32(out_pk[0]), fx.Float32(out_pk[1]))
-                    )
-                isa.buf_store_v4i32(
-                    fx.Vector.from_elements(out_words, fx.Int32),
-                    out_rsrc,
-                    ck * fx.Int32(1024) + lane * fx.Int32(16),
-                    out_row_soff,
-                    aux=isa.AUX_NT,
+        if has_c0:
+            _store_ag_out(
+                acc0_0,
+                c0,
+                out_row_soff0,
+                wt_vecs[0] if fx.const_expr(cfg.epi_mode != "raw_bf16") else z_v4,
+                rstd_pk0,
+            )
+        if fx.const_expr(max_cpw > 1):  # noqa: SIM102
+            if has_c1:
+                _store_ag_out(
+                    acc1_0,
+                    c1,
+                    out_row_soff0,
+                    wt_vecs[1] if fx.const_expr(cfg.epi_mode != "raw_bf16") else z_v4,
+                    rstd_pk0,
                 )
 
-        r_out = r_out + fx.Int32(num_wgs)
+        # Remaining rows: all windows ready -> 2-row VGPR-prefetched loop on ag_inbox (AUX_SYS)
+        def _issue_ag_row(r_idx: fx.Int32):
+            op = r_idx // owner_stride
+            orow = r_idx % owner_stride
+            ru = orow // fx.Int32(4)
+            rib = orow % fx.Int32(4)
+            rsoff = r_idx * fx.Int32(cfg.model_dim * 2)
+            r0 = z_raw_ag
+            v0 = z_v4
+            if has_c0:
+                r0 = _issue_ag_chunk(op, ru, rib, c0)
+                if fx.const_expr(cfg.epi_mode == "add_rmsnorm"):
+                    v0 = isa.buf_load_v4i32(
+                        res_in_rsrc,
+                        c0 * fx.Int32(1024) + lane * fx.Int32(16),
+                        rsoff,
+                        aux=isa.AUX_NT,
+                    )
+            r1 = z_raw_ag
+            v1 = z_v4
+            if fx.const_expr(max_cpw > 1):  # noqa: SIM102
+                if has_c1:
+                    r1 = _issue_ag_chunk(op, ru, rib, c1)
+                    if fx.const_expr(cfg.epi_mode == "add_rmsnorm"):
+                        v1 = isa.buf_load_v4i32(
+                            res_in_rsrc,
+                            c1 * fx.Int32(1024) + lane * fx.Int32(16),
+                            rsoff,
+                            aux=isa.AUX_NT,
+                        )
+            return r0, r1, v0, v1
 
+        r_cur = wg_x + fx.Int32(num_wgs)
+        if r_cur < total_out_rows:
+            raw0_cur, raw1_cur, res0_cur, res1_cur = _issue_ag_row(r_cur)
+            sq_par = fx.Int32(1)
+            while r_cur < total_out_rows:
+                r_nxt = r_cur + fx.Int32(num_wgs)
+                has_nxt = r_nxt < total_out_rows
+                raw0_nxt = z_raw_ag
+                raw1_nxt = z_raw_ag
+                res0_nxt = z_v4
+                res1_nxt = z_v4
+                if has_nxt:
+                    raw0_nxt, raw1_nxt, res0_nxt, res1_nxt = _issue_ag_row(r_nxt)
+                    rocdl.sched_barrier(0)
+                    if fx.const_expr(max_cpw > 1):
+                        if has_c1:
+                            isa.wait_vmcnt(n_ag_loads_2c)
+                        else:
+                            isa.wait_vmcnt(n_ag_loads_1c)
+                    else:
+                        if has_c0:
+                            isa.wait_vmcnt(n_ag_loads_1c)
+                        else:
+                            isa.wait_vmcnt(0)
+                    rocdl.sched_barrier(0)
+                else:
+                    rocdl.sched_barrier(0)
+                    isa.wait_vmcnt(0)
+                    rocdl.sched_barrier(0)
+
+                out_row_soff = r_cur * fx.Int32(cfg.model_dim * 2)
+                acc0_c = list(z_acc)
+                acc1_c = list(z_acc)
+                sq_w = fx.Float32(0.0)
+                if has_c0:
+                    acc0_c = _decode_ag_chunk_pk(raw0_cur)
+                    if fx.const_expr(cfg.epi_mode == "add_rmsnorm"):
+                        acc0_c = _apply_res_ag(acc0_c, res0_cur, c0, out_row_soff)
+                    if fx.const_expr(cfg.epi_mode != "raw_bf16"):
+                        for j in fx.range_constexpr(4):
+                            e0 = fx.Float32(acc0_c[j][0])
+                            e1 = fx.Float32(acc0_c[j][1])
+                            sq_w = sq_w + e0 * e0 + e1 * e1
+                if fx.const_expr(max_cpw > 1):  # noqa: SIM102
+                    if has_c1:
+                        acc1_c = _decode_ag_chunk_pk(raw1_cur)
+                        if fx.const_expr(cfg.epi_mode == "add_rmsnorm"):
+                            acc1_c = _apply_res_ag(acc1_c, res1_cur, c1, out_row_soff)
+                        if fx.const_expr(cfg.epi_mode != "raw_bf16"):
+                            for j in fx.range_constexpr(4):
+                                e0 = fx.Float32(acc1_c[j][0])
+                                e1 = fx.Float32(acc1_c[j][1])
+                                sq_w = sq_w + e0 * e0 + e1 * e1
+
+                rstd_pk = one_pk
+                if fx.const_expr(cfg.epi_mode != "raw_bf16"):
+                    w_sq = _wave_sum_f32(sq_w)
+                    sq_slot_base = lds_sq_base + sq_par * fx.Int32(32)
+                    if lane == fx.Int32(0):
+                        _lds_store_i32(
+                            sq_slot_base + wave_in_wg * fx.Int32(4),
+                            w_sq.bitcast(fx.Int32),
+                        )
+                    isa.wait_lgkmcnt(0)
+                    rocdl.sched_barrier(0)
+                    rocdl.s_barrier()
+                    rocdl.sched_barrier(0)
+                    total_sq = fx.Float32(0.0)
+                    for wv in fx.range_constexpr(cl.WAVES_PER_WG):
+                        total_sq = total_sq + _lds_load_i32(
+                            sq_slot_base + fx.Int32(wv * 4)
+                        ).bitcast(fx.Float32)
+                    isa.wait_lgkmcnt(0)
+                    rstd = fx.Float32(
+                        fmath.rsqrt(
+                            total_sq * fx.Float32(1.0 / float(cfg.model_dim)) + eps_f32
+                        )
+                    )
+                    rstd_pk = fx.Vector.from_elements([rstd, rstd], fx.Float32)
+
+                if has_c0:
+                    _store_ag_out(
+                        acc0_c,
+                        c0,
+                        out_row_soff,
+                        (
+                            wt_vecs[0]
+                            if fx.const_expr(cfg.epi_mode != "raw_bf16")
+                            else z_v4
+                        ),
+                        rstd_pk,
+                    )
+                if fx.const_expr(max_cpw > 1):  # noqa: SIM102
+                    if has_c1:
+                        _store_ag_out(
+                            acc1_c,
+                            c1,
+                            out_row_soff,
+                            (
+                                wt_vecs[1]
+                                if fx.const_expr(cfg.epi_mode != "raw_bf16")
+                                else z_v4
+                            ),
+                            rstd_pk,
+                        )
+
+                r_cur = r_nxt
+                raw0_cur = raw0_nxt
+                raw1_cur = raw1_nxt
+                res0_cur = res0_nxt
+                res1_cur = res1_nxt
+                sq_par = sq_par ^ fx.Int32(1)

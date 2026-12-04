@@ -24,9 +24,6 @@ AUX_SYS = 17
 AUX_SC1_NT = 18
 AUX_SYS_NT = 19
 
-_INV_6_BITS = 0x3E2AAAAB
-_INV_448_BITS = 0x3B124925
-
 
 def _attr_i32(val: int) -> ir.IntegerAttr:
     return ir.IntegerAttr.get(ir.IntegerType.get_signless(32), int(val))
@@ -136,6 +133,19 @@ def opaque_vgpr_i32(val: fx.Int32, *, side_effects: bool = False) -> fx.Int32:
             has_side_effects=side_effects,
         )
     )
+
+
+def launder_sgpr_i32(val_i32: fx.Int32) -> fx.Int32:
+    """Launder a 32-bit SGPR across phase headers to block descriptor hoisting."""
+    return _uni_i32(opaque_vgpr_i32(fx.Int32(val_i32), side_effects=True))
+
+
+def launder_sgpr_i64(val_i64: fx.Int64) -> fx.Int64:
+    """Launder a 64-bit SGPR across phase headers to block descriptor hoisting."""
+    v = fx.Int64(val_i64)
+    lo = launder_sgpr_i32(fx.Int32(v & fx.Int64(0xFFFFFFFF)))
+    hi = launder_sgpr_i32(fx.Int32(v >> 32))
+    return (fx.Int64(hi) << 32) | (fx.Int64(lo) & fx.Int64(0xFFFFFFFF))
 
 
 def ctpop_i32(val_i32: fx.Int32) -> fx.Int32:
@@ -262,9 +272,9 @@ def dpp_amax_2(val_f32: fx.Float32, *, nonneg: bool = False) -> fx.Float32:
     v = fx.Float32(val_f32) if nonneg else fx.Float32(fmath.absf(fx.Float32(val_f32)))
     poison = _llvm.PoisonOp(T.i32).res
     vi = v.bitcast(fx.Int32).ir_value()
-    peer = fx.Int32(
-        rocdl.update_dpp(T.i32, poison, vi, 0xB1, 0xF, 0xF, True)
-    ).bitcast(fx.Float32)
+    peer = fx.Int32(rocdl.update_dpp(T.i32, poison, vi, 0xB1, 0xF, 0xF, True)).bitcast(
+        fx.Float32
+    )
     return v.maximumf(peer)
 
 
@@ -299,36 +309,46 @@ def dpp_permlane_amax_32(val_f32: fx.Float32, *, span: int = 16) -> fx.Float32:
     v = dpp_amax_16(val_f32)
     vi = v.bitcast(fx.Int32)
     if span == 16:
-        _, peer_i32 = permlane16_swap_b32(vi, vi)
+        r0, r1 = permlane16_swap_b32(vi, vi)
     elif span == 32:
-        _, peer_i32 = permlane32_swap_b32(vi, vi)
+        r0, r1 = permlane32_swap_b32(vi, vi)
     else:
         raise ValueError(f"span must be 16 or 32, got {span}")
-    return v.maximumf(peer_i32.bitcast(fx.Float32))
+    return r0.bitcast(fx.Float32).maximumf(r1.bitcast(fx.Float32))
+
+
+def permlane_amax_4groups(val_f32: fx.Float32, *, nonneg: bool = False) -> fx.Float32:
+    """4-group absmax across {r16, 16+r16, 32+r16, 48+r16} in 2 permlane swaps."""
+    v = fx.Float32(val_f32) if nonneg else fx.Float32(fmath.absf(fx.Float32(val_f32)))
+    vi = v.bitcast(fx.Int32)
+    r0, r1 = permlane16_swap_b32(vi, vi)
+    m16 = r0.bitcast(fx.Float32).maximumf(r1.bitcast(fx.Float32))
+    m16_i = m16.bitcast(fx.Int32)
+    q0, q1 = permlane32_swap_b32(m16_i, m16_i)
+    return q0.bitcast(fx.Float32).maximumf(q1.bitcast(fx.Float32))
 
 
 # ---------------------------------------------------------------------------
 # MX E8M0 Scale & FP4 / FP8 / INT4 Conversion Primitives
 # ---------------------------------------------------------------------------
-def _e8m0_from_amax_inv(
-    amax_f32: fx.Float32, inv_max_norm_bits: int
+def _e8m0_from_amax_int(
+    amax_f32: fx.Float32, add_const: int, sub_exp: int
 ) -> tuple[fx.Int32, fx.Float32]:
-    inv_f32 = fx.Int32(inv_max_norm_bits).bitcast(fx.Float32)
-    wi = v_mul_f32_scalar(fx.Float32(amax_f32), inv_f32).bitcast(fx.Int32)
-    bexp = (wi + fx.Int32(0x7FFFFF)).shrui(fx.Int32(23))
-    e8m0 = (fx.Uint32(bexp) < 254).select(bexp, fx.Int32(254))
+    bits = fx.Float32(amax_f32).bitcast(fx.Int32)
+    raw = (bits + fx.Int32(add_const)).shrui(fx.Int32(23)) - fx.Int32(sub_exp)
+    e8m0 = v_med3_i32_0_hi(raw, fx.Int32(254))
     scale_f32 = (e8m0 << fx.Int32(23)).bitcast(fx.Float32)
     return e8m0, scale_f32
 
 
 def e8m0_from_amax_fp4(amax_f32: fx.Float32) -> tuple[fx.Int32, fx.Float32]:
     """RoundUp (RCEIL) E8M0 exponent & float32 scale for MXFP4 (max_norm=6.0)."""
-    return _e8m0_from_amax_inv(amax_f32, _INV_6_BITS)
+    return _e8m0_from_amax_int(amax_f32, 0x3FFFFF, 2)
 
 
 def e8m0_from_amax_fp8(amax_f32: fx.Float32) -> tuple[fx.Int32, fx.Float32]:
     """RoundUp (RCEIL) E8M0 exponent & float32 scale for MXFP8 (max_norm=448.0)."""
-    return _e8m0_from_amax_inv(amax_f32, _INV_448_BITS)
+    return _e8m0_from_amax_int(amax_f32, 0x1FFFFF, 8)
 
 
 def pack_fp4x8_f32(vals8: list[fx.Float32], scale_f32: fx.Float32) -> fx.Int32:
@@ -611,9 +631,7 @@ def buf_dma_lds_16b(
     """Async 16B/lane global->LDS DMA (buffer_load_dwordx4 ... lds)."""
     if not (0 <= int(imm_offset) < 65536):
         raise ValueError(f"imm_offset={imm_offset} must be in [0, 65536)")
-    lds_addr = (
-        _i32(lds_byte_addr_i32) if uniform_lds else _uni_i32(lds_byte_addr_i32)
-    )
+    lds_addr = _i32(lds_byte_addr_i32) if uniform_lds else _uni_i32(lds_byte_addr_i32)
     lds_ptr = fx.to_llvm_ptr(
         fx.inttoptr(
             fx.PointerType.get(T.i8, fx.AddressSpace.Shared),
