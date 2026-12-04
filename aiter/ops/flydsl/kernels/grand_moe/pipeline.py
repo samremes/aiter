@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 
 import flydsl.compiler as flyc
@@ -64,6 +65,7 @@ class PipelineKey:
     compress_ag_int4: bool = False
     fuse_w0_on_p1: bool = False
     t_bucket: int = 16384
+    trace_phases: bool = False
 
 
 _PIPELINE_CACHE: dict[PipelineKey, dict] = {}
@@ -2664,6 +2666,7 @@ def _compile_grandpipe_persistent_wrapper(
     prenorm_win_int4_ag: bool = False,
     use_disp_inbox: bool = False,
     ag_wire_format: str = "int4",
+    trace_phases: bool = False,
 ):
     """Single-launch persistent GrandPipe (Phase 0 unpack -> Phase 1 G1 -> Phase 2 P2 -> Phase 3 Epi+AG)."""
     g1_lds = g1.compute_gemm1_lds_bytes(gemm1_cfg)
@@ -2705,11 +2708,12 @@ def _compile_grandpipe_persistent_wrapper(
         f"gm_grandpipe_{mode}_D{gemm1_cfg.model_dim}_I{gemm1_cfg.inter_dim_loc}"
         f"_E{gemm1_cfg.num_experts_loc}_W{comb_cfg.world}_{gemm1_cfg.a_dtype}{gemm1_cfg.w1_dtype}"
         f"_{gemm1_cfg.h_dtype}{gemm2_cfg.w2_dtype}_{gemm2_cfg.p_dtype}_{comb_cfg.wire_format}"
-        f"_k{k_gemm2}_nw{comb_cfg.n_win}_dm{int(dense_mode)}_g{g_exp}_di{int(use_disp_inbox)}"
+        f"_k{k_gemm2}_nw{comb_cfg.n_win}_w{''.join(str(w // 512) for w in win_widths)}_dm{int(dense_mode)}_g{g_exp}_di{int(use_disp_inbox)}"
         f"_hr{int(gemm1_cfg.publish_hrdy_epoch)}_por{int(pipelined_owner_reduce)}"
         f"_bpag{int(band_pipelined_ag)}_pw4{int(prenorm_win_int4_ag)}_{ag_wire_format}"
         f"_{comb_cfg.epi_mode}_{comb_cfg.out_dtype}"
         f"_isp{int(comb_cfg.input_sp)}_osp{int(comb_cfg.output_sp)}_c4{int(comb_cfg.compress_ag_int4)}"
+        + ("_pt1" if trace_phases else "")
     )
 
     @flyc.kernel(name=kname, known_block_size=[cl.BLOCK_THREADS, 1, 1])
@@ -2727,6 +2731,34 @@ def _compile_grandpipe_persistent_wrapper(
             .view(fx.make_layout(lds_dwords, 1))
         )
         lds_base = fx.Int32(fx.ptrtoint(fx.get_iter(lds)))
+
+        def _trace_ts(
+            pt_va: fx.Int64,
+            wg_i32: fx.Int32,
+            tid_i32: fx.Int32,
+            row: int,
+            target_wg: int,
+            slot_idx: int,
+        ) -> None:
+            if fx.const_expr(trace_phases):  # noqa: SIM102
+                if (wg_i32 == fx.Int32(target_wg)) & (tid_i32 == fx.Int32(0)):
+                    isa.agent_st_u64(
+                        pt_va + fx.Int64((row * 16 + slot_idx) * 8),
+                        isa.s_memrealtime(),
+                    )
+
+        if fx.const_expr(trace_phases):  # noqa: SIM102
+            if isa.opaque_vgpr_i32(fx.Int32(99), side_effects=True) == fx.Int32(99):
+                pt_entry = isa._uni_i64(
+                    isa.agent_ld_u64(
+                        isa.launder_sgpr_i64(call_args_va)
+                        + fx.Int64(cl.CA_PHASE_TRACE * 8)
+                    )
+                )
+                tid_e = fx.Int32(gpu.thread_id("x"))
+                wg_e = fx.Int32(gpu.block_id("x"))
+                _trace_ts(pt_entry, wg_e, tid_e, 0, 0, 0)
+                _trace_ts(pt_entry, wg_e, tid_e, 1, k_gemm2 * cl.XCD_COUNT, 0)
 
         def _win_col_off_and_bd(w_idx: fx.Int32) -> tuple[fx.Int32, fx.Int32]:
             if fx.const_expr(len(set(win_widths)) == 1):
@@ -2870,6 +2902,13 @@ def _compile_grandpipe_persistent_wrapper(
                 )
 
             tid = fx.Int32(gpu.thread_id("x"))
+            wg_p1 = fx.Int32(gpu.block_id("x"))
+            pt_p1 = (
+                _p1_64(cl.CA_PHASE_TRACE)
+                if fx.const_expr(trace_phases)
+                else fx.Int64(0)
+            )
+            _trace_ts(pt_p1, wg_p1, tid, 0, 0, 1)
             ctrl_va = _p1_64(cl.CA_CTRL)
             ipc_me_va = _p1_64(cl.CA_IPC_ME)
             epoch_va = _p1_64(cl.CA_EPOCH)
@@ -2953,6 +2992,8 @@ def _compile_grandpipe_persistent_wrapper(
                 _grid_barrier_256(
                     ctrl_slot_va, tid, word_offset=cl.CTRL_G1_DONE, flush_l2=False
                 )
+            _trace_ts(pt_p1, wg_p1, tid, 0, 0, 2)
+            _trace_ts(pt_p1, wg_p1, tid, 1, k_gemm2 * cl.XCD_COUNT, 1)
 
         rocdl.sched_barrier(0)
         # Phase 2: Persistent Windowed GEMM2 || ksum/RS (+ lagged reduce/AG for w < n_win - 2)
@@ -2967,6 +3008,11 @@ def _compile_grandpipe_persistent_wrapper(
 
             tid = fx.Int32(gpu.thread_id("x"))
             wg_x = fx.Int32(gpu.block_id("x"))
+            pt_p2 = (
+                _p2_64(cl.CA_PHASE_TRACE)
+                if fx.const_expr(trace_phases)
+                else fx.Int64(0)
+            )
             ctrl_va = _p2_64(cl.CA_CTRL)
             ipc_me_va = _p2_64(cl.CA_IPC_ME)
             epoch_va = _p2_64(cl.CA_EPOCH)
@@ -3154,6 +3200,7 @@ def _compile_grandpipe_persistent_wrapper(
                     epoch_i32=epoch_i32,
                     err_va=err_va,
                 )
+                _trace_ts(pt_p2, wg_x, tid, 1, k_gemm2 * cl.XCD_COUNT, 2)
                 n_ksum_wins = (
                     comb_cfg.n_win - 1
                     if (band_pipelined_ag or prenorm_win_int4_ag)
@@ -3482,7 +3529,76 @@ def _compile_grandpipe_persistent_wrapper(
                                                     isa.sys_st_u64(p_flag_va, epoch_u64)
                                                     isa.wait_vmcnt(0)
                     w = w + fx.Int32(1)
+                _trace_ts(pt_p2, wg_x, tid, 1, k_gemm2 * cl.XCD_COUNT, 3)
+                if fx.const_expr(prenorm_win_int4_ag):
+                    w_pen = fx.Int32(comb_cfg.n_win - 2)
+                    wave_in_wg = tid // fx.Int32(64)
+                    lane = tid % fx.Int32(64)
+                    if wave_in_wg == fx.Int32(0):
+                        if lane == fx.Int32(0):
+                            enc_done_pen_va = ctrl_slot_va + fx.Int64(
+                                (cl.CTRL_ENC_DONE_BASE + w_pen) * 4
+                            )
+                            while isa.agent_ld_u32(enc_done_pen_va) < fx.Int32(n_cons):
+                                rocdl.s_sleep(1)
+                        sdma.wait_ipc_flags_sys(
+                            ipc_me_va,
+                            cl.PH_COMB_1HOP,
+                            w_pen,
+                            rank_i32,
+                            epoch_i32,
+                            comb_cfg.world,
+                            lane,
+                            err_va,
+                        )
+                    isa.s_barrier()
+                    col_off_pen, bd_pen = _win_col_off_and_bd(w_pen)
+                    comb_inbox_slot_va = (
+                        ipc_me_va
+                        + fx.Int64(comb_slot0_off)
+                        + fx.Int64(slot) * fx.Int64(comb_slot_bytes)
+                    )
+                    ag_inbox_slot_va = (
+                        ipc_me_va
+                        + fx.Int64(ag_slot0_off)
+                        + fx.Int64(slot) * fx.Int64(ag_slot_bytes)
+                    )
+                    l_rows_u_ag = (l_rows_i32 + fx.Int32(3)) // fx.Int32(4)
+                    n_chunks_all = comb_cfg.model_dim // 512
+                    ag_self_va = ag_inbox_slot_va + fx.Int64(rank_i32) * fx.Int64(
+                        l_rows_u_ag
+                    ) * fx.Int64(n_chunks_all) * fx.Int64(ag_blk_bytes)
+                    cons_wg = (slot_in_xcd - fx.Int32(k_gemm2)) * fx.Int32(
+                        cl.XCD_COUNT
+                    ) + (wg_x & fx.Int32(7))
+                    cons_wave_id = cons_wg * fx.Int32(cl.WAVES_PER_WG) + wave_in_wg
+                    ce.emit_prenorm_win_int4_ag_reduce_win_8w(
+                        lds_base,
+                        comb_inbox_slot_va,
+                        ag_self_va,
+                        ctrl_slot_va,
+                        peer_ipc_tab_va,
+                        handles_va,
+                        w_pen,
+                        col_off_pen,
+                        bd_pen,
+                        l_rows_i32,
+                        valid_owner_rows_i32,
+                        rank_i32,
+                        epoch_i32,
+                        cons_wave_id,
+                        n_cons * cl.WAVES_PER_WG,
+                        cfg=comb_cfg,
+                        ag_slot0_off=ag_slot0_off,
+                        ag_slot_bytes=ag_slot_bytes,
+                        ag_wire_format=ag_wire_format,
+                    )
+                    isa.wait_vmcnt_barrier(0)
+                    _trace_ts(pt_p2, wg_x, tid, 1, k_gemm2 * cl.XCD_COUNT, 4)
+            _trace_ts(pt_p2, wg_x, tid, 0, 0, 3)
             _grid_barrier_256(ctrl_slot_va, tid, word_offset=cl.CTRL_P2_DONE)
+            _trace_ts(pt_p2, wg_x, tid, 0, 0, 4)
+            _trace_ts(pt_p2, wg_x, tid, 1, k_gemm2 * cl.XCD_COUNT, 5)
 
         rocdl.sched_barrier(0)
         # Phase 3: Final-window combine + epilogue + AG + peer unpack + ctrl clear + epoch++
@@ -3603,7 +3719,12 @@ def _compile_grandpipe_persistent_wrapper(
                     ag_slot_bytes=ag_slot_bytes,
                 )
             elif fx.const_expr(prenorm_win_int4_ag):
-                # Producers already ran ksum(w_fin) before CTRL_P2_DONE, overlapping consumers' reduce(w_fin-2)!
+                # Producers already ran ksum(w_fin) & consumers ran reduce(w_pen) before CTRL_P2_DONE!
+                pt_p3 = (
+                    _p3_64(cl.CA_PHASE_TRACE)
+                    if fx.const_expr(trace_phases)
+                    else fx.Int64(0)
+                )
                 w_fin = fx.Int32(comb_cfg.n_win - 1)
                 col_off_fin, bd_fin = _win_col_off_and_bd(w_fin)
                 wave_in_wg = tid // fx.Int32(64)
@@ -3625,44 +3746,6 @@ def _compile_grandpipe_persistent_wrapper(
                 ) * fx.Int64(n_chunks_all) * fx.Int64(ag_blk_bytes)
                 wg_wave_id = wg_x * fx.Int32(cl.WAVES_PER_WG) + wave_in_wg
 
-                # S3 1-window lag: reduce & fire 2nd-hop AG for w_pen = n_win - 2
-                w_pen = fx.Int32(comb_cfg.n_win - 2)
-                col_off_pen, bd_pen = _win_col_off_and_bd(w_pen)
-                if wave_in_wg == fx.Int32(0):
-                    sdma.wait_ipc_flags_sys(
-                        ipc_me_va,
-                        cl.PH_COMB_1HOP,
-                        w_pen,
-                        rank_i32,
-                        epoch_i32,
-                        comb_cfg.world,
-                        lane,
-                        err_va,
-                    )
-                isa.s_barrier()
-                ce.emit_prenorm_win_int4_ag_reduce_win_8w(
-                    lds_base,
-                    comb_inbox_slot_va,
-                    ag_self_va,
-                    ctrl_slot_va,
-                    peer_ipc_tab_va,
-                    handles_va,
-                    w_pen,
-                    col_off_pen,
-                    bd_pen,
-                    l_rows_i32,
-                    valid_owner_rows_i32,
-                    rank_i32,
-                    epoch_i32,
-                    wg_wave_id,
-                    cl.NUM_CUS * cl.WAVES_PER_WG,
-                    cfg=comb_cfg,
-                    ag_slot0_off=ag_slot0_off,
-                    ag_slot_bytes=ag_slot_bytes,
-                    ag_wire_format=ag_wire_format,
-                )
-                isa.s_barrier()
-
                 if wave_in_wg == fx.Int32(0):
                     sdma.wait_ipc_flags_sys(
                         ipc_me_va,
@@ -3675,6 +3758,7 @@ def _compile_grandpipe_persistent_wrapper(
                         err_va,
                     )
                 isa.s_barrier()
+                _trace_ts(pt_p3, wg_x, tid, 0, 0, 5)
                 ce.emit_prenorm_win_int4_ag_reduce_win_8w(
                     lds_base,
                     comb_inbox_slot_va,
@@ -3696,20 +3780,8 @@ def _compile_grandpipe_persistent_wrapper(
                     ag_slot_bytes=ag_slot_bytes,
                     ag_wire_format=ag_wire_format,
                 )
-                # Ensure all 256 WGs finished writing self's ag_inbox[rank] for w_pen and w_fin
-                if tid == fx.Int32(0):
-                    red_pen_va = ctrl_slot_va + fx.Int64(
-                        (cl.CTRL_RED_DONE_BASE + w_pen) * 4
-                    )
-                    red_fin_va = ctrl_slot_va + fx.Int64(
-                        (cl.CTRL_RED_DONE_BASE + w_fin) * 4
-                    )
-                    need_red_all = fx.Int32(cl.NUM_CUS * cl.WAVES_PER_WG)
-                    while isa.agent_ld_u32(red_pen_va) < need_red_all:
-                        rocdl.s_sleep(1)
-                    while isa.agent_ld_u32(red_fin_va) < need_red_all:
-                        rocdl.s_sleep(1)
-                isa.s_barrier()
+                _trace_ts(pt_p3, wg_x, tid, 0, 0, 6)
+                # Lazy CTRL_RED_DONE[w_fin] wait inside coop8_epi overlaps Pass A / Step-0 with AG(w_fin)
                 ce.emit_prenorm_win_int4_ag_coop8_epi_8w(
                     lds_base,
                     ag_inbox_slot_va,
@@ -3729,7 +3801,10 @@ def _compile_grandpipe_persistent_wrapper(
                     cfg=comb_cfg,
                     num_wgs=cl.NUM_CUS,
                     ag_wire_format=ag_wire_format,
+                    wait_self_red_fin_count=cl.NUM_CUS * cl.WAVES_PER_WG,
                 )
+                _trace_ts(pt_p3, wg_x, tid, 0, 0, 7)
+                _trace_ts(pt_p3, wg_x, tid, 1, k_gemm2 * cl.XCD_COUNT, 6)
                 _emit_clear_next_ctrl_and_inc_epoch(
                     ctrl_va,
                     ctrl_slot_va,
@@ -3745,6 +3820,17 @@ def _compile_grandpipe_persistent_wrapper(
                     done_word_offset=cl.CTRL_ALL_DONE,
                 )
             else:
+                pt_p3 = (
+                    _p3_64(cl.CA_PHASE_TRACE)
+                    if fx.const_expr(trace_phases)
+                    else fx.Int64(0)
+                )
+                _trace_ts(pt_p3, wg_x, tid, 0, 0, 5)
+                disp_send_inv_va = (
+                    _p3_64(cl.CA_DISP_SEND_INV)
+                    if fx.const_expr(not comb_cfg.dense_combine)
+                    else None
+                )
                 ce.emit_combine_and_epilogue_8w(
                     lds_base,
                     ipc_me_va,
@@ -3774,7 +3860,11 @@ def _compile_grandpipe_persistent_wrapper(
                     pipelined_owner_reduce=pipelined_owner_reduce,
                     u_owner_va=u_owner_va,
                     owner_sq_va=owner_sq_va,
+                    disp_send_inv_va=disp_send_inv_va,
                 )
+                _trace_ts(pt_p3, wg_x, tid, 0, 0, 6)
+                _trace_ts(pt_p3, wg_x, tid, 0, 0, 7)
+                _trace_ts(pt_p3, wg_x, tid, 1, k_gemm2 * cl.XCD_COUNT, 6)
                 if fx.const_expr(fuse_ag):
                     wave_in_wg = tid // fx.Int32(64)
                     lane = tid % fx.Int32(64)
@@ -4633,6 +4723,11 @@ def _compile_small_t_grandpipe_wrapper(
             peer_ipc_tab_va = _p3_64(cl.CA_PEER_IPC_TAB)
             handles_va = _p3_64(cl.CA_SDMA_HANDLES)
             err_va = _p3_64(cl.CA_ERR)
+            disp_send_inv_va = (
+                _p3_64(cl.CA_DISP_SEND_INV)
+                if fx.const_expr(not comb_cfg.dense_combine)
+                else None
+            )
             ce.emit_combine_and_epilogue_8w(
                 lds_base,
                 ipc_me_va,
@@ -4659,6 +4754,7 @@ def _compile_small_t_grandpipe_wrapper(
                 ag_slot0_off=ag_slot0_off,
                 ag_slot_bytes=ag_slot_bytes,
                 valid_rows_per_rank_i32=valid_rows_per_rank_i32,
+                disp_send_inv_va=disp_send_inv_va,
             )
             if fx.const_expr(fuse_ag):
                 wave_in_wg = tid // fx.Int32(64)
@@ -5076,7 +5172,7 @@ def get_compiled_pipeline(key: PipelineKey) -> dict:
 
     bd_win, n_win, win_widths = cl.select_bd_windows(
         key.model_dim,
-        1024 if use_small_t_grandpipe else max(2048, key.t_bucket),
+        1024 if use_small_t_grandpipe else key.t_bucket,
         small_t_fused=use_small_t_grandpipe,
         inter_dim_loc=key.inter_dim_loc,
         ep_size=key.ep_size,
@@ -5225,9 +5321,12 @@ def get_compiled_pipeline(key: PipelineKey) -> dict:
     elif key.ep_size == 2:
         k_g2 = 24
     elif key.topk >= 12:
-        k_g2 = 20
-    else:
         k_g2 = 22
+    else:
+        k_g2 = 20 if key.t_bucket >= 8192 else 22
+    kg2_ov = os.environ.get("GRAND_MOE_KG2_OVERRIDE", "").strip()
+    if kg2_ov:
+        k_g2 = int(kg2_ov)
 
     bundle = {
         "bd_win": bd_win,
@@ -5285,6 +5384,7 @@ def get_compiled_pipeline(key: PipelineKey) -> dict:
             prenorm_win_int4_ag=prenorm_win_int4_ag,
             use_disp_inbox=use_disp_inbox,
             ag_wire_format=ag_wire_format,
+            trace_phases=key.trace_phases,
         )
 
     if world > 1 and key.input_sp:
@@ -5433,6 +5533,7 @@ def _compile_sparse_ep_pack_kernel(
         send_grp_cnts_va: fx.Int64,
         disp_send_cnts_va: fx.Int64,
         disp_send_idx_va: fx.Int64,
+        disp_send_inv_va: fx.Int64,
         pack_src_row_va: fx.Int64,
         ro_send_va: fx.Int64,
         valid_rows_i32: fx.Int32,
@@ -5549,6 +5650,13 @@ def _compile_sparse_ep_pack_kernel(
                     * fx.Int64(4),
                     r_c,
                 )
+            if in_r:
+                inv_val = (hit != fx.Int32(0)).select(hit_pos, fx.Int32(-1))
+                isa.agent_st_u32(
+                    disp_send_inv_va
+                    + (fx.Int64(r_c) * fx.Int64(world) + fx.Int64(p)) * fx.Int64(4),
+                    inv_val,
+                )
             running_hit = running_hit + ce._lds_load_i32(
                 lds_base + fx.Int32(off_tot_hit)
             )
@@ -5604,6 +5712,7 @@ def _compile_sparse_ep_pack_kernel(
                     )
                 isa.s_barrier()
             base_r = base_r + fx.Int32(cl.BLOCK_THREADS)
+        isa.wait_vmcnt(0)
 
     @flyc.kernel(
         name=f"gm_ep_pack_copy_w{world}_k{topk}",
@@ -5711,6 +5820,7 @@ def _compile_sparse_ep_pack_kernel(
         send_grp_cnts_va: fx.Int64,
         disp_send_cnts_va: fx.Int64,
         disp_send_idx_va: fx.Int64,
+        disp_send_inv_va: fx.Int64,
         pack_src_row_va: fx.Int64,
         send_buf_va: fx.Int64,
         ro_send_va: fx.Int64,
@@ -5728,6 +5838,7 @@ def _compile_sparse_ep_pack_kernel(
             send_grp_cnts_va,
             disp_send_cnts_va,
             disp_send_idx_va,
+            disp_send_inv_va,
             pack_src_row_va,
             ro_send_va,
             valid_rows_i32,
@@ -5786,6 +5897,7 @@ def _prepare_sparse_ep_dispatch(
         ctx.send_grp_cnts.data_ptr(),
         ctx.disp_send_cnts.data_ptr(),
         ctx.disp_send_idx.data_ptr(),
+        ctx.disp_send_inv.data_ptr(),
         ctx.ep_pack_src_row.data_ptr(),
         ctx.send_buf.data_ptr(),
         ctx.send_buf.data_ptr() + ro_off,
@@ -5950,6 +6062,7 @@ def run_grand_moe_pipeline(
         compress_ag_int4=False,
         fuse_w0_on_p1=False,
         t_bucket=t_bucket,
+        trace_phases=(os.environ.get("GRAND_MOE_PHASE_TRACE", "0") == "1"),
     )
     bundle = get_compiled_pipeline(key)
     cur_stream = _ts.current_stream_arg(x.device)

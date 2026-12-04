@@ -389,6 +389,10 @@ class GrandMoeContext:
         self.disp_send_idx = torch.empty(
             (world, l_rows_max), dtype=torch.int32, device=self.device
         )
+        self.disp_send_inv = torch.full(
+            (l_rows_max, world), -1, dtype=torch.int32, device=self.device
+        )
+        self.phase_trace = torch.zeros((32, 16), dtype=torch.int64, device=self.device)
         self.disp_send_idx_scratch = torch.empty(
             (world, l_rows_max + 1), dtype=torch.int32, device=self.device
         )
@@ -474,6 +478,8 @@ class GrandMoeContext:
         self.call_args_tab[: len(static_ptrs)] = torch.tensor(
             static_ptrs, dtype=torch.int64, device=self.device
         )
+        self.call_args_tab[cl.CA_DISP_SEND_INV] = int(self.disp_send_inv.data_ptr())
+        self.call_args_tab[cl.CA_PHASE_TRACE] = int(self.phase_trace.data_ptr())
         self.ctx_ptrs_tab = self.call_args_tab[:23]
 
     def _init_tp2_relay_queues(
@@ -556,6 +562,8 @@ class GrandMoeContext:
         self.ctrl.zero_()
         self.hrdy_epoch.zero_()
         self.fast_sort_ws.zero_()
+        self.disp_send_inv.fill_(-1)
+        self.phase_trace.zero_()
         if self.world > 1:
             hip = IpcHeap._load_hip()
             IpcHeap._hip_check(

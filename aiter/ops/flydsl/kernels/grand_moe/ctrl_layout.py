@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import math
+import os
 
 # ---------------------------------------------------------------------------
 # Hardware, Workgroup & MX Quantization Constants (gfx950 / CDNA4)
@@ -174,6 +175,8 @@ CA_SITU_BETA1 = 58
 CA_SITU_BETA2 = 59
 CA_CLAMP_LIMIT = 60
 CA_EPS = 61
+CA_DISP_SEND_INV = 62
+CA_PHASE_TRACE = 63
 
 # ---------------------------------------------------------------------------
 # Uncached IPC Arena Header [0 .. 65536)
@@ -285,8 +288,32 @@ def select_bd_windows(
         raise ValueError(
             f"Unsupported model_dim={model_dim}; expected one of {SUPPORTED_MODEL_DIMS}"
         )
-    if small_t_fused or num_tokens <= 1024:
+    if small_t_fused:
         return model_dim, 1, (model_dim,)
+
+    win_override = os.environ.get("GRAND_MOE_WIN_OVERRIDE")
+    if win_override:
+        win_override = win_override.strip()
+        if win_override:
+            wins_ov = tuple(
+                int(x.strip()) for x in win_override.split(",") if x.strip()
+            )
+            if (
+                not wins_ov
+                or len(wins_ov) > CTRL_MAX_WINS
+                or sum(wins_ov) != model_dim
+                or any(w <= 0 or w % 512 != 0 for w in wins_ov)
+            ):
+                raise ValueError(
+                    f"Invalid GRAND_MOE_WIN_OVERRIDE={win_override!r} for model_dim={model_dim}"
+                )
+            return max(wins_ov), len(wins_ov), wins_ov
+
+    if num_tokens <= 1024 and 1024 <= model_dim <= 4096:
+        w0 = ((model_dim // 2 + 511) // 512) * 512
+        w1 = model_dim - w0
+        if w1 > 0:
+            return w0, 2, (w0, w1)
 
     mall_budget = 240 * 1024 * 1024
     m_part_est = (num_tokens * topk + ep_size - 1) // ep_size
@@ -306,6 +333,8 @@ def select_bd_windows(
     if ep_size >= 4:
         if model_dim == 3584 and _fits_mall(2048, 1024):
             return 2048, 3, (2048, 1024, 512)
+        if model_dim == 4096 and _fits_mall(2048, 2048):
+            return 2048, 2, (2048, 2048)
         if model_dim == 4096 and _fits_mall(2048, 1024):
             return 2048, 3, (2048, 1024, 1024)
         if inter_dim_loc is not None and inter_dim_loc >= 640:
@@ -318,12 +347,18 @@ def select_bd_windows(
             assert rem == 0 and wins
             return max(wins), len(wins), tuple(wins)
 
-    if model_dim == 4096 and topk <= 8 and ep_size == 1 and _fits_mall(1024, 1024):
-        return 1024, 4, (1024, 1024, 1024, 1024)
+    if model_dim == 4096 and topk <= 8 and ep_size == 1:
+        if num_tokens <= 8192 and _fits_mall(2048, 1024):
+            return 2048, 3, (2048, 1024, 1024)
+        if _fits_mall(1024, 1024):
+            return 1024, 4, (1024, 1024, 1024, 1024)
 
-    if (
-        ep_size == 2 or (ep_size == 1 and topk > 8 and num_tokens <= 4096)
-    ) and _fits_mall(1024, 1024):
+    if (ep_size == 2 and _fits_mall(1024, 1024)) or (
+        ep_size == 1
+        and topk > 8
+        and num_tokens <= 8192
+        and m_part_est * 1024 * p_elem_bytes <= 0x7FFF0000
+    ):
         n_1024 = model_dim // 1024
         rem = model_dim - n_1024 * 1024
         wins_1024 = [1024] * n_1024 + ([rem] if rem > 0 else [])
