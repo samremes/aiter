@@ -292,7 +292,14 @@ class GrandMoeContext:
             device=self.device,
         )
 
-        max_p_bd = 2048 if ep_size >= 4 else 1024
+        max_p_bd = (
+            2048
+            if (
+                ep_size >= 4
+                or (m_partial_rows_max * 2048 * 2 <= 0x7FFF0000 and topk <= 8)
+            )
+            else 1024
+        )
         p_slot_bytes = max(
             m_partial_rows_max * max_p_bd * 2,
             min(max_t_padded, 1024) * topk * model_dim * 2,
@@ -348,6 +355,12 @@ class GrandMoeContext:
             max_m_padded, dtype=torch.int32, device=self.device
         )
         max_mgroups = (max_m_padded + 31) // 32
+        self.hrdy_epoch = torch.zeros(
+            max_mgroups * 16, dtype=torch.int32, device=self.device
+        )
+        self.fast_sort_ws = torch.zeros(
+            5 * num_experts_total + 16, dtype=torch.int32, device=self.device
+        )
         self.mgroup_tab = torch.empty(
             (max_mgroups, 4), dtype=torch.int32, device=self.device
         )
@@ -414,43 +427,54 @@ class GrandMoeContext:
         e_start = self.ep_rank * self.e_loc
         self.local_expert_mask[e_start : e_start + self.e_loc] = 1
 
-        self.ctx_ptrs_tab = torch.tensor(
-            [
-                self.hq.data_ptr(),
-                self.hss.data_ptr(),
-                self.sorted_ids.data_ptr(),
-                self.sorted_weights.data_ptr(),
-                self.num_valid_ids.data_ptr(),
-                self.route_dst_row.data_ptr(),
-                self.p_buf[0].data_ptr(),
-                self.p_buf[1].data_ptr(),
-                self.s8_buf[0].data_ptr(),
-                self.s8_buf[1].data_ptr(),
-                self.tok_part_off.data_ptr(),
-                self.disp_recv_order.data_ptr(),
-                self.disp_peer_counts.data_ptr(),
-                self.send_buf.data_ptr(),
-                self.peer_ipc_tab.data_ptr(),
-                int(self.sdma_handles_va),
-                int(self.err_va),
-                (
-                    self.relay_bounce_tab.data_ptr()
-                    if self.relay_bounce_tab is not None
-                    else 0
-                ),
-                (
-                    self.relay_poll_tab.data_ptr()
-                    if self.relay_poll_tab is not None
-                    else 0
-                ),
-                self.g2_mgroup_tab.data_ptr(),
-                self.total_g2_tiles_buf.data_ptr(),
-                self.u_owner_buf.data_ptr(),
-                self.owner_sq_buf.data_ptr(),
-            ],
-            dtype=torch.int64,
-            device=self.device,
+        self.call_args_tab = torch.zeros(
+            cl.CA_NUM_SLOTS, dtype=torch.int64, device=self.device
         )
+        static_ptrs = [
+            self.hq.data_ptr(),
+            self.hss.data_ptr(),
+            self.sorted_ids.data_ptr(),
+            self.sorted_weights.data_ptr(),
+            self.num_valid_ids.data_ptr(),
+            self.route_dst_row.data_ptr(),
+            self.p_buf[0].data_ptr(),
+            self.p_buf[1].data_ptr(),
+            self.s8_buf[0].data_ptr(),
+            self.s8_buf[1].data_ptr(),
+            self.tok_part_off.data_ptr(),
+            self.disp_recv_order.data_ptr(),
+            self.disp_peer_counts.data_ptr(),
+            self.send_buf.data_ptr(),
+            self.peer_ipc_tab.data_ptr(),
+            int(self.sdma_handles_va),
+            int(self.err_va),
+            (
+                self.relay_bounce_tab.data_ptr()
+                if self.relay_bounce_tab is not None
+                else 0
+            ),
+            (self.relay_poll_tab.data_ptr() if self.relay_poll_tab is not None else 0),
+            self.g2_mgroup_tab.data_ptr(),
+            self.total_g2_tiles_buf.data_ptr(),
+            self.u_owner_buf.data_ptr(),
+            self.owner_sq_buf.data_ptr(),
+            self.mgroup_tab.data_ptr(),
+            self.total_m_tiles_buf.data_ptr(),
+            self.exp_tile_offs_g2.data_ptr(),
+            self.active_exps_g2.data_ptr(),
+            self.num_active_exps_g2.data_ptr(),
+            self.disp_send_idx.data_ptr(),
+            self.disp_send_cnts.data_ptr(),
+            self.ctrl.data_ptr(),
+            int(self.ipc_me_va),
+            self.epoch_buf.data_ptr(),
+            self.hrdy_epoch.data_ptr(),
+            self.sorted_eids.data_ptr(),
+        ]
+        self.call_args_tab[: len(static_ptrs)] = torch.tensor(
+            static_ptrs, dtype=torch.int64, device=self.device
+        )
+        self.ctx_ptrs_tab = self.call_args_tab[:23]
 
     def _init_tp2_relay_queues(
         self, peer_hip_devices: list[int], relay_devices: tuple[int, ...]
@@ -530,6 +554,8 @@ class GrandMoeContext:
     def reset_epoch(self, val: int = 1) -> None:
         self.epoch_buf.fill_(int(val))
         self.ctrl.zero_()
+        self.hrdy_epoch.zero_()
+        self.fast_sort_ws.zero_()
         if self.world > 1:
             hip = IpcHeap._load_hip()
             IpcHeap._hip_check(

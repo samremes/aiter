@@ -105,6 +105,77 @@ CTRL_HRDY_BASE = 12_288
 CTRL_FULL_CLEAR_WORDS = CTRL_HRDY_BASE + CTRL_MAX_WINS * 16 * 32
 
 # ---------------------------------------------------------------------------
+# 64 x int64 (512 B) Call-Args Descriptor Table ABI (1-Pointer Kernel ABI)
+# Slots 0..34: static GrandMoeContext VAs (written once in __init__)
+# Slots 35..61: dynamic per-call VAs & scalars (written by build_tile_meta)
+# ---------------------------------------------------------------------------
+CA_NUM_SLOTS = 64
+
+CA_HQ = 0
+CA_HSS = 1
+CA_SORTED_IDS = 2
+CA_SORTED_WEIGHTS = 3
+CA_NUM_VALID_IDS = 4
+CA_ROUTE_DST_ROW = 5
+CA_P_BUF0 = 6
+CA_P_BUF1 = 7
+CA_S8_BUF0 = 8
+CA_S8_BUF1 = 9
+CA_TOK_PART_OFF = 10
+CA_DISP_RECV_ORDER = 11
+CA_DISP_PEER_COUNTS = 12
+CA_SEND_BUF = 13
+CA_PEER_IPC_TAB = 14
+CA_SDMA_HANDLES = 15
+CA_ERR = 16
+CA_RELAY_BOUNCE_TAB = 17
+CA_RELAY_POLL_TAB = 18
+CA_G2_MGROUP_TAB = 19
+CA_TOTAL_G2_TILES = 20
+CA_U_OWNER = 21
+CA_OWNER_SQ = 22
+CA_MGROUP_TAB = 23
+CA_TOTAL_M_TILES = 24
+CA_EXP_TILE_OFFS_G2 = 25
+CA_ACTIVE_EXPS_G2 = 26
+CA_NUM_ACTIVE_EXPS_G2 = 27
+CA_DISP_SEND_IDX = 28
+CA_DISP_SEND_CNTS = 29
+CA_CTRL = 30
+CA_IPC_ME = 31
+CA_EPOCH = 32
+CA_HRDY_EPOCH = 33
+CA_SORTED_EIDS = 34
+
+CA_XQ = 35
+CA_XS = 36
+CA_W1 = 37
+CA_W1S = 38
+CA_W2 = 39
+CA_W2S = 40
+CA_OUT = 41
+CA_OUT_SCALE = 42
+CA_RESIDUAL = 43
+CA_RESIDUAL_OUT = 44
+CA_NORM_WEIGHT = 45
+CA_T_IN = 46
+CA_T_GLOBAL = 47
+CA_L_ROWS = 48
+CA_VALID_OWNER_ROWS = 49
+CA_VALID_ROWS_PER_RANK = 50
+CA_M_PARTIAL_ROWS = 51
+CA_MAX_TILES_G1 = 52
+CA_XQ_B = 53
+CA_XS_B = 54
+CA_RANK = 55
+CA_USE_ROUTE = 56
+CA_USE_S8 = 57
+CA_SITU_BETA1 = 58
+CA_SITU_BETA2 = 59
+CA_CLAMP_LIMIT = 60
+CA_EPS = 61
+
+# ---------------------------------------------------------------------------
 # Uncached IPC Arena Header [0 .. 65536)
 # ---------------------------------------------------------------------------
 FLAG_REGION_BYTES = 65_536
@@ -185,6 +256,19 @@ def s8_row_stride(bd: int) -> int:
     return ((bd // MX_SCALE_GROUP) + 15) // 16 * 16
 
 
+def t_bucket_for_tokens(t_global: int) -> int:
+    """Deterministic T-bucket from t_global (identical across all ranks)."""
+    if t_global <= 1024:
+        return 1024
+    if t_global <= 4096:
+        return 4096
+    if t_global <= 8192:
+        return 8192
+    if t_global <= 16384:
+        return 16384
+    return 32768
+
+
 def select_bd_windows(
     model_dim: int,
     num_tokens: int,
@@ -192,24 +276,59 @@ def select_bd_windows(
     *,
     inter_dim_loc: int | None = None,
     ep_size: int = 1,
+    topk: int = 16,
+    p_elem_bytes: int = 1,
+    i_loc_bytes_per_row: int = 0,
 ) -> tuple[int, int, tuple[int, ...]]:
-    """Select max window width BD, window count N_win, and window tuple."""
+    """Select max window width BD, window count N_win, and MALL-aware window tuple."""
     if model_dim not in SUPPORTED_MODEL_DIMS:
         raise ValueError(
             f"Unsupported model_dim={model_dim}; expected one of {SUPPORTED_MODEL_DIMS}"
         )
     if small_t_fused or num_tokens <= 1024:
         return model_dim, 1, (model_dim,)
-    if ep_size >= 4 and (inter_dim_loc is not None and inter_dim_loc >= 640):
-        # Coarser power-of-two windows (2048, 1024, 512) cut HQ re-reads and K-loop prologues
-        rem = model_dim
-        wins: list[int] = []
-        for w in (2048, 1024, 512):
-            while rem >= w:
-                wins.append(w)
-                rem -= w
-        assert rem == 0 and wins
-        return max(wins), len(wins), tuple(wins)
+
+    mall_budget = 240 * 1024 * 1024
+    m_part_est = (num_tokens * topk + ep_size - 1) // ep_size
+    if i_loc_bytes_per_row > 0:
+        h_bytes_est = m_part_est * i_loc_bytes_per_row
+    elif inter_dim_loc is not None:
+        h_bytes_est = m_part_est * (inter_dim_loc // 2)
+    else:
+        h_bytes_est = 0
+
+    def _fits_mall(w0: int, w1: int) -> bool:
+        return (
+            m_part_est * (w0 + w1) * p_elem_bytes + h_bytes_est <= mall_budget
+            and m_part_est * max(w0, w1) * p_elem_bytes <= 0x7FFF0000
+        )
+
+    if ep_size >= 4:
+        if model_dim == 3584 and _fits_mall(2048, 1024):
+            return 2048, 3, (2048, 1024, 512)
+        if model_dim == 4096 and _fits_mall(2048, 1024):
+            return 2048, 3, (2048, 1024, 1024)
+        if inter_dim_loc is not None and inter_dim_loc >= 640:
+            rem = model_dim
+            wins: list[int] = []
+            for w in (2048, 1024, 512):
+                while rem >= w:
+                    wins.append(w)
+                    rem -= w
+            assert rem == 0 and wins
+            return max(wins), len(wins), tuple(wins)
+
+    if model_dim == 4096 and topk <= 8 and ep_size == 1 and _fits_mall(1024, 1024):
+        return 1024, 4, (1024, 1024, 1024, 1024)
+
+    if (
+        ep_size == 2 or (ep_size == 1 and topk > 8 and num_tokens <= 4096)
+    ) and _fits_mall(1024, 1024):
+        n_1024 = model_dim // 1024
+        rem = model_dim - n_1024 * 1024
+        wins_1024 = [1024] * n_1024 + ([rem] if rem > 0 else [])
+        return max(wins_1024), len(wins_1024), tuple(wins_1024)
+
     if model_dim <= 4096 or (inter_dim_loc is not None and inter_dim_loc <= 576):
         bd = 512
     else:

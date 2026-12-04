@@ -141,7 +141,7 @@ def can_use_coop8_p2(
 ) -> bool:
     """Return True when Phase 3 can use 8-wave cooperative owner-row epilogue."""
     return (
-        cfg.dense_combine
+        (cfg.dense_combine or cfg.model_dim <= 8192)
         and (cfg.wire_format == "int4")
         and (cfg.epi_mode in ("rmsnorm_only", "add_rmsnorm", "raw_bf16"))
         and (cfg.out_dtype == "bf16")
@@ -1488,12 +1488,17 @@ def _trigger_band_transport(
                     isa.wait_vmcnt(0)
         else:
             nbytes_b = t_act_unit * rect_x_rt
+            sparse_win_base = (
+                fx.Int64(col_off_i32 // 512)
+                * fx.Int64(cfg.world)
+                * fx.Int64(l_rows_unit)
+                * fx.Int64(cfg.wire_unit_bytes)
+            )
             dst_inbox_va = (
                 peer_ipc_va
                 + comb_inbox_slot_off
-                + (fx.Int64(win_idx_i32) * fx.Int64(cfg.world) + fx.Int64(rank_i32))
-                * fx.Int64(l_rows_unit)
-                * fx.Int64(rect_x_rt)
+                + sparse_win_base
+                + fx.Int64(rank_i32) * fx.Int64(l_rows_unit) * fx.Int64(rect_x_rt)
             )
             cond_off = fx.Int64(cl.IPC_COND_FLAGS_BASE) + (
                 (fx.Int64(slot) * fx.Int64(8) + fx.Int64(peer_rank))
@@ -1670,13 +1675,17 @@ def emit_ksum_and_send_win_8w(
                     )
                     dst_pitch = fx.Int32(cfg.d_wire_pitch)
                 else:
+                    sparse_win_base_s = (
+                        fx.Int64(col_off_i32 // 512)
+                        * fx.Int64(cfg.world)
+                        * fx.Int64(l_rows_unit)
+                        * fx.Int64(cfg.wire_unit_bytes)
+                    )
                     dst_base_va = (
                         ipc_me_va
                         + comb_inbox_slot_off
-                        + (
-                            fx.Int64(win_idx_i32) * fx.Int64(cfg.world)
-                            + fx.Int64(rank_i32)
-                        )
+                        + sparse_win_base_s
+                        + fx.Int64(rank_i32)
                         * fx.Int64(l_rows_unit)
                         * fx.Int64(rect_x_rt)
                     )
@@ -1696,13 +1705,17 @@ def emit_ksum_and_send_win_8w(
                     )
                     dst_pitch = fx.Int32(cfg.d_wire_pitch)
                 else:
+                    sparse_win_base_p = (
+                        fx.Int64(col_off_i32 // 512)
+                        * fx.Int64(cfg.world)
+                        * fx.Int64(l_rows_unit)
+                        * fx.Int64(cfg.wire_unit_bytes)
+                    )
                     dst_base_va = (
                         peer_ipc_va_k
                         + comb_inbox_slot_off
-                        + (
-                            fx.Int64(win_idx_i32) * fx.Int64(cfg.world)
-                            + fx.Int64(rank_i32)
-                        )
+                        + sparse_win_base_p
+                        + fx.Int64(rank_i32)
                         * fx.Int64(l_rows_unit)
                         * fx.Int64(rect_x_rt)
                     )
@@ -3070,6 +3083,38 @@ def emit_combine_and_epilogue_8w(
                 )
             isa.wait_vmcnt(0)
 
+        # Preload per-peer sparse counts and per-chunk sparse window geometry when sparse
+        sparse_cnts: list[fx.Int32] = []
+        if fx.const_expr(not cfg.dense_combine):
+            for g in fx.range_constexpr(cfg.world):
+                sparse_cnts.append(
+                    isa._uni_i32(isa.agent_ld_u32(disp_send_cnts_va + fx.Int64(g * 4)))
+                )
+
+        win_widths_coop = (
+            cfg.windows if cfg.windows is not None else (cfg.bd_win,) * cfg.n_win
+        )
+
+        def _sparse_chunk_geom(c_rt: fx.Int32) -> tuple[fx.Int32, fx.Int32, fx.Int32]:
+            """Return (win_base_bytes, rect_x_bytes, unit_col_bytes) for chunk c_rt."""
+            w_base_b = fx.Int32(0)
+            w_rect_x = fx.Int32(win_widths_coop[0] // 512 * cfg.wire_unit_bytes)
+            u_col_b = fx.Int32(0)
+            cur_c = 0
+            for w_val in win_widths_coop:
+                nc_w = w_val // 512
+                in_w = (c_rt >= fx.Int32(cur_c)) & (c_rt < fx.Int32(cur_c + nc_w))
+                w_base_b = in_w.select(
+                    fx.Int32(cur_c * cfg.world * cfg.wire_unit_bytes) * l_rows_unit,
+                    w_base_b,
+                )
+                w_rect_x = in_w.select(fx.Int32(nc_w * cfg.wire_unit_bytes), w_rect_x)
+                u_col_b = in_w.select(
+                    (c_rt - fx.Int32(cur_c)) * fx.Int32(cfg.wire_unit_bytes), u_col_b
+                )
+                cur_c += nc_w
+            return w_base_b, w_rect_x, u_col_b
+
         def _issue_chunk_coop(
             c_rt: fx.Int32,
             row_u: fx.Int32,
@@ -3087,6 +3132,33 @@ def emit_combine_and_epilogue_8w(
                 )
                 meta_dw = isa.buf_load_i32(
                     inbox_rsrc, meta_voff, blk_soff, aux=isa.AUX_SYS
+                )
+                raw_c.append((nib_dw, meta_dw))
+            return raw_c
+
+        def _issue_chunk_coop_sparse(
+            w_base_b: fx.Int32,
+            w_rect_x: fx.Int32,
+            u_col_b: fx.Int32,
+            g_hit_list: list[fx.Boolean],
+            g_row_u_list: list[fx.Int32],
+            g_nib_voff_list: list[fx.Int32],
+            g_meta_voff_list: list[fx.Int32],
+        ):
+            raw_c = []
+            for g in fx.range_constexpr(cfg.world):
+                hit_g = g_hit_list[g]
+                blk_soff = hit_g.select(
+                    w_base_b
+                    + (fx.Int32(g) * l_rows_unit + g_row_u_list[g]) * w_rect_x
+                    + u_col_b,
+                    fx.Int32(0),
+                )
+                nib_dw = isa.buf_load_i32(
+                    inbox_rsrc, g_nib_voff_list[g], blk_soff, aux=isa.AUX_SYS
+                )
+                meta_dw = isa.buf_load_i32(
+                    inbox_rsrc, g_meta_voff_list[g], blk_soff, aux=isa.AUX_SYS
                 )
                 raw_c.append((nib_dw, meta_dw))
             return raw_c
@@ -3200,41 +3272,126 @@ def emit_combine_and_epilogue_8w(
             z_v4 = fx.full(4, 0, fx.Int32)
             z_acc = [fx.full(2, 0.0, fx.Float32)] * 4
 
-            def _issue_row_coop(r_idx: fx.Int32):
-                row_u = r_idx // fx.Int32(cfg.wire_unit_rows)
-                row_in_blk = r_idx % fx.Int32(cfg.wire_unit_rows)
-                nib_voff = row_in_blk * fx.Int32(256) + lane * fx.Int32(4)
-                meta_voff = is_gb_lane.select(
-                    fx.Int32(1024) + row_in_blk * fx.Int32(32) + lane * fx.Int32(4),
-                    is_ew_lane.select(
-                        fx.Int32(1152) + row_in_blk * fx.Int32(4),
-                        fx.Int32(cl.DROP_OFF),
-                    ),
+            if fx.const_expr(not cfg.dense_combine):
+                w0_base_b, w0_rect_x, u0_col_b = _sparse_chunk_geom(c0)
+                w1_base_b, w1_rect_x, u1_col_b = (
+                    _sparse_chunk_geom(c1)
+                    if fx.const_expr(max_cpw == 2)
+                    else (fx.Int32(0), fx.Int32(0), fx.Int32(0))
                 )
+
+            def _issue_row_coop(r_idx: fx.Int32):
                 row_soff = r_idx * fx.Int32(cfg.model_dim * 2)
                 raw0 = list(z_raw)
                 res0 = z_v4
-                if has_c0:
-                    raw0 = _issue_chunk_coop(c0, row_u, nib_voff, meta_voff)
-                    if fx.const_expr(cfg.epi_mode == "add_rmsnorm"):
-                        res0 = isa.buf_load_v4i32(
-                            res_in_rsrc,
-                            c0 * fx.Int32(1024) + lane * fx.Int32(16),
-                            row_soff,
-                            aux=isa.AUX_NT,
-                        )
                 raw1 = list(z_raw)
                 res1 = z_v4
-                if fx.const_expr(max_cpw == 2):  # noqa: SIM102
-                    if has_c1:
-                        raw1 = _issue_chunk_coop(c1, row_u, nib_voff, meta_voff)
+                if fx.const_expr(cfg.dense_combine):
+                    row_u = r_idx // fx.Int32(cfg.wire_unit_rows)
+                    row_in_blk = r_idx % fx.Int32(cfg.wire_unit_rows)
+                    nib_voff = row_in_blk * fx.Int32(256) + lane * fx.Int32(4)
+                    meta_voff = is_gb_lane.select(
+                        fx.Int32(1024) + row_in_blk * fx.Int32(32) + lane * fx.Int32(4),
+                        is_ew_lane.select(
+                            fx.Int32(1152) + row_in_blk * fx.Int32(4),
+                            fx.Int32(cl.DROP_OFF),
+                        ),
+                    )
+                    if has_c0:
+                        raw0 = _issue_chunk_coop(c0, row_u, nib_voff, meta_voff)
                         if fx.const_expr(cfg.epi_mode == "add_rmsnorm"):
-                            res1 = isa.buf_load_v4i32(
+                            res0 = isa.buf_load_v4i32(
                                 res_in_rsrc,
-                                c1 * fx.Int32(1024) + lane * fx.Int32(16),
+                                c0 * fx.Int32(1024) + lane * fx.Int32(16),
                                 row_soff,
                                 aux=isa.AUX_NT,
                             )
+                    if fx.const_expr(max_cpw == 2):  # noqa: SIM102
+                        if has_c1:
+                            raw1 = _issue_chunk_coop(c1, row_u, nib_voff, meta_voff)
+                            if fx.const_expr(cfg.epi_mode == "add_rmsnorm"):
+                                res1 = isa.buf_load_v4i32(
+                                    res_in_rsrc,
+                                    c1 * fx.Int32(1024) + lane * fx.Int32(16),
+                                    row_soff,
+                                    aux=isa.AUX_NT,
+                                )
+                else:
+                    g_hit_list: list[fx.Boolean] = []
+                    g_row_u_list: list[fx.Int32] = []
+                    g_nib_voff_list: list[fx.Int32] = []
+                    g_meta_voff_list: list[fx.Int32] = []
+                    for g in fx.range_constexpr(cfg.world):
+                        cnt_g = sparse_cnts[g]
+                        i_found = fx.Int32(-1)
+                        if cnt_g > fx.Int32(0):
+                            if lane == fx.Int32(0):
+                                idx_arr_va = disp_send_idx_va + fx.Int64(g) * fx.Int64(
+                                    l_rows_i32
+                                ) * fx.Int64(4)
+                                i_found = _binary_search_sorted_i32(
+                                    idx_arr_va, cnt_g, r_idx
+                                )
+                            i_found = _readfirstlane_convergent(i_found)
+                        hit_g = i_found >= fx.Int32(0)
+                        safe_i = hit_g.select(i_found, fx.Int32(0))
+                        g_ru = safe_i // fx.Int32(cfg.wire_unit_rows)
+                        g_rib = safe_i % fx.Int32(cfg.wire_unit_rows)
+                        g_nib = hit_g.select(
+                            g_rib * fx.Int32(256) + lane * fx.Int32(4),
+                            fx.Int32(cl.DROP_OFF),
+                        )
+                        g_meta = hit_g.select(
+                            is_gb_lane.select(
+                                fx.Int32(1024)
+                                + g_rib * fx.Int32(32)
+                                + lane * fx.Int32(4),
+                                is_ew_lane.select(
+                                    fx.Int32(1152) + g_rib * fx.Int32(4),
+                                    fx.Int32(cl.DROP_OFF),
+                                ),
+                            ),
+                            fx.Int32(cl.DROP_OFF),
+                        )
+                        g_hit_list.append(hit_g)
+                        g_row_u_list.append(g_ru)
+                        g_nib_voff_list.append(g_nib)
+                        g_meta_voff_list.append(g_meta)
+                    if has_c0:
+                        raw0 = _issue_chunk_coop_sparse(
+                            w0_base_b,
+                            w0_rect_x,
+                            u0_col_b,
+                            g_hit_list,
+                            g_row_u_list,
+                            g_nib_voff_list,
+                            g_meta_voff_list,
+                        )
+                        if fx.const_expr(cfg.epi_mode == "add_rmsnorm"):
+                            res0 = isa.buf_load_v4i32(
+                                res_in_rsrc,
+                                c0 * fx.Int32(1024) + lane * fx.Int32(16),
+                                row_soff,
+                                aux=isa.AUX_NT,
+                            )
+                    if fx.const_expr(max_cpw == 2):  # noqa: SIM102
+                        if has_c1:
+                            raw1 = _issue_chunk_coop_sparse(
+                                w1_base_b,
+                                w1_rect_x,
+                                u1_col_b,
+                                g_hit_list,
+                                g_row_u_list,
+                                g_nib_voff_list,
+                                g_meta_voff_list,
+                            )
+                            if fx.const_expr(cfg.epi_mode == "add_rmsnorm"):
+                                res1 = isa.buf_load_v4i32(
+                                    res_in_rsrc,
+                                    c1 * fx.Int32(1024) + lane * fx.Int32(16),
+                                    row_soff,
+                                    aux=isa.AUX_NT,
+                                )
                 return raw0, raw1, res0, res1
 
             r_cur = remapped_wg
@@ -3714,10 +3871,9 @@ def emit_combine_and_epilogue_8w(
                                 sq_sum_pre = sq_sum_pre + val_e * val_e
                             rocdl.sched_barrier(0)
             else:
-                g_row_soff_list: list[fx.Int32] = []
+                g_row_u_list_fb: list[fx.Int32] = []
                 g_row_in_blk_list: list[fx.Int32] = []
                 for g in fx.range_constexpr(cfg.world):
-                    g_i32 = fx.Int32(g)
                     cnt_g = isa.agent_ld_u32(disp_send_cnts_va + fx.Int64(g * 4))
                     i_found = fx.Int32(-1)
                     if cnt_g > fx.Int32(0):
@@ -3729,24 +3885,35 @@ def emit_combine_and_epilogue_8w(
                                 idx_arr_va, cnt_g, r_loc
                             )
                         i_found = _readfirstlane_convergent(i_found)
-                    g_soff = fx.Int32(-1)
+                    g_ru = fx.Int32(-1)
                     g_rib = fx.Int32(0)
                     if i_found >= fx.Int32(0):
                         g_rib = i_found % fx.Int32(cfg.wire_unit_rows)
-                        g_soff = (
-                            g_i32 * l_rows_unit
-                            + (i_found // fx.Int32(cfg.wire_unit_rows))
-                        ) * fx.Int32(cfg.rect_x)
-                    g_row_soff_list.append(g_soff)
+                        g_ru = i_found // fx.Int32(cfg.wire_unit_rows)
+                    g_row_u_list_fb.append(g_ru)
                     g_row_in_blk_list.append(g_rib)
 
-                win_stride = fx.Int32(cfg.world) * l_rows_unit * fx.Int32(cfg.rect_x)
+                win_widths_fb = (
+                    cfg.windows
+                    if cfg.windows is not None
+                    else (cfg.bd_win,) * cfg.n_win
+                )
+                chunk_meta_fb: list[tuple[int, int, int]] = []
+                cur_c_fb = 0
+                for w_val_fb in win_widths_fb:
+                    nc_fb = w_val_fb // 512
+                    for uc_fb in range(nc_fb):
+                        chunk_meta_fb.append((cur_c_fb, nc_fb, uc_fb))
+                    cur_c_fb += nc_fb
+
                 for c in fx.range_constexpr(n_chunks):
-                    win_idx_c = c // cfg.n_unit_cols
-                    unit_col_c = c % cfg.n_unit_cols
-                    win_off_c = fx.Int32(win_idx_c) * win_stride + fx.Int32(
-                        unit_col_c * cfg.wire_unit_bytes
+                    c_w_start, c_w_nc, c_u_col = chunk_meta_fb[c]
+                    w_base_fb = (
+                        fx.Int32(c_w_start * cfg.world * cfg.wire_unit_bytes)
+                        * l_rows_unit
                     )
+                    w_rect_fb = fx.Int32(c_w_nc * cfg.wire_unit_bytes)
+                    u_col_fb = fx.Int32(c_u_col * cfg.wire_unit_bytes)
                     raw_list = []
                     for g in fx.range_constexpr(cfg.world):
                         if fx.const_expr(cfg.wire_format == "bf16"):
@@ -3756,11 +3923,16 @@ def emit_combine_and_epilogue_8w(
                             )
                         else:
                             raw_g = (fx.Int32(0), fx.Int32(0), fx.Int32(0))
-                        g_soff = g_row_soff_list[g]
-                        if g_soff >= fx.Int32(0):
+                        g_ru = g_row_u_list_fb[g]
+                        if g_ru >= fx.Int32(0):
+                            g_blk_soff = (
+                                w_base_fb
+                                + (fx.Int32(g) * l_rows_unit + g_ru) * w_rect_fb
+                                + u_col_fb
+                            )
                             raw_g = _issue_wire_8_loads(
                                 inbox_rsrc,
-                                g_soff + win_off_c,
+                                g_blk_soff,
                                 g_row_in_blk_list[g],
                                 lane,
                                 wire_format=cfg.wire_format,
@@ -3770,7 +3942,7 @@ def emit_combine_and_epilogue_8w(
                     isa.wait_vmcnt(0)
                     rocdl.sched_barrier(0)
                     for g in fx.range_constexpr(cfg.world):
-                        if g_row_soff_list[g] >= fx.Int32(0):
+                        if g_row_u_list_fb[g] >= fx.Int32(0):
                             dec = _unpack_wire_8_loads(
                                 raw_list[g], lane, wire_format=cfg.wire_format
                             )

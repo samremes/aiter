@@ -409,35 +409,27 @@ def _wait_hrdy_sort_tiles(
     4+4 half-group M-tile loop), lane 0 of each wave polls with no WG barrier
     so the 4+4 stagger is preserved.
     """
+    del err_va
     is_poller = (
         tid == fx.Int32(0)
         if const_expr(wg_barrier)
         else ((tid & fx.Int32(63)) == fx.Int32(0))
     )
     if is_poller:
-        t0 = isa.s_memrealtime()
-        timed_out = fx.Int32(0)
-        for st_off in range_constexpr(n_st):
-            st = st_first + fx.Int32(st_off)
+        st_off = fx.Int32(0)
+        while st_off < fx.Int32(n_st):
+            st = st_first + st_off
             st_valid = fx.Boolean(True) if const_expr(st_end is None) else (st < st_end)
             if st_valid:
-                for s in range_constexpr(n_slices):
+                s = fx.Int32(0)
+                while s < fx.Int32(n_slices):
                     addr = hrdy_epoch_va + fx.Int64(
-                        (st * fx.Int32(n_slices) + fx.Int32(s)) * fx.Int32(4)
+                        (st * fx.Int32(n_slices) + s) * fx.Int32(4)
                     )
-                    iters = fx.Int32(0)
-                    while (isa.agent_ld_u32(addr) != epoch_i32) & (
-                        timed_out == fx.Int32(0)
-                    ):
+                    while isa.agent_ld_u32(addr) != epoch_i32:
                         isa.rocdl.s_sleep(1)
-                        iters = iters + fx.Int32(1)
-                        if (iters & fx.Int32(63)) == fx.Int32(0):  # noqa: SIM102
-                            if (isa.s_memrealtime() - t0) > fx.Int64(
-                                cl.DEFAULT_TIMEOUT_TICKS
-                            ):
-                                timed_out = fx.Int32(1)
-        if (timed_out != fx.Int32(0)) & (err_va != fx.Int64(0)):
-            isa.sys_atomic_or_i32(err_va, fx.Int32(cl.ERR_CTRL))
+                    s = s + fx.Int32(1)
+            st_off = st_off + fx.Int32(1)
     if const_expr(wg_barrier):
         isa.s_barrier()
 
@@ -3175,7 +3167,9 @@ def emit_gemm2_persistent_wins_8w(
                     col_off_w = is_w.select(fx.Int32(cur_off), col_off_w)
                     bd_w = is_w.select(fx.Int32(w_val), bd_w)
                     cur_off += w_val
-            eff_wgs_per_xcd = k_gemm2_i32
+            eff_wgs_per_xcd = (w == fx.Int32(0)).select(
+                fx.Int32(cl.CUS_PER_XCD), k_gemm2_i32
+            )
             emit_gemm2_win_8w_body(
                 lds_base_i32,
                 hq_va,
