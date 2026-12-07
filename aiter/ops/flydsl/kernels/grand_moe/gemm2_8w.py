@@ -339,6 +339,62 @@ def _claim_next_active_expert(
     return res
 
 
+@flyc.jit
+def _claim_next_active_expert_batch(
+    ctrl_slot_va: fx.Int64,
+    ctrl_cur_off_words: fx.Int32,
+    num_active_exps_i32: fx.Int32,
+    xcd_i32: fx.Int32,
+    lds_claim_addr: fx.Int32,
+    wave_i32: fx.Int32,
+    lane_i32: fx.Int32,
+    batch_i32: fx.Int32,
+    *,
+    static_base_per_xcd: fx.Int32 | int = 0,
+) -> tuple[fx.Int32, fx.Int32]:
+    """Claim up to batch_i32 (1 or 2) contiguous items via XCD cursor + ring stealing."""
+    base_i32 = fx.Int32(static_base_per_xcd)
+    res0 = fx.Int32(-1)
+    res1 = fx.Int32(-1)
+    if num_active_exps_i32 > base_i32 * fx.Int32(8):
+        if wave_i32 == fx.Int32(0) and lane_i32 == fx.Int32(0):
+            q = fx.Uint32(num_active_exps_i32) // fx.Uint32(8)
+            rem = fx.Uint32(num_active_exps_i32) % fx.Uint32(8)
+            found = fx.Int32(-1)
+            d = fx.Int32(0)
+            while d < fx.Int32(8) and found == fx.Int32(-1):
+                vic = (xcd_i32 + d) & fx.Int32(7)
+                v_len = fx.Int32(q) + (fx.Uint32(vic) < rem).select(
+                    fx.Int32(1), fx.Int32(0)
+                )
+                v_start = fx.Int32(q) * vic + (fx.Uint32(vic) < rem).select(
+                    vic, fx.Int32(rem)
+                )
+                dyn_len = v_len - base_i32
+                if dyn_len > fx.Int32(0):
+                    cur_addr = ctrl_slot_va + fx.Int64(
+                        (ctrl_cur_off_words + fx.Int32(32) * vic) * fx.Int32(4)
+                    )
+                    if isa.agent_ld_u32(cur_addr) < dyn_len:
+                        idx = isa.agent_atomic_add_i32(cur_addr, batch_i32)
+                        if idx < dyn_len:
+                            w0 = v_start + base_i32 + idx
+                            has_nxt = (
+                                (batch_i32 > fx.Int32(1)) & (idx + fx.Int32(1) < dyn_len)
+                            ).select(fx.Int32(1), fx.Int32(0))
+                            found = (w0 << fx.Int32(1)) | has_nxt
+                d = d + fx.Int32(1)
+            _lds_store_i32(lds_claim_addr, found)
+        isa.wait_lgkmcnt(0)
+        isa.s_barrier()
+        packed = isa._uni_i32(_lds_load_i32(lds_claim_addr))
+        if packed >= fx.Int32(0):
+            res0 = isa._uni_i32(packed.shrui(fx.Int32(1)))
+            if (packed & fx.Int32(1)) != fx.Int32(0):
+                res1 = isa._uni_i32(res0 + fx.Int32(1))
+    return res0, res1
+
+
 def _emit_16x16_step(
     w_vec,
     h_vec,
@@ -2846,21 +2902,60 @@ def _emit_mode_c2_or_c3(
         sub_step, n_splits, total_work_g2 = _choose_subtile_split(
             total_g2_tiles_i32, n_subtiles_rt, gx_u
         )
+        cur_off_c2 = (
+            cl.CTRL_GEMM2_XCD_CUR_BASE
+            + (win_idx_i32 & fx.Int32(cl.CTRL_MAX_WINS - 1)) * 256
+        )
         w_id = fx.Int32(-1)
+        pending_w_id = fx.Int32(-1)
+        r_st = fx.Int32(0)
+        n_static_rounds = fx.Int32(0)
+        static_base_c2 = fx.Int32(0)
+        slot_s = fx.Int32(0)
+        v_start_s = fx.Int32(0)
+        v_len_s = fx.Int32(0)
+        batch_w0 = fx.Int32(1)
         if use_static_first_c2:
-            w_id = _claim_first_active_expert(
-                total_work_g2, active_wgs_per_xcd=active_wgs_per_xcd
+            wg_x_s = fx.Int32(gpu.block_id("x"))
+            xcd_s = wg_x_s & fx.Int32(7)
+            slot_s = wg_x_s.shrui(fx.Int32(3))
+            q_s = fx.Uint32(total_work_g2) // fx.Uint32(8)
+            rem_s = fx.Uint32(total_work_g2) % fx.Uint32(8)
+            v_len_s = isa._uni_i32(
+                fx.Int32(q_s)
+                + (fx.Uint32(xcd_s) < rem_s).select(fx.Int32(1), fx.Int32(0))
             )
+            v_start_s = isa._uni_i32(
+                fx.Int32(q_s) * xcd_s
+                + (fx.Uint32(xcd_s) < rem_s).select(xcd_s, fx.Int32(rem_s))
+            )
+            n_full_s = fx.Int32(q_s) // per_xcd_c2
+            n_static_rounds = isa._uni_i32(
+                (n_full_s > fx.Int32(1)).select(n_full_s - fx.Int32(1), fx.Int32(1))
+            )
+            static_base_c2 = isa._uni_i32(n_static_rounds * per_xcd_c2)
+            w_id = isa._uni_i32(
+                ((slot_s < per_xcd_c2) & (slot_s < v_len_s)).select(
+                    v_start_s + slot_s, fx.Int32(-1)
+                )
+            )
+            r_st = fx.Int32(1)
         else:
-            w_id = _claim_next_active_expert(
+            gx_i32 = fx.Int32(gx_u)
+            batch_w0 = isa._uni_i32(
+                (total_work_g2 >= gx_i32 * fx.Int32(2)).select(
+                    fx.Int32(2), fx.Int32(1)
+                )
+            )
+            w_id, pending_w_id = _claim_next_active_expert_batch(
                 ctrl_slot_va,
-                cl.CTRL_GEMM2_XCD_CUR_BASE
-                + (win_idx_i32 & fx.Int32(cl.CTRL_MAX_WINS - 1)) * 256,
+                cur_off_c2,
                 total_work_g2,
                 xcd,
                 off_claim,
                 wave,
                 lane,
+                batch_w0,
             )
         while w_id >= fx.Int32(0):
             g2_idx = isa._uni_i32(fx.Int32(fx.Uint32(w_id) // fx.Uint32(n_splits)))
@@ -2872,17 +2967,41 @@ def _emit_mode_c2_or_c3(
             row0 = isa._uni_i32(isa.agent_ld_u32(g2_mg_base + fx.Int64(4)))
             row_end = isa._uni_i32(isa.agent_ld_u32(g2_mg_base + fx.Int64(8)))
             _process_tile_c2(e_idx, row0, row_end, n_sub_start=ns0, n_sub_end=ns1)
-            w_id = _claim_next_active_expert(
-                ctrl_slot_va,
-                cl.CTRL_GEMM2_XCD_CUR_BASE
-                + (win_idx_i32 & fx.Int32(cl.CTRL_MAX_WINS - 1)) * 256,
-                total_work_g2,
-                xcd,
-                off_claim,
-                wave,
-                lane,
-                static_base_per_xcd=per_xcd_c2,
-            )
+            if use_static_first_c2:
+                if r_st < n_static_rounds:
+                    idx_n = slot_s + r_st * per_xcd_c2
+                    w_id = isa._uni_i32(
+                        ((slot_s < per_xcd_c2) & (idx_n < v_len_s)).select(
+                            v_start_s + idx_n, fx.Int32(-1)
+                        )
+                    )
+                    r_st = r_st + fx.Int32(1)
+                else:
+                    w_id = _claim_next_active_expert(
+                        ctrl_slot_va,
+                        cur_off_c2,
+                        total_work_g2,
+                        xcd,
+                        off_claim,
+                        wave,
+                        lane,
+                        static_base_per_xcd=static_base_c2,
+                    )
+            else:
+                if pending_w_id >= fx.Int32(0):
+                    w_id = pending_w_id
+                    pending_w_id = fx.Int32(-1)
+                else:
+                    w_id, pending_w_id = _claim_next_active_expert_batch(
+                        ctrl_slot_va,
+                        cur_off_c2,
+                        total_work_g2,
+                        xcd,
+                        off_claim,
+                        wave,
+                        lane,
+                        batch_w0,
+                    )
         return
 
     total_m_tiles = isa._uni_i32(fx.Int32(exp_offs_ptr[fx.Int32(cfg.num_experts_loc)]))
