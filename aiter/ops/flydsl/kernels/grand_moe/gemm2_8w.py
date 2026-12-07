@@ -1870,6 +1870,37 @@ def _emit_mode_c2_or_c3(
         lds_wb_tile = isa._uni_i32(lds_base_i32 + w_rel * fx.Int32(1024))
         h_arena_off_tile = k_stages_c2 * w_slot_bytes
 
+        # Hoist tile-invariant route_dst_row lookups once per M-tile (separate lane->row maps for P vs FP8 S8)
+        n_row_quads = max(1, rows_per_wave // 16)
+        p_dst_r_tile = []
+        for rq in range_constexpr(n_row_quads):
+            row_in_half_t = (
+                w_rel * fx.Int32(rows_per_wave)
+                + fx.Int32(rq * 16)
+                + fx.Int32(4) * m_lane
+                + kgrp
+            )
+            r_abs_c_t = row0 + half_row_base + row_in_half_t
+            dst_r_t = fx.Int32(-1)
+            if r_abs_c_t < row_end:
+                dst_r_t = _resolve_dst_row_c2(r_abs_c_t)
+            p_dst_r_tile.append(dst_r_t)
+
+        s8_rows_per_wave = max(1, BM_total // 8)
+        s8_dst_r_tile = fx.Int32(-1)
+        s8_valid_tile = fx.Int32(0) != fx.Int32(0)
+        if const_expr(cfg.p_dtype == "fp8"):
+            if wave * fx.Int32(s8_rows_per_wave) + lane < fx.Int32(
+                BM_total
+            ) and lane < fx.Int32(s8_rows_per_wave):
+                r_s8_t = wave * fx.Int32(s8_rows_per_wave) + lane
+                r_s8_abs_t = row0 + r_s8_t
+                if r_s8_abs_t < row_end:
+                    s8_dst_r_tile = _resolve_dst_row_c2(r_s8_abs_t)
+            s8_valid_tile = (s8_dst_r_tile >= fx.Int32(0)) & (
+                s8_dst_r_tile < m_partial_rows_i32
+            )
+
         # Hoist tile-invariant rw_vals + initial n_sub_rt=0 slot 0 DMA/scales before N-subtile loop
         rw_tile_vals = []
         ws_c0 = fx.Int32(0)
@@ -2662,18 +2693,8 @@ def _emit_mode_c2_or_c3(
                             hs_c1 = hs_ns[1]
 
             # Read CShuffle & store via DPP row_share:0..m_quads_per_wave-1
-            n_row_quads = max(1, rows_per_wave // 16)
             for rq in range_constexpr(n_row_quads):
-                row_in_half = (
-                    w_rel * fx.Int32(rows_per_wave)
-                    + fx.Int32(rq * 16)
-                    + fx.Int32(4) * m_lane
-                    + kgrp
-                )
-                r_abs_c = row0 + half_row_base + row_in_half
-                dst_r = fx.Int32(-1)
-                if r_abs_c < row_end:
-                    dst_r = _resolve_dst_row_c2(r_abs_c)
+                dst_r = p_dst_r_tile[rq]
                 base_b = dst_r * fx.Int32(row_bytes) + n_sub_rt * fx.Int32(
                     BN_D * p_elem_bytes
                 )
@@ -2713,22 +2734,16 @@ def _emit_mode_c2_or_c3(
 
             # Flush S8 in 16B chunks (every 2 N-subtiles = 16 B, or final subtile; 8B when single-subtile split)
             # off_s8_half was already synchronized by the CShuffle barrier above.
-            if const_expr(cfg.p_dtype == "fp8") and (
+            if const_expr(cfg.p_dtype == "fp8") and (  # noqa: SIM102
                 ((n_sub_rt & fx.Int32(1)) == fx.Int32(1))
                 | (n_sub_rt == (n_sub_e - fx.Int32(1)))
             ):
-                s8_rows_per_wave = max(1, BM_total // 8)
                 if wave * fx.Int32(s8_rows_per_wave) + lane < fx.Int32(
                     BM_total
                 ) and lane < fx.Int32(s8_rows_per_wave):
                     r_s8 = wave * fx.Int32(s8_rows_per_wave) + lane
-                    r_s8_abs = row0 + r_s8
-                    s8_dst_r = fx.Int32(-1)
-                    if r_s8_abs < row_end:
-                        s8_dst_r = _resolve_dst_row_c2(r_s8_abs)
-                    s8_valid = (s8_dst_r >= fx.Int32(0)) & (
-                        s8_dst_r < m_partial_rows_i32
-                    )
+                    s8_dst_r = s8_dst_r_tile
+                    s8_valid = s8_valid_tile
                     if ((n_sub_e - n_sub_s) == fx.Int32(1)) | (
                         ((n_sub_rt & fx.Int32(1)) == fx.Int32(0))
                         & (n_sub_rt == (n_sub_e - fx.Int32(1)))

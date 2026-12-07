@@ -5464,9 +5464,7 @@ def get_compiled_pipeline(key: PipelineKey) -> dict:
         )
     )
 
-    if key.ep_size >= 4:
-        k_g2 = 26
-    elif key.ep_size == 2:
+    if key.ep_size >= 4 or key.ep_size == 2:
         k_g2 = 24
     elif key.topk >= 12:
         k_g2 = 22

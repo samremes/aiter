@@ -364,6 +364,10 @@ def select_bd_windows(
         )
 
     if ep_size >= 4:
+        if model_dim == 5120 and _fits_mall(2560, 2560):
+            return 2560, 2, (2560, 2560)
+        if model_dim == 3584 and _fits_mall(2048, 1536):
+            return 2048, 2, (2048, 1536)
         if model_dim == 3584 and _fits_mall(2048, 1024):
             return 2048, 3, (2048, 1024, 512)
         if model_dim == 4096 and _fits_mall(2048, 2048):

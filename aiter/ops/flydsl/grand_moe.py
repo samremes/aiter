@@ -292,16 +292,42 @@ class GrandMoeContext:
             device=self.device,
         )
 
-        max_p_bd = (
-            2048
-            if (
-                ep_size >= 4
-                or (m_partial_rows_max * 2048 * 2 <= 0x7FFF0000 and topk <= 8)
+        t_buckets_check = [
+            tb
+            for tb in (1024, 4096, 8192, 16384, 32768)
+            if tb <= cl.t_bucket_for_tokens(max_tokens)
+        ]
+        if not t_buckets_check:
+            t_buckets_check = [cl.t_bucket_for_tokens(max_tokens)]
+        max_p_bd_fp8 = 512
+        max_p_bd_bf16 = 512
+        for tb in t_buckets_check:
+            bd_1, _, _ = cl.select_bd_windows(
+                model_dim,
+                tb,
+                small_t_fused=False,
+                inter_dim_loc=self.i_loc,
+                ep_size=ep_size,
+                topk=topk,
+                p_elem_bytes=1,
+                i_loc_bytes_per_row=self.i_loc // 2,
             )
-            else 1024
-        )
+            max_p_bd_fp8 = max(max_p_bd_fp8, bd_1)
+            bd_2, _, _ = cl.select_bd_windows(
+                model_dim,
+                tb,
+                small_t_fused=False,
+                inter_dim_loc=self.i_loc,
+                ep_size=ep_size,
+                topk=topk,
+                p_elem_bytes=2,
+                i_loc_bytes_per_row=self.i_loc // 2,
+            )
+            max_p_bd_bf16 = max(max_p_bd_bf16, bd_2)
+        max_p_bd = max(max_p_bd_fp8, max_p_bd_bf16)
         p_slot_bytes = max(
-            m_partial_rows_max * max_p_bd * 2,
+            m_partial_rows_max * max_p_bd_fp8,
+            m_partial_rows_max * max_p_bd_bf16 * 2,
             min(max_t_padded, 1024) * topk * model_dim * 2,
         )
         s8_slot_bytes = max(
