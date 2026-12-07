@@ -438,6 +438,9 @@ class GrandMoeContext:
         self.ep_pack_src_row = torch.empty(
             (world, l_rows_max), dtype=torch.int32, device=self.device
         )
+        self.ep_pack_dst_slot = torch.empty(
+            (l_rows_max, world), dtype=torch.int32, device=self.device
+        )
         self.xq_recv_buf = torch.empty(
             (world * l_rows_max, model_dim), dtype=torch.uint8, device=self.device
         )

@@ -900,6 +900,278 @@ def _compile_ep_send_sdma_kernel(
     return isa.fast_launcher(_launch)
 
 
+def _compile_ep_send_merged_kernel(
+    world: int,
+    g_exp: int,
+    disp_slot0_off: int,
+    disp_slot_bytes: int,
+    wait_prev_epoch: bool,
+):
+    """Merged wait_prev_epoch + cnt_exch + self-stage + CU-P2P meta push + IOD SDMA."""
+    kname = f"gm_ep_send_merged_W{world}_G{g_exp}_wp{int(wait_prev_epoch)}"
+
+    @flyc.kernel(name=kname, known_block_size=[256, 1, 1])
+    def _merged_kernel(
+        send_buf_va: fx.Int64,
+        disp_send_cnts_va: fx.Int64,
+        send_grp_cnts_va: fx.Int64,
+        ipc_me_va: fx.Int64,
+        peer_ipc_tab_va: fx.Int64,
+        handles_va: fx.Int64,
+        err_va: fx.Int64,
+        epoch_va: fx.Int64,
+        xq_b: fx.Int32,
+        xs_b: fx.Int32,
+        ids_b: fx.Int32,
+        w_b: fx.Int32,
+        l_rows_i32: fx.Int32,
+        rank_i32: fx.Int32,
+    ):
+        tid = fx.Int32(gpu.thread_id("x"))
+        wg_x = fx.Int32(gpu.block_id("x"))
+        wave_in_wg = tid >> fx.Int32(6)
+        lane = tid & fx.Int32(63)
+        g_tid = wg_x * fx.Int32(256) + tid
+        g_stride = fx.Int32(64 * 256)
+
+        epoch_i32 = isa._uni_i32(isa.agent_ld_u32(epoch_va))
+        if fx.const_expr(wait_prev_epoch and world > 1):
+            if wave_in_wg == fx.Int32(0):
+                sdma.wait_ipc_flags_sys(
+                    ipc_me_va,
+                    cl.PH_DISP_CNT,
+                    1,
+                    rank_i32,
+                    epoch_i32 - fx.Int32(1),
+                    world,
+                    lane,
+                    err_va,
+                    include_self=False,
+                )
+            isa.s_barrier()
+
+        slot = epoch_i32 & fx.Int32(1)
+        epoch_u64 = fx.Int64(fx.Uint32(epoch_i32))
+        w_l_rows = fx.Int64(world) * fx.Int64(l_rows_i32)
+        xs_base_off = w_l_rows * fx.Int64(xq_b)
+        ids_base_off = xs_base_off + w_l_rows * fx.Int64(xs_b)
+        w_base_off = ids_base_off + w_l_rows * fx.Int64(ids_b)
+        ro_base_off = w_base_off + w_l_rows * fx.Int64(w_b)
+        rank_row_off = fx.Int64(rank_i32) * fx.Int64(l_rows_i32)
+
+        # 1. WGs 0..world-1: push counts + CU-P2P metadata + IOD SDMA for each peer
+        if wg_x < fx.Int32(world):
+            peer = wg_x
+            cnt_tot = isa._uni_i32(
+                isa.agent_ld_u32(disp_send_cnts_va + fx.Int64(peer) * fx.Int64(4))
+            )
+            peer_ipc_va = isa._uni_i64(
+                isa.agent_ld_u64(peer_ipc_tab_va + fx.Int64(peer) * fx.Int64(8))
+            )
+            disp_slot_va = (
+                peer_ipc_va
+                + fx.Int64(disp_slot0_off)
+                + fx.Int64(slot) * fx.Int64(disp_slot_bytes)
+            )
+
+            if tid < fx.Int32(g_exp):
+                cnt_pg = isa.agent_ld_u32(
+                    send_grp_cnts_va
+                    + (fx.Int64(peer) * fx.Int64(16) + fx.Int64(tid)) * fx.Int64(4)
+                )
+                cnt_dst_va = (
+                    peer_ipc_va
+                    + fx.Int64(cl.IPC_DISP_COUNTS_BASE)
+                    + (
+                        (fx.Int64(slot) * fx.Int64(8) + fx.Int64(rank_i32))
+                        * fx.Int64(16)
+                        + fx.Int64(tid)
+                    )
+                    * fx.Int64(4)
+                )
+                isa.sys_st_u32(cnt_dst_va, cnt_pg)
+
+            if peer != rank_i32:
+                if cnt_tot > fx.Int32(0):
+                    peer_row_off = fx.Int64(peer) * fx.Int64(l_rows_i32)
+
+                    def _cp_dw_wg(src_base: fx.Int64, dst_base: fx.Int64, nbytes: fx.Int32):
+                        ndw = nbytes.shrui(fx.Int32(2))
+                        idx = tid
+                        while idx < ndw:
+                            v = isa.agent_ld_u32(src_base + fx.Int64(idx) * fx.Int64(4))
+                            isa.sys_st_u32(dst_base + fx.Int64(idx) * fx.Int64(4), v)
+                            idx = idx + fx.Int32(256)
+
+                    _cp_dw_wg(
+                        send_buf_va + ids_base_off + peer_row_off * fx.Int64(ids_b),
+                        disp_slot_va + ids_base_off + rank_row_off * fx.Int64(ids_b),
+                        cnt_tot * ids_b,
+                    )
+                    _cp_dw_wg(
+                        send_buf_va + w_base_off + peer_row_off * fx.Int64(w_b),
+                        disp_slot_va + w_base_off + rank_row_off * fx.Int64(w_b),
+                        cnt_tot * w_b,
+                    )
+                    _cp_dw_wg(
+                        send_buf_va + ro_base_off + peer_row_off * fx.Int64(4),
+                        disp_slot_va + ro_base_off + rank_row_off * fx.Int64(4),
+                        cnt_tot * fx.Int32(4),
+                    )
+
+                isa.wait_vmcnt(0)
+                isa.s_barrier()
+
+                if tid == fx.Int32(0):
+                    meta_flag_va = (
+                        peer_ipc_va
+                        + fx.Int64(cl.flag_byte_offset(cl.PH_DISP_DATA, g_exp, 0))
+                        + fx.Int64(rank_i32) * fx.Int64(8)
+                    )
+                    isa.sys_st_u64(meta_flag_va, epoch_u64)
+
+                    peer_row_off = fx.Int64(peer) * fx.Int64(l_rows_i32)
+                    row_off = fx.Int32(0)
+                    for g in fx.range_constexpr(g_exp):
+                        cnt_pg = isa.agent_ld_u32(
+                            send_grp_cnts_va
+                            + (fx.Int64(peer) * fx.Int64(16) + fx.Int64(g))
+                            * fx.Int64(4)
+                        )
+                        grp_flag_va = (
+                            peer_ipc_va
+                            + fx.Int64(cl.flag_byte_offset(cl.PH_DISP_DATA, g, 0))
+                            + fx.Int64(rank_i32) * fx.Int64(8)
+                        )
+                        if cnt_pg > fx.Int32(0):
+                            src_r = peer_row_off + fx.Int64(row_off)
+                            dst_r = rank_row_off + fx.Int64(row_off)
+                            sdma.sdma_put_batched_1d(
+                                handles_va,
+                                peer,
+                                [
+                                    (
+                                        send_buf_va + src_r * fx.Int64(xq_b),
+                                        disp_slot_va + dst_r * fx.Int64(xq_b),
+                                        cnt_pg * xq_b,
+                                    ),
+                                    (
+                                        send_buf_va
+                                        + xs_base_off
+                                        + src_r * fx.Int64(xs_b),
+                                        disp_slot_va
+                                        + xs_base_off
+                                        + dst_r * fx.Int64(xs_b),
+                                        cnt_pg * xs_b,
+                                    ),
+                                ],
+                                grp_flag_va,
+                                epoch_u64,
+                                mp=False,
+                            )
+                        else:
+                            sdma.sdma_signal_only(
+                                handles_va,
+                                peer,
+                                grp_flag_va,
+                                epoch_u64,
+                                mp=False,
+                            )
+                        row_off = row_off + cnt_pg
+
+        # 2. All 64 WGs: stage self (xq, xs, ids, w, ro) into local disp_inbox[slot][rank]
+        cnt_self = isa._uni_i32(
+            isa.agent_ld_u32(disp_send_cnts_va + fx.Int64(rank_i32) * fx.Int64(4))
+        )
+        if cnt_self > fx.Int32(0):
+            self_slot_va = (
+                ipc_me_va
+                + fx.Int64(disp_slot0_off)
+                + fx.Int64(slot) * fx.Int64(disp_slot_bytes)
+            )
+            xq_v4s = (cnt_self * xq_b) >> fx.Int32(4)
+            src_xq_rsrc = isa.buf_rsrc(
+                send_buf_va + rank_row_off * fx.Int64(xq_b), cnt_self * xq_b
+            )
+            dst_xq_rsrc = isa.buf_rsrc(
+                self_slot_va + rank_row_off * fx.Int64(xq_b), cnt_self * xq_b
+            )
+            k_v4 = g_tid
+            while k_v4 < xq_v4s:
+                v4 = isa.buf_load_v4i32(src_xq_rsrc, k_v4 * fx.Int32(16), 0)
+                isa.buf_store_v4i32(
+                    v4, dst_xq_rsrc, k_v4 * fx.Int32(16), 0, aux=isa.AUX_SYS
+                )
+                k_v4 = k_v4 + g_stride
+
+            def _cp_dw_all(src_base: fx.Int64, dst_base: fx.Int64, nbytes: fx.Int32):
+                ndw = nbytes.shrui(fx.Int32(2))
+                idx = g_tid
+                while idx < ndw:
+                    v = isa.agent_ld_u32(src_base + fx.Int64(idx) * fx.Int64(4))
+                    isa.sys_st_u32(dst_base + fx.Int64(idx) * fx.Int64(4), v)
+                    idx = idx + g_stride
+
+            _cp_dw_all(
+                send_buf_va + xs_base_off + rank_row_off * fx.Int64(xs_b),
+                self_slot_va + xs_base_off + rank_row_off * fx.Int64(xs_b),
+                cnt_self * xs_b,
+            )
+            _cp_dw_all(
+                send_buf_va + ids_base_off + rank_row_off * fx.Int64(ids_b),
+                self_slot_va + ids_base_off + rank_row_off * fx.Int64(ids_b),
+                cnt_self * ids_b,
+            )
+            _cp_dw_all(
+                send_buf_va + w_base_off + rank_row_off * fx.Int64(w_b),
+                self_slot_va + w_base_off + rank_row_off * fx.Int64(w_b),
+                cnt_self * w_b,
+            )
+            _cp_dw_all(
+                send_buf_va + ro_base_off + rank_row_off * fx.Int64(4),
+                self_slot_va + ro_base_off + rank_row_off * fx.Int64(4),
+                cnt_self * fx.Int32(4),
+            )
+            isa.wait_vmcnt(0)
+
+    @flyc.jit
+    def _launch(
+        send_buf_va: fx.Int64,
+        disp_send_cnts_va: fx.Int64,
+        send_grp_cnts_va: fx.Int64,
+        ipc_me_va: fx.Int64,
+        peer_ipc_tab_va: fx.Int64,
+        handles_va: fx.Int64,
+        err_va: fx.Int64,
+        epoch_va: fx.Int64,
+        xq_b: fx.Int32,
+        xs_b: fx.Int32,
+        ids_b: fx.Int32,
+        w_b: fx.Int32,
+        l_rows_i32: fx.Int32,
+        rank_i32: fx.Int32,
+        stream: fx.Stream = _DEFAULT_STREAM,
+    ):
+        _merged_kernel(
+            send_buf_va,
+            disp_send_cnts_va,
+            send_grp_cnts_va,
+            ipc_me_va,
+            peer_ipc_tab_va,
+            handles_va,
+            err_va,
+            epoch_va,
+            xq_b,
+            xs_b,
+            ids_b,
+            w_b,
+            l_rows_i32,
+            rank_i32,
+        ).launch(grid=(64, 1, 1), block=(256, 1, 1), stream=stream)
+
+    return isa.fast_launcher(_launch)
+
+
 def _compile_tp2_relay_prepost_kernel(
     tp2_relays: int,
     n_win: int,
@@ -5570,9 +5842,19 @@ def get_compiled_pipeline(key: PipelineKey) -> dict:
             bundle["ep_pack"] = _compile_sparse_ep_pack_kernel(
                 world, key.g_exp, key.topk, experts_per_disp_group, key.tp_size, e_loc
             )
+            bundle["ep_quant_pack"] = _compile_ep_quant_pack_kernel(
+                world, key.model_dim, key.a_dtype, key.topk
+            )
             bundle["ep_cnt_exch"] = _compile_ep_count_exchange_kernel(world, key.g_exp)
             bundle["ep_send_sdma"] = _compile_ep_send_sdma_kernel(
                 world, key.g_exp, key.disp_slot0_off, key.disp_slot_bytes
+            )
+            bundle["ep_send_merged"] = _compile_ep_send_merged_kernel(
+                world,
+                key.g_exp,
+                key.disp_slot0_off,
+                key.disp_slot_bytes,
+                wait_prev_epoch=key.output_sp,
             )
 
     if world == 2 and key.tp2_relays > 0:
@@ -5687,6 +5969,7 @@ def _compile_sparse_ep_pack_kernel(
         disp_send_idx_va: fx.Int64,
         disp_send_inv_va: fx.Int64,
         pack_src_row_va: fx.Int64,
+        pack_dst_slot_va: fx.Int64,
         ro_send_va: fx.Int64,
         valid_rows_i32: fx.Int32,
         l_rows_i32: fx.Int32,
@@ -5809,6 +6092,12 @@ def _compile_sparse_ep_pack_kernel(
                     + (fx.Int64(r_c) * fx.Int64(world) + fx.Int64(p)) * fx.Int64(4),
                     inv_val,
                 )
+                if (hit == fx.Int32(0)) & (pack_dst_slot_va != fx.Int64(0)):
+                    isa.agent_st_u32(
+                        pack_dst_slot_va
+                        + (fx.Int64(r_c) * fx.Int64(world) + fx.Int64(p)) * fx.Int64(4),
+                        fx.Int32(-1),
+                    )
             running_hit = running_hit + ce._lds_load_i32(
                 lds_base + fx.Int32(off_tot_hit)
             )
@@ -5856,6 +6145,13 @@ def _compile_sparse_ep_pack_kernel(
                         * fx.Int64(4),
                         dst_slot,
                     )
+                    if pack_dst_slot_va != fx.Int64(0):
+                        isa.agent_st_u32(
+                            pack_dst_slot_va
+                            + (fx.Int64(r_c) * fx.Int64(world) + fx.Int64(p))
+                            * fx.Int64(4),
+                            dst_slot,
+                        )
                 isa.s_barrier()
                 if tid == fx.Int32(0):
                     ce._lds_store_i32(
@@ -5974,6 +6270,7 @@ def _compile_sparse_ep_pack_kernel(
         disp_send_idx_va: fx.Int64,
         disp_send_inv_va: fx.Int64,
         pack_src_row_va: fx.Int64,
+        pack_dst_slot_va: fx.Int64,
         send_buf_va: fx.Int64,
         ro_send_va: fx.Int64,
         valid_rows_i32: fx.Int32,
@@ -5982,6 +6279,7 @@ def _compile_sparse_ep_pack_kernel(
         xs_b: fx.Int32,
         ids_b: fx.Int32,
         w_b: fx.Int32,
+        plan_only_i32: fx.Int32,
         stream: fx.Stream = _DEFAULT_STREAM,
     ):
         _plan_kernel(
@@ -5992,22 +6290,210 @@ def _compile_sparse_ep_pack_kernel(
             disp_send_idx_va,
             disp_send_inv_va,
             pack_src_row_va,
+            pack_dst_slot_va,
             ro_send_va,
             valid_rows_i32,
             l_rows_i32,
         ).launch(grid=(world, 1, 1), block=(cl.BLOCK_THREADS, 1, 1), stream=stream)
-        _copy_kernel(
-            xq_local_va,
-            xs_local_va,
+        if plan_only_i32 == fx.Int32(0):
+            _copy_kernel(
+                xq_local_va,
+                xs_local_va,
+                topk_ids_va,
+                topk_w_va,
+                send_buf_va,
+                disp_send_cnts_va,
+                pack_src_row_va,
+                xq_b,
+                xs_b,
+                ids_b,
+                w_b,
+                l_rows_i32,
+            ).launch(grid=(cl.NUM_CUS, 1, 1), block=(256, 1, 1), stream=stream)
+
+    return isa.fast_launcher(_launch)
+
+
+def _compile_ep_quant_pack_kernel(
+    world: int,
+    model_dim: int,
+    a_dtype: str,
+    topk: int,
+):
+    """Fused BF16->MX(fp4/fp8) quantizer + direct fan-out into per-peer SoA send_buf slots."""
+    if a_dtype not in ("fp4", "fp8"):
+        raise ValueError(f"Unsupported a_dtype={a_dtype!r}")
+    if model_dim % 32 != 0:
+        raise ValueError(f"model_dim must be multiple of 32, got {model_dim}")
+
+    n_groups = model_dim // 32
+    n_chunks = (n_groups + 63) // 64
+    xq_b = model_dim // 2 if a_dtype == "fp4" else model_dim
+    xs_b = n_groups
+    ids_b = topk * 4
+    w_b = topk * 4
+    q_grp_bytes = 16 if a_dtype == "fp4" else 32
+    kname = f"gm_ep_quant_pack_w{world}_D{model_dim}_{a_dtype}_k{topk}"
+
+    @flyc.kernel(name=kname, known_block_size=[256, 1, 1])
+    def _quant_pack_kernel(
+        x_va: fx.Int64,
+        topk_ids_va: fx.Int64,
+        topk_w_va: fx.Int64,
+        pack_dst_slot_va: fx.Int64,
+        send_buf_va: fx.Int64,
+        valid_rows_i32: fx.Int32,
+        l_rows_i32: fx.Int32,
+    ):
+        tid = fx.Int32(gpu.thread_id("x"))
+        wg = fx.Int32(gpu.block_id("x"))
+        n_wgs = fx.Int32(gpu.grid_dim.x)
+        wave = tid >> fx.Int32(6)
+        lane = tid & fx.Int32(63)
+
+        w_l_rows = fx.Int64(world) * fx.Int64(l_rows_i32)
+        xs_base_off = w_l_rows * fx.Int64(xq_b)
+        ids_base_off = xs_base_off + w_l_rows * fx.Int64(xs_b)
+        w_base_off = ids_base_off + w_l_rows * fx.Int64(ids_b)
+
+        x_rsrc = isa.buf_rsrc(x_va, 0x7FFFF000)
+        send_xq_rsrc = isa.buf_rsrc(send_buf_va, 0x7FFFF000)
+        xs_ptr_ty = fx.PointerType.get(fx.Int8.ir_type, fx.AddressSpace.Global, 1)
+
+        row = wg * fx.Int32(4) + wave
+        stride_rows = n_wgs * fx.Int32(4)
+        while row < valid_rows_i32:
+            dst_slots = []
+            for p in fx.range_constexpr(world):
+                dst_slots.append(
+                    isa._uni_i32(
+                        isa.agent_ld_u32(
+                            pack_dst_slot_va
+                            + (fx.Int64(row) * fx.Int64(world) + fx.Int64(p))
+                            * fx.Int64(4)
+                        )
+                    )
+                )
+
+            if lane < fx.Int32(topk):
+                id_v = isa.agent_ld_u32(
+                    topk_ids_va
+                    + (fx.Int64(row) * fx.Int64(topk) + fx.Int64(lane)) * fx.Int64(4)
+                )
+                w_v = isa.agent_ld_u32(
+                    topk_w_va
+                    + (fx.Int64(row) * fx.Int64(topk) + fx.Int64(lane)) * fx.Int64(4)
+                )
+                for p in fx.range_constexpr(world):
+                    if dst_slots[p] >= fx.Int32(0):
+                        p_off = fx.Int64(p) * fx.Int64(l_rows_i32) + fx.Int64(
+                            dst_slots[p]
+                        )
+                        isa.agent_st_u32(
+                            send_buf_va
+                            + ids_base_off
+                            + p_off * fx.Int64(ids_b)
+                            + fx.Int64(lane) * fx.Int64(4),
+                            id_v,
+                        )
+                        isa.agent_st_u32(
+                            send_buf_va
+                            + w_base_off
+                            + p_off * fx.Int64(w_b)
+                            + fx.Int64(lane) * fx.Int64(4),
+                            w_v,
+                        )
+
+            for c in fx.range_constexpr(n_chunks):
+                g = fx.Int32(c * 64) + lane
+                if g < fx.Int32(n_groups):
+                    x_byte_off = (
+                        row * fx.Int32(model_dim) + g * fx.Int32(32)
+                    ) * fx.Int32(2)
+                    v0 = isa.buf_load_v4i32(x_rsrc, x_byte_off, 0)
+                    v1 = isa.buf_load_v4i32(x_rsrc, x_byte_off + fx.Int32(16), 0)
+                    v2 = isa.buf_load_v4i32(x_rsrc, x_byte_off + fx.Int32(32), 0)
+                    v3 = isa.buf_load_v4i32(x_rsrc, x_byte_off + fx.Int32(48), 0)
+                    isa.wait_vmcnt(0)
+
+                    vals: list[fx.Float32] = []
+                    for vec in (v0, v1, v2, v3):
+                        for k in fx.range_constexpr(4):
+                            dw = fx.Int32(vec[k])
+                            f_lo = (dw << fx.Int32(16)).bitcast(fx.Float32)
+                            f_hi = (dw & fx.Int32(0xFFFF0000)).bitcast(fx.Float32)
+                            vals.append(f_lo)
+                            vals.append(f_hi)
+
+                    amax = isa.v_max3_abs_f32(vals[0], vals[1], vals[2])
+                    for idx in fx.range_constexpr(3, 30, 3):
+                        m3 = isa.v_max3_abs_f32(vals[idx], vals[idx + 1], vals[idx + 2])
+                        amax = amax.maximumf(m3)
+                    amax = amax.maximumf(
+                        isa.v_max3_abs_f32(vals[30], vals[31], fx.Float32(0.0))
+                    )
+
+                    if fx.const_expr(a_dtype == "fp4"):
+                        e8m0, qscale = isa.e8m0_from_amax_fp4(amax)
+                        pk0 = isa.pack_fp4x8_f32(vals[0:8], qscale)
+                        pk1 = isa.pack_fp4x8_f32(vals[8:16], qscale)
+                        pk2 = isa.pack_fp4x8_f32(vals[16:24], qscale)
+                        pk3 = isa.pack_fp4x8_f32(vals[24:32], qscale)
+                        qv4 = fx.Vector.from_elements([pk0, pk1, pk2, pk3], fx.Int32)
+                    else:
+                        e8m0, qscale = isa.e8m0_from_amax_fp8(amax)
+                        pk0 = isa.pack_fp8x4_f32(vals[0:4], qscale)
+                        pk1 = isa.pack_fp8x4_f32(vals[4:8], qscale)
+                        pk2 = isa.pack_fp8x4_f32(vals[8:12], qscale)
+                        pk3 = isa.pack_fp8x4_f32(vals[12:16], qscale)
+                        pk4 = isa.pack_fp8x4_f32(vals[16:20], qscale)
+                        pk5 = isa.pack_fp8x4_f32(vals[20:24], qscale)
+                        pk6 = isa.pack_fp8x4_f32(vals[24:28], qscale)
+                        pk7 = isa.pack_fp8x4_f32(vals[28:32], qscale)
+                        qv4_0 = fx.Vector.from_elements([pk0, pk1, pk2, pk3], fx.Int32)
+                        qv4_1 = fx.Vector.from_elements([pk4, pk5, pk6, pk7], fx.Int32)
+
+                    e8m0_i8 = fx.Int8(e8m0)
+                    for p in fx.range_constexpr(world):
+                        if dst_slots[p] >= fx.Int32(0):
+                            dst_row = fx.Int32(p) * l_rows_i32 + dst_slots[p]
+                            q_off = dst_row * fx.Int32(xq_b) + g * fx.Int32(q_grp_bytes)
+                            if fx.const_expr(a_dtype == "fp4"):
+                                isa.buf_store_v4i32(qv4, send_xq_rsrc, q_off, 0)
+                            else:
+                                isa.buf_store_v4i32(qv4_0, send_xq_rsrc, q_off, 0)
+                                isa.buf_store_v4i32(
+                                    qv4_1, send_xq_rsrc, q_off + fx.Int32(16), 0
+                                )
+                            xs_addr = (
+                                send_buf_va
+                                + xs_base_off
+                                + fx.Int64(dst_row) * fx.Int64(xs_b)
+                                + fx.Int64(g)
+                            )
+                            xs_ptr = fx.inttoptr(xs_ptr_ty, xs_addr)
+                            xs_ptr[0] = e8m0_i8
+
+            row = row + stride_rows
+
+    @flyc.jit
+    def _launch(
+        x_va: fx.Int64,
+        topk_ids_va: fx.Int64,
+        topk_w_va: fx.Int64,
+        pack_dst_slot_va: fx.Int64,
+        send_buf_va: fx.Int64,
+        valid_rows_i32: fx.Int32,
+        l_rows_i32: fx.Int32,
+        stream: fx.Stream = _DEFAULT_STREAM,
+    ):
+        _quant_pack_kernel(
+            x_va,
             topk_ids_va,
             topk_w_va,
+            pack_dst_slot_va,
             send_buf_va,
-            disp_send_cnts_va,
-            pack_src_row_va,
-            xq_b,
-            xs_b,
-            ids_b,
-            w_b,
+            valid_rows_i32,
             l_rows_i32,
         ).launch(grid=(cl.NUM_CUS, 1, 1), block=(256, 1, 1), stream=stream)
 
@@ -6017,8 +6503,11 @@ def _compile_sparse_ep_pack_kernel(
 def _prepare_sparse_ep_dispatch(
     ctx,
     bundle: dict,
-    xq_local: torch.Tensor,
-    xs_local: torch.Tensor,
+    xq_local: torch.Tensor | None,
+    xs_local: torch.Tensor | None,
+    x_bf16: torch.Tensor | None,
+    xq_b: int,
+    xs_b: int,
     topk_ids_local: torch.Tensor,
     topk_w_local: torch.Tensor,
     valid_rows: int,
@@ -6026,23 +6515,23 @@ def _prepare_sparse_ep_dispatch(
     g_exp: int,
     experts_per_disp_group: int,
     cur_stream: fx.Stream,
+    unpack_meta: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, int]:
     """Zero-sync sparse EP dispatch: group-ordered pack, count exchange, and SDMA."""
     world = ctx.world
     rank = ctx.rank
     topk = ctx.topk
 
-    xq_b = xq_local.shape[1]
-    xs_b = xs_local.shape[1]
     ids_b = topk * 4
     w_b = topk * 4
 
     w_l_rows = world * l_rows
     ro_off = w_l_rows * (xq_b + xs_b + ids_b + w_b)
 
+    use_fused_qp = (x_bf16 is not None) and (valid_rows > 0)
     bundle["ep_pack"](
-        xq_local.data_ptr(),
-        xs_local.data_ptr(),
+        xq_local.data_ptr() if xq_local is not None else 0,
+        xs_local.data_ptr() if xs_local is not None else 0,
         topk_ids_local.data_ptr(),
         topk_w_local.data_ptr(),
         ctx.ep_first_grp.data_ptr(),
@@ -6051,6 +6540,7 @@ def _prepare_sparse_ep_dispatch(
         ctx.disp_send_idx.data_ptr(),
         ctx.disp_send_inv.data_ptr(),
         ctx.ep_pack_src_row.data_ptr(),
+        ctx.ep_pack_dst_slot.data_ptr(),
         ctx.send_buf.data_ptr(),
         ctx.send_buf.data_ptr() + ro_off,
         valid_rows,
@@ -6059,55 +6549,88 @@ def _prepare_sparse_ep_dispatch(
         xs_b,
         ids_b,
         w_b,
+        1 if use_fused_qp else 0,
         stream=cur_stream,
     )
+    if use_fused_qp:
+        bundle["ep_quant_pack"](
+            x_bf16.data_ptr(),
+            topk_ids_local.data_ptr(),
+            topk_w_local.data_ptr(),
+            ctx.ep_pack_dst_slot.data_ptr(),
+            ctx.send_buf.data_ptr(),
+            valid_rows,
+            l_rows,
+            stream=cur_stream,
+        )
 
-    bundle["ep_cnt_exch"](
-        ctx.send_grp_cnts.data_ptr(),
-        ctx.disp_peer_counts.data_ptr(),
-        ctx.ipc_me_va,
-        ctx.peer_ipc_tab.data_ptr(),
-        ctx.err_va,
-        ctx.epoch_buf.data_ptr(),
-        rank,
-        stream=cur_stream,
-    )
+    if unpack_meta:
+        bundle["ep_cnt_exch"](
+            ctx.send_grp_cnts.data_ptr(),
+            ctx.disp_peer_counts.data_ptr(),
+            ctx.ipc_me_va,
+            ctx.peer_ipc_tab.data_ptr(),
+            ctx.err_va,
+            ctx.epoch_buf.data_ptr(),
+            rank,
+            stream=cur_stream,
+        )
 
-    bundle["ep_send_sdma"](
-        ctx.send_buf.data_ptr(),
-        ctx.disp_send_cnts.data_ptr(),
-        ctx.send_grp_cnts.data_ptr(),
-        ctx.ipc_me_va,
-        ctx.peer_ipc_tab.data_ptr(),
-        ctx.sdma_handles_va,
-        ctx.epoch_buf.data_ptr(),
-        xq_b,
-        xs_b,
-        ids_b,
-        w_b,
-        l_rows,
-        rank,
-        stream=cur_stream,
-    )
-    ids_recv = ctx.ids_recv_buf[:w_l_rows]
-    w_recv = ctx.w_recv_buf[:w_l_rows]
-    bundle["disp_unpack_meta"](
-        ctx.ipc_me_va,
-        ctx.disp_peer_counts.data_ptr(),
-        ctx.disp_recv_order.data_ptr(),
-        ctx.xq_recv_buf.data_ptr(),
-        ctx.xs_recv_buf.data_ptr(),
-        ids_recv.data_ptr(),
-        w_recv.data_ptr(),
-        ctx.err_va,
-        ctx.epoch_buf.data_ptr(),
-        xq_b,
-        xs_b,
-        l_rows,
-        l_rows,
-        rank,
-        stream=cur_stream,
-    )
+        bundle["ep_send_sdma"](
+            ctx.send_buf.data_ptr(),
+            ctx.disp_send_cnts.data_ptr(),
+            ctx.send_grp_cnts.data_ptr(),
+            ctx.ipc_me_va,
+            ctx.peer_ipc_tab.data_ptr(),
+            ctx.sdma_handles_va,
+            ctx.epoch_buf.data_ptr(),
+            xq_b,
+            xs_b,
+            ids_b,
+            w_b,
+            l_rows,
+            rank,
+            stream=cur_stream,
+        )
+        ids_recv = ctx.ids_recv_buf[:w_l_rows]
+        w_recv = ctx.w_recv_buf[:w_l_rows]
+        bundle["disp_unpack_meta"](
+            ctx.ipc_me_va,
+            ctx.disp_peer_counts.data_ptr(),
+            ctx.disp_recv_order.data_ptr(),
+            ctx.xq_recv_buf.data_ptr(),
+            ctx.xs_recv_buf.data_ptr(),
+            ids_recv.data_ptr(),
+            w_recv.data_ptr(),
+            ctx.err_va,
+            ctx.epoch_buf.data_ptr(),
+            xq_b,
+            xs_b,
+            l_rows,
+            l_rows,
+            rank,
+            stream=cur_stream,
+        )
+    else:
+        bundle["ep_send_merged"](
+            ctx.send_buf.data_ptr(),
+            ctx.disp_send_cnts.data_ptr(),
+            ctx.send_grp_cnts.data_ptr(),
+            ctx.ipc_me_va,
+            ctx.peer_ipc_tab.data_ptr(),
+            ctx.sdma_handles_va,
+            ctx.err_va,
+            ctx.epoch_buf.data_ptr(),
+            xq_b,
+            xs_b,
+            ids_b,
+            w_b,
+            l_rows,
+            rank,
+            stream=cur_stream,
+        )
+        ids_recv = ctx.ids_recv_buf[:w_l_rows]
+        w_recv = ctx.w_recv_buf[:w_l_rows]
     return ids_recv, w_recv, w_l_rows
 
 
@@ -6219,8 +6742,23 @@ def run_grand_moe_pipeline(
     bundle = get_compiled_pipeline(key)
     cur_stream = _ts.current_stream_arg(x.device)
 
-    # 1. Local input MX quantization
-    xq_local, xs_local = quantize_input_mx(x, a_dtype, x_scale=x_scale)
+    # 1. Local input MX quantization (fused into ep_quant_pack for BF16 sparse EP)
+    use_fused_ep_qp = (
+        (world > 1)
+        and input_sp
+        and (not dense_mode)
+        and (x.dtype == torch.bfloat16)
+        and (valid_owner_rows > 0)
+    )
+    if use_fused_ep_qp:
+        xq_local = None
+        xs_local = None
+        xq_b_local = ctx.model_dim // 2 if a_dtype == "fp4" else ctx.model_dim
+        xs_b_local = ctx.model_dim // 32
+    else:
+        xq_local, xs_local = quantize_input_mx(x, a_dtype, x_scale=x_scale)
+        xq_b_local = xq_local.shape[1]
+        xs_b_local = xs_local.shape[1]
     topk_ids_i32 = topk_ids.to(torch.int32).contiguous()
     topk_w_f32 = topk_weights.to(torch.float32).contiguous()
 
@@ -6287,7 +6825,12 @@ def run_grand_moe_pipeline(
         xs_gemm1 = ctx.xs_recv_buf
         t_in_gemm1 = w_l_rows
     else:
-        if output_sp:
+        use_fast_ep_sort = (
+            (ctx.ep_size > 1)
+            and (l_rows > 0)
+            and (ctx.num_experts_total <= _msf.MAX_EXPERTS)
+        )
+        if output_sp and (not use_fast_ep_sort):
             bundle["wait_prev_epoch"](
                 ctx.ipc_me_va,
                 ctx.err_va,
@@ -6300,6 +6843,9 @@ def run_grand_moe_pipeline(
             bundle,
             xq_local,
             xs_local,
+            x if use_fused_ep_qp else None,
+            xq_b_local,
+            xs_b_local,
             topk_ids_i32,
             topk_w_f32,
             valid_owner_rows,
@@ -6307,6 +6853,7 @@ def run_grand_moe_pipeline(
             g_exp,
             bundle["experts_per_disp_group"],
             cur_stream,
+            unpack_meta=(not use_fast_ep_sort),
         )
         xq_gemm1 = ctx.xq_recv_buf
         xs_gemm1 = ctx.xs_recv_buf
@@ -6318,13 +6865,49 @@ def run_grand_moe_pipeline(
     sorted_weights = ctx.sorted_weights[:max_m_padded]
     sorted_eids = ctx.sorted_eids[: (max_m_padded + block_m_sort - 1) // block_m_sort]
 
+    use_fast_ep = (
+        (ctx.ep_size > 1)
+        and (t_in_gemm1 > 0)
+        and (ctx.num_experts_total <= _msf.MAX_EXPERTS)
+    )
     use_fast_sort = (
         (ctx.ep_size == 1)
         and (t_in_gemm1 > 0)
         and (ctx.num_experts_total <= _msf.MAX_EXPERTS)
         and (ctx.num_experts_total <= 256 or t_in_gemm1 >= 8192)
     )
-    if use_fast_sort:
+    if use_fast_ep:
+        _msf.moe_sort_fast_ep(
+            ipc_me_va=ctx.ipc_me_va,
+            epoch_va=ctx.epoch_buf.data_ptr(),
+            disp_peer_counts_va=ctx.disp_peer_counts.data_ptr(),
+            disp_recv_order_va=ctx.disp_recv_order.data_ptr(),
+            ep_hit_mask_va=ctx.ep_hit_mask.data_ptr(),
+            tok_part_off_va=ctx.tok_part_off.data_ptr(),
+            route_dst_row_va=ctx.route_dst_row.data_ptr(),
+            err_va=ctx.err_va,
+            sorted_token_ids=sorted_ids,
+            sorted_weights=sorted_weights,
+            sorted_expert_ids=sorted_eids,
+            num_valid_ids=ctx.num_valid_ids,
+            num_experts=ctx.num_experts_total,
+            block_m=block_m_sort,
+            topk=ctx.topk,
+            world=world,
+            rank=rank,
+            l_rows=l_rows,
+            xq_b=xq_b_local,
+            xs_b=xs_b_local,
+            disp_slot0_off=ctx.disp_slot0_off,
+            disp_slot_bytes=ctx.disp_slot_bytes,
+            workspace=ctx.fast_sort_ws,
+            local_expert_mask=ctx.local_expert_mask,
+            wait_phase=cl.PH_DISP_DATA,
+            wait_sub_idx=g_exp,
+            read_ipc_counts=True,
+            g_exp=g_exp,
+        )
+    elif use_fast_sort:
         _msf.moe_sort_fast(
             ids_gemm1,
             w_gemm1,
@@ -6373,8 +6956,8 @@ def run_grand_moe_pipeline(
         ctx.num_active_exps_g2.data_ptr(),
         ctx.g2_mgroup_tab.data_ptr(),
         ctx.total_g2_tiles_buf.data_ptr(),
-        ctx.ep_hit_mask.data_ptr() if ctx.ep_size > 1 else 0,
-        t_in_gemm1 if ctx.ep_size > 1 else 0,
+        ctx.ep_hit_mask.data_ptr() if (ctx.ep_size > 1 and not use_fast_ep) else 0,
+        t_in_gemm1 if (ctx.ep_size > 1 and not use_fast_ep) else 0,
         call_args_va,
         xq_gemm1.data_ptr(),
         xs_gemm1.data_ptr(),
@@ -6394,8 +6977,8 @@ def run_grand_moe_pipeline(
         valid_rows_per_rank if dense_mode else l_rows,
         m_partial_rows,
         max_tiles_g1,
-        xq_local.shape[1],
-        xs_local.shape[1],
+        xq_b_local,
+        xs_b_local,
         rank,
         1 if ctx.ep_size > 1 else 0,
         1 if p_dtype == "fp8" else 0,
@@ -6406,7 +6989,7 @@ def run_grand_moe_pipeline(
         stream=cur_stream,
     )
 
-    if ctx.ep_size > 1:
+    if ctx.ep_size > 1 and not use_fast_ep:
         bundle["compact_ep_route"](
             sorted_ids.data_ptr(),
             ctx.num_valid_ids.data_ptr(),
