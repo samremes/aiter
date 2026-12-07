@@ -918,6 +918,7 @@ def _compile_ep_send_merged_kernel(
         ipc_me_va: fx.Int64,
         peer_ipc_tab_va: fx.Int64,
         handles_va: fx.Int64,
+        ctrl_va: fx.Int64,
         err_va: fx.Int64,
         epoch_va: fx.Int64,
         xq_b: fx.Int32,
@@ -952,6 +953,7 @@ def _compile_ep_send_merged_kernel(
 
         slot = epoch_i32 & fx.Int32(1)
         epoch_u64 = fx.Int64(fx.Uint32(epoch_i32))
+        ctrl_slot_va = ctrl_va + fx.Int64(slot) * fx.Int64(cl.CTRL_WORDS_PER_SLOT * 4)
         w_l_rows = fx.Int64(world) * fx.Int64(l_rows_i32)
         xs_base_off = w_l_rows * fx.Int64(xq_b)
         ids_base_off = xs_base_off + w_l_rows * fx.Int64(xs_b)
@@ -959,9 +961,36 @@ def _compile_ep_send_merged_kernel(
         ro_base_off = w_base_off + w_l_rows * fx.Int64(w_b)
         rank_row_off = fx.Int64(rank_i32) * fx.Int64(l_rows_i32)
 
-        # 1. WGs 0..world-1: push counts + CU-P2P metadata + IOD SDMA for each peer
-        if wg_x < fx.Int32(world):
-            peer = wg_x
+        def _cp_v4_striped(
+            src_base: fx.Int64,
+            dst_base: fx.Int64,
+            nbytes: fx.Int32,
+            v_tid: fx.Int32,
+            v_stride: fx.Int32,
+        ):
+            n_v4 = nbytes.shrui(fx.Int32(4))
+            if n_v4 > fx.Int32(0):
+                src_rsrc = isa.buf_rsrc(src_base, nbytes)
+                dst_rsrc = isa.buf_rsrc(dst_base, nbytes)
+                idx_v4 = v_tid
+                while idx_v4 < n_v4:
+                    v4 = isa.buf_load_v4i32(src_rsrc, idx_v4 * fx.Int32(16), 0)
+                    isa.buf_store_v4i32(
+                        v4, dst_rsrc, idx_v4 * fx.Int32(16), 0, aux=isa.AUX_SYS
+                    )
+                    idx_v4 = idx_v4 + v_stride
+            ndw = nbytes.shrui(fx.Int32(2))
+            idx_dw = (n_v4 << fx.Int32(2)) + v_tid
+            while idx_dw < ndw:
+                v = isa.agent_ld_u32(src_base + fx.Int64(idx_dw) * fx.Int64(4))
+                isa.sys_st_u32(dst_base + fx.Int64(idx_dw) * fx.Int64(4), v)
+                idx_dw = idx_dw + v_stride
+
+        # 1. Push counts + ring xq/xs SDMA doorbells FIRST + multi-WG v4 metadata push
+        wgs_per_peer = 64 // world
+        if wg_x < fx.Int32(world * wgs_per_peer):
+            peer = wg_x % fx.Int32(world)
+            sub_wg = wg_x // fx.Int32(world)
             cnt_tot = isa._uni_i32(
                 isa.agent_ld_u32(disp_send_cnts_va + fx.Int64(peer) * fx.Int64(4))
             )
@@ -974,62 +1003,25 @@ def _compile_ep_send_merged_kernel(
                 + fx.Int64(slot) * fx.Int64(disp_slot_bytes)
             )
 
-            if tid < fx.Int32(g_exp):
-                cnt_pg = isa.agent_ld_u32(
-                    send_grp_cnts_va
-                    + (fx.Int64(peer) * fx.Int64(16) + fx.Int64(tid)) * fx.Int64(4)
-                )
-                cnt_dst_va = (
-                    peer_ipc_va
-                    + fx.Int64(cl.IPC_DISP_COUNTS_BASE)
-                    + (
-                        (fx.Int64(slot) * fx.Int64(8) + fx.Int64(rank_i32))
-                        * fx.Int64(16)
-                        + fx.Int64(tid)
+            if sub_wg == fx.Int32(0):
+                if tid < fx.Int32(g_exp):
+                    cnt_pg = isa.agent_ld_u32(
+                        send_grp_cnts_va
+                        + (fx.Int64(peer) * fx.Int64(16) + fx.Int64(tid)) * fx.Int64(4)
                     )
-                    * fx.Int64(4)
-                )
-                isa.sys_st_u32(cnt_dst_va, cnt_pg)
-
-            if peer != rank_i32:
-                if cnt_tot > fx.Int32(0):
-                    peer_row_off = fx.Int64(peer) * fx.Int64(l_rows_i32)
-
-                    def _cp_dw_wg(src_base: fx.Int64, dst_base: fx.Int64, nbytes: fx.Int32):
-                        ndw = nbytes.shrui(fx.Int32(2))
-                        idx = tid
-                        while idx < ndw:
-                            v = isa.agent_ld_u32(src_base + fx.Int64(idx) * fx.Int64(4))
-                            isa.sys_st_u32(dst_base + fx.Int64(idx) * fx.Int64(4), v)
-                            idx = idx + fx.Int32(256)
-
-                    _cp_dw_wg(
-                        send_buf_va + ids_base_off + peer_row_off * fx.Int64(ids_b),
-                        disp_slot_va + ids_base_off + rank_row_off * fx.Int64(ids_b),
-                        cnt_tot * ids_b,
-                    )
-                    _cp_dw_wg(
-                        send_buf_va + w_base_off + peer_row_off * fx.Int64(w_b),
-                        disp_slot_va + w_base_off + rank_row_off * fx.Int64(w_b),
-                        cnt_tot * w_b,
-                    )
-                    _cp_dw_wg(
-                        send_buf_va + ro_base_off + peer_row_off * fx.Int64(4),
-                        disp_slot_va + ro_base_off + rank_row_off * fx.Int64(4),
-                        cnt_tot * fx.Int32(4),
-                    )
-
-                isa.wait_vmcnt(0)
-                isa.s_barrier()
-
-                if tid == fx.Int32(0):
-                    meta_flag_va = (
+                    cnt_dst_va = (
                         peer_ipc_va
-                        + fx.Int64(cl.flag_byte_offset(cl.PH_DISP_DATA, g_exp, 0))
-                        + fx.Int64(rank_i32) * fx.Int64(8)
+                        + fx.Int64(cl.IPC_DISP_COUNTS_BASE)
+                        + (
+                            (fx.Int64(slot) * fx.Int64(8) + fx.Int64(rank_i32))
+                            * fx.Int64(16)
+                            + fx.Int64(tid)
+                        )
+                        * fx.Int64(4)
                     )
-                    isa.sys_st_u64(meta_flag_va, epoch_u64)
+                    isa.sys_st_u32(cnt_dst_va, cnt_pg)
 
+                if (peer != rank_i32) & (tid == fx.Int32(0)):
                     peer_row_off = fx.Int64(peer) * fx.Int64(l_rows_i32)
                     row_off = fx.Int32(0)
                     for g in fx.range_constexpr(g_exp):
@@ -1079,7 +1071,55 @@ def _compile_ep_send_merged_kernel(
                             )
                         row_off = row_off + cnt_pg
 
-        # 2. All 64 WGs: stage self (xq, xs, ids, w, ro) into local disp_inbox[slot][rank]
+            if peer != rank_i32:
+                if cnt_tot > fx.Int32(0):
+                    peer_row_off = fx.Int64(peer) * fx.Int64(l_rows_i32)
+                    m_tid = sub_wg * fx.Int32(256) + tid
+                    m_stride = fx.Int32(wgs_per_peer * 256)
+                    _cp_v4_striped(
+                        send_buf_va + ids_base_off + peer_row_off * fx.Int64(ids_b),
+                        disp_slot_va + ids_base_off + rank_row_off * fx.Int64(ids_b),
+                        cnt_tot * ids_b,
+                        m_tid,
+                        m_stride,
+                    )
+                    _cp_v4_striped(
+                        send_buf_va + w_base_off + peer_row_off * fx.Int64(w_b),
+                        disp_slot_va + w_base_off + rank_row_off * fx.Int64(w_b),
+                        cnt_tot * w_b,
+                        m_tid,
+                        m_stride,
+                    )
+                    _cp_v4_striped(
+                        send_buf_va + ro_base_off + peer_row_off * fx.Int64(4),
+                        disp_slot_va + ro_base_off + rank_row_off * fx.Int64(4),
+                        cnt_tot * fx.Int32(4),
+                        m_tid,
+                        m_stride,
+                    )
+
+                isa.wait_vmcnt(0)
+                isa.s_barrier()
+
+                if tid == fx.Int32(0):
+                    meta_flag_va = (
+                        peer_ipc_va
+                        + fx.Int64(cl.flag_byte_offset(cl.PH_DISP_DATA, g_exp, 0))
+                        + fx.Int64(rank_i32) * fx.Int64(8)
+                    )
+                    if fx.const_expr(wgs_per_peer == 1):
+                        isa.sys_st_u64(meta_flag_va, epoch_u64)
+                    else:
+                        done = isa.agent_atomic_add_i32(
+                            ctrl_slot_va
+                            + fx.Int64(cl.CTRL_TRACK2_BASE) * fx.Int64(4)
+                            + fx.Int64(peer) * fx.Int64(4),
+                            fx.Int32(1),
+                        )
+                        if done == fx.Int32(wgs_per_peer - 1):
+                            isa.sys_st_u64(meta_flag_va, epoch_u64)
+
+        # 2. All 64 WGs: stage self (xq, xs, ids, w, ro) into local disp_inbox[slot][rank] with vectorized v4
         cnt_self = isa._uni_i32(
             isa.agent_ld_u32(disp_send_cnts_va + fx.Int64(rank_i32) * fx.Int64(4))
         )
@@ -1089,48 +1129,40 @@ def _compile_ep_send_merged_kernel(
                 + fx.Int64(disp_slot0_off)
                 + fx.Int64(slot) * fx.Int64(disp_slot_bytes)
             )
-            xq_v4s = (cnt_self * xq_b) >> fx.Int32(4)
-            src_xq_rsrc = isa.buf_rsrc(
-                send_buf_va + rank_row_off * fx.Int64(xq_b), cnt_self * xq_b
+            _cp_v4_striped(
+                send_buf_va + rank_row_off * fx.Int64(xq_b),
+                self_slot_va + rank_row_off * fx.Int64(xq_b),
+                cnt_self * xq_b,
+                g_tid,
+                g_stride,
             )
-            dst_xq_rsrc = isa.buf_rsrc(
-                self_slot_va + rank_row_off * fx.Int64(xq_b), cnt_self * xq_b
-            )
-            k_v4 = g_tid
-            while k_v4 < xq_v4s:
-                v4 = isa.buf_load_v4i32(src_xq_rsrc, k_v4 * fx.Int32(16), 0)
-                isa.buf_store_v4i32(
-                    v4, dst_xq_rsrc, k_v4 * fx.Int32(16), 0, aux=isa.AUX_SYS
-                )
-                k_v4 = k_v4 + g_stride
-
-            def _cp_dw_all(src_base: fx.Int64, dst_base: fx.Int64, nbytes: fx.Int32):
-                ndw = nbytes.shrui(fx.Int32(2))
-                idx = g_tid
-                while idx < ndw:
-                    v = isa.agent_ld_u32(src_base + fx.Int64(idx) * fx.Int64(4))
-                    isa.sys_st_u32(dst_base + fx.Int64(idx) * fx.Int64(4), v)
-                    idx = idx + g_stride
-
-            _cp_dw_all(
+            _cp_v4_striped(
                 send_buf_va + xs_base_off + rank_row_off * fx.Int64(xs_b),
                 self_slot_va + xs_base_off + rank_row_off * fx.Int64(xs_b),
                 cnt_self * xs_b,
+                g_tid,
+                g_stride,
             )
-            _cp_dw_all(
+            _cp_v4_striped(
                 send_buf_va + ids_base_off + rank_row_off * fx.Int64(ids_b),
                 self_slot_va + ids_base_off + rank_row_off * fx.Int64(ids_b),
                 cnt_self * ids_b,
+                g_tid,
+                g_stride,
             )
-            _cp_dw_all(
+            _cp_v4_striped(
                 send_buf_va + w_base_off + rank_row_off * fx.Int64(w_b),
                 self_slot_va + w_base_off + rank_row_off * fx.Int64(w_b),
                 cnt_self * w_b,
+                g_tid,
+                g_stride,
             )
-            _cp_dw_all(
+            _cp_v4_striped(
                 send_buf_va + ro_base_off + rank_row_off * fx.Int64(4),
                 self_slot_va + ro_base_off + rank_row_off * fx.Int64(4),
                 cnt_self * fx.Int32(4),
+                g_tid,
+                g_stride,
             )
             isa.wait_vmcnt(0)
 
@@ -1142,6 +1174,7 @@ def _compile_ep_send_merged_kernel(
         ipc_me_va: fx.Int64,
         peer_ipc_tab_va: fx.Int64,
         handles_va: fx.Int64,
+        ctrl_va: fx.Int64,
         err_va: fx.Int64,
         epoch_va: fx.Int64,
         xq_b: fx.Int32,
@@ -1159,6 +1192,7 @@ def _compile_ep_send_merged_kernel(
             ipc_me_va,
             peer_ipc_tab_va,
             handles_va,
+            ctrl_va,
             err_va,
             epoch_va,
             xq_b,
@@ -1349,6 +1383,98 @@ def _fence_acquire_l1_l2() -> None:
         "",
         has_side_effects=True,
     )
+
+
+@flyc.jit
+def _p0_unpack_copy(
+    disp_slot_va: fx.Int64,
+    xq_va: fx.Int64,
+    xs_va: fx.Int64,
+    disp_peer_counts_va: fx.Int64,
+    xq_b_i32: fx.Int32,
+    xs_b_i32: fx.Int32,
+    l_rows_i32: fx.Int32,
+    valid_rows_per_rank_i32: fx.Int32,
+    wg_x: fx.Int32,
+    tid: fx.Int32,
+    grid_x: fx.Int32,
+    *,
+    world: int,
+    dense_mode: bool,
+) -> None:
+    """Hoisted Phase-0 unpack copy: per-WG peer counts + valid-row-only 4x-pipelined v4."""
+    total_rows = fx.Int32(world) * l_rows_i32
+    w_l_rows = fx.Int64(total_rows)
+    xs_src_base = disp_slot_va + w_l_rows * fx.Int64(xq_b_i32)
+    g_tid = wg_x * fx.Int32(cl.BLOCK_THREADS) + tid
+    g_stride = grid_x * fx.Int32(cl.BLOCK_THREADS)
+    xq_v4 = xq_b_i32 >> fx.Int32(4)
+    xs_v4 = xs_b_i32 >> fx.Int32(4)
+
+    xq_src_rsrc = isa.buf_rsrc(disp_slot_va, w_l_rows * fx.Int64(xq_b_i32))
+    xq_dst_rsrc = isa.buf_rsrc(xq_va, w_l_rows * fx.Int64(xq_b_i32))
+    xs_src_rsrc = isa.buf_rsrc(xs_src_base, w_l_rows * fx.Int64(xs_b_i32))
+    xs_dst_rsrc = isa.buf_rsrc(xs_va, w_l_rows * fx.Int64(xs_b_i32))
+
+    peer_cnts: list[fx.Int32] = []
+    for p in fx.range_constexpr(world):
+        if fx.const_expr(dense_mode):
+            peer_cnts.append(valid_rows_per_rank_i32)
+        else:
+            peer_cnts.append(
+                isa._uni_i32(
+                    isa.agent_ld_u32(disp_peer_counts_va + fx.Int64(p) * fx.Int64(4))
+                )
+            )
+
+    for p in fx.range_constexpr(world):
+        cnt_p = peer_cnts[p]
+        if cnt_p > fx.Int32(0):
+            base_xq_v4 = fx.Int32(p) * l_rows_i32 * xq_v4
+            n_xq_v4 = cnt_p * xq_v4
+            k = g_tid
+            while k + fx.Int32(3) * g_stride < n_xq_v4:
+                o0 = (base_xq_v4 + k) * fx.Int32(16)
+                o1 = (base_xq_v4 + k + g_stride) * fx.Int32(16)
+                o2 = (base_xq_v4 + k + fx.Int32(2) * g_stride) * fx.Int32(16)
+                o3 = (base_xq_v4 + k + fx.Int32(3) * g_stride) * fx.Int32(16)
+                v0 = isa.buf_load_v4i32(xq_src_rsrc, o0, 0, aux=isa.AUX_SYS)
+                v1 = isa.buf_load_v4i32(xq_src_rsrc, o1, 0, aux=isa.AUX_SYS)
+                v2 = isa.buf_load_v4i32(xq_src_rsrc, o2, 0, aux=isa.AUX_SYS)
+                v3 = isa.buf_load_v4i32(xq_src_rsrc, o3, 0, aux=isa.AUX_SYS)
+                isa.buf_store_v4i32(v0, xq_dst_rsrc, o0, 0, aux=isa.AUX_SC1)
+                isa.buf_store_v4i32(v1, xq_dst_rsrc, o1, 0, aux=isa.AUX_SC1)
+                isa.buf_store_v4i32(v2, xq_dst_rsrc, o2, 0, aux=isa.AUX_SC1)
+                isa.buf_store_v4i32(v3, xq_dst_rsrc, o3, 0, aux=isa.AUX_SC1)
+                k = k + fx.Int32(4) * g_stride
+            while k < n_xq_v4:
+                o0 = (base_xq_v4 + k) * fx.Int32(16)
+                v0 = isa.buf_load_v4i32(xq_src_rsrc, o0, 0, aux=isa.AUX_SYS)
+                isa.buf_store_v4i32(v0, xq_dst_rsrc, o0, 0, aux=isa.AUX_SC1)
+                k = k + g_stride
+
+            base_xs_v4 = fx.Int32(p) * l_rows_i32 * xs_v4
+            n_xs_v4 = cnt_p * xs_v4
+            ks = g_tid
+            while ks + fx.Int32(3) * g_stride < n_xs_v4:
+                o0 = (base_xs_v4 + ks) * fx.Int32(16)
+                o1 = (base_xs_v4 + ks + g_stride) * fx.Int32(16)
+                o2 = (base_xs_v4 + ks + fx.Int32(2) * g_stride) * fx.Int32(16)
+                o3 = (base_xs_v4 + ks + fx.Int32(3) * g_stride) * fx.Int32(16)
+                v0 = isa.buf_load_v4i32(xs_src_rsrc, o0, 0, aux=isa.AUX_SYS)
+                v1 = isa.buf_load_v4i32(xs_src_rsrc, o1, 0, aux=isa.AUX_SYS)
+                v2 = isa.buf_load_v4i32(xs_src_rsrc, o2, 0, aux=isa.AUX_SYS)
+                v3 = isa.buf_load_v4i32(xs_src_rsrc, o3, 0, aux=isa.AUX_SYS)
+                isa.buf_store_v4i32(v0, xs_dst_rsrc, o0, 0, aux=isa.AUX_SC1)
+                isa.buf_store_v4i32(v1, xs_dst_rsrc, o1, 0, aux=isa.AUX_SC1)
+                isa.buf_store_v4i32(v2, xs_dst_rsrc, o2, 0, aux=isa.AUX_SC1)
+                isa.buf_store_v4i32(v3, xs_dst_rsrc, o3, 0, aux=isa.AUX_SC1)
+                ks = ks + fx.Int32(4) * g_stride
+            while ks < n_xs_v4:
+                o0 = (base_xs_v4 + ks) * fx.Int32(16)
+                v0 = isa.buf_load_v4i32(xs_src_rsrc, o0, 0, aux=isa.AUX_SYS)
+                isa.buf_store_v4i32(v0, xs_dst_rsrc, o0, 0, aux=isa.AUX_SC1)
+                ks = ks + g_stride
 
 
 @flyc.jit
@@ -2464,9 +2590,7 @@ def _compile_build_tile_meta_kernel(
                 lds_base + fx.Int32(off_scan_g2) + wave * fx.Int32(4)
             )
             w_off_c1 = (
-                ce._lds_load_i32(
-                    lds_base + fx.Int32(off_scan_c1) + wave * fx.Int32(4)
-                )
+                ce._lds_load_i32(lds_base + fx.Int32(off_scan_c1) + wave * fx.Int32(4))
                 if fx.const_expr(c1_chunk_tiles > 0)
                 else fx.Int32(0)
             )
@@ -2502,9 +2626,7 @@ def _compile_build_tile_meta_kernel(
             carry_g1 = carry_g1 + ce._lds_load_i32(lds_base + fx.Int32(off_tot_g1))
             carry_g2 = carry_g2 + ce._lds_load_i32(lds_base + fx.Int32(off_tot_g2))
             if fx.const_expr(c1_chunk_tiles > 0):
-                carry_c1 = carry_c1 + ce._lds_load_i32(
-                    lds_base + fx.Int32(off_tot_c1)
-                )
+                carry_c1 = carry_c1 + ce._lds_load_i32(lds_base + fx.Int32(off_tot_c1))
             isa.s_barrier()
 
         if tid == fx.Int32(0):
@@ -3216,61 +3338,24 @@ def _compile_grandpipe_persistent_wrapper(
                     + fx.Int64(disp_slot0_off)
                     + fx.Int64(slot) * fx.Int64(disp_slot_bytes)
                 )
-                total_rows = fx.Int32(comb_cfg.world) * l_rows_i32
-                w_l_rows = fx.Int64(total_rows)
-                xs_src_base = disp_slot_va + w_l_rows * fx.Int64(xq_b_i32)
                 disp_peer_counts_va = (
                     fx.Int64(0) if dense_mode else _p0_64(cl.CA_DISP_PEER_COUNTS)
                 )
-                eff_lim_base = valid_rows_per_rank_i32 if dense_mode else l_rows_i32
-                g_tid = wg_x * fx.Int32(cl.BLOCK_THREADS) + tid
-                g_stride = grid_x * fx.Int32(cl.BLOCK_THREADS)
-
-                xq_v4 = xq_b_i32 >> fx.Int32(4)
-                total_xq_v4 = total_rows * xq_v4
-                xq_src_rsrc = isa.buf_rsrc(disp_slot_va, w_l_rows * fx.Int64(xq_b_i32))
-                xq_dst_rsrc = isa.buf_rsrc(xq_va, w_l_rows * fx.Int64(xq_b_i32))
-                k_xq = g_tid
-                while k_xq < total_xq_v4:
-                    row_xq = k_xq // xq_v4
-                    b_xq = row_xq // l_rows_i32
-                    r_xq = row_xq % l_rows_i32
-                    lim_xq = eff_lim_base
-                    if disp_peer_counts_va != fx.Int64(0):
-                        lim_xq = isa.agent_ld_u32(
-                            disp_peer_counts_va + fx.Int64(b_xq) * fx.Int64(4)
-                        )
-                    if r_xq < lim_xq:
-                        v4_xq = isa.buf_load_v4i32(
-                            xq_src_rsrc, k_xq * fx.Int32(16), 0, aux=isa.AUX_SYS
-                        )
-                        isa.buf_store_v4i32(
-                            v4_xq, xq_dst_rsrc, k_xq * fx.Int32(16), 0, aux=isa.AUX_SC1
-                        )
-                    k_xq = k_xq + g_stride
-
-                xs_v4 = xs_b_i32 >> fx.Int32(4)
-                total_xs_v4 = total_rows * xs_v4
-                xs_src_rsrc = isa.buf_rsrc(xs_src_base, w_l_rows * fx.Int64(xs_b_i32))
-                xs_dst_rsrc = isa.buf_rsrc(xs_va, w_l_rows * fx.Int64(xs_b_i32))
-                k_xs = g_tid
-                while k_xs < total_xs_v4:
-                    row_xs = k_xs // xs_v4
-                    b_xs = row_xs // l_rows_i32
-                    r_xs = row_xs % l_rows_i32
-                    lim_xs = eff_lim_base
-                    if disp_peer_counts_va != fx.Int64(0):
-                        lim_xs = isa.agent_ld_u32(
-                            disp_peer_counts_va + fx.Int64(b_xs) * fx.Int64(4)
-                        )
-                    if r_xs < lim_xs:
-                        v4_xs = isa.buf_load_v4i32(
-                            xs_src_rsrc, k_xs * fx.Int32(16), 0, aux=isa.AUX_SYS
-                        )
-                        isa.buf_store_v4i32(
-                            v4_xs, xs_dst_rsrc, k_xs * fx.Int32(16), 0, aux=isa.AUX_SC1
-                        )
-                    k_xs = k_xs + g_stride
+                _p0_unpack_copy(
+                    disp_slot_va,
+                    xq_va,
+                    xs_va,
+                    disp_peer_counts_va,
+                    xq_b_i32,
+                    xs_b_i32,
+                    l_rows_i32,
+                    valid_rows_per_rank_i32,
+                    wg_x,
+                    tid,
+                    grid_x,
+                    world=comb_cfg.world,
+                    dense_mode=dense_mode,
+                )
                 _grid_barrier_256(ctrl_slot_va, tid, word_offset=cl.CTRL_UNPACK_DONE)
                 _trace_ts(pt_p0, wg_x, tid, 0, 0, 3)
 
@@ -3787,11 +3872,17 @@ def _compile_grandpipe_persistent_wrapper(
                                 )
                             isa.s_barrier()
                             if w == fx.Int32(0):
-                                _trace_ts(pt_p2, wg_x, tid, 1, k_gemm2 * cl.XCD_COUNT, 6)
+                                _trace_ts(
+                                    pt_p2, wg_x, tid, 1, k_gemm2 * cl.XCD_COUNT, 6
+                                )
                             elif w == fx.Int32(1):
-                                _trace_ts(pt_p2, wg_x, tid, 1, k_gemm2 * cl.XCD_COUNT, 10)
+                                _trace_ts(
+                                    pt_p2, wg_x, tid, 1, k_gemm2 * cl.XCD_COUNT, 10
+                                )
                             elif w == fx.Int32(2):
-                                _trace_ts(pt_p2, wg_x, tid, 1, k_gemm2 * cl.XCD_COUNT, 14)
+                                _trace_ts(
+                                    pt_p2, wg_x, tid, 1, k_gemm2 * cl.XCD_COUNT, 14
+                                )
                             col_off_prev, bd_prev = _win_col_off_and_bd(w_red)
                             comb_inbox_slot_va = (
                                 ipc_me_va
@@ -3941,11 +4032,17 @@ def _compile_grandpipe_persistent_wrapper(
                                                     isa.sys_st_u64(p_flag_va, epoch_u64)
                                                     isa.wait_vmcnt(0)
                             if w == fx.Int32(0):
-                                _trace_ts(pt_p2, wg_x, tid, 1, k_gemm2 * cl.XCD_COUNT, 7)
+                                _trace_ts(
+                                    pt_p2, wg_x, tid, 1, k_gemm2 * cl.XCD_COUNT, 7
+                                )
                             elif w == fx.Int32(1):
-                                _trace_ts(pt_p2, wg_x, tid, 1, k_gemm2 * cl.XCD_COUNT, 11)
+                                _trace_ts(
+                                    pt_p2, wg_x, tid, 1, k_gemm2 * cl.XCD_COUNT, 11
+                                )
                             elif w == fx.Int32(2):
-                                _trace_ts(pt_p2, wg_x, tid, 1, k_gemm2 * cl.XCD_COUNT, 15)
+                                _trace_ts(
+                                    pt_p2, wg_x, tid, 1, k_gemm2 * cl.XCD_COUNT, 15
+                                )
                     w = w + fx.Int32(1)
                 if fx.const_expr(prenorm_win_int4_ag):
                     w_pen = fx.Int32(comb_cfg.n_win - 2)
@@ -4810,61 +4907,24 @@ def _compile_small_t_grandpipe_wrapper(
                     + fx.Int64(disp_slot0_off)
                     + fx.Int64(slot) * fx.Int64(disp_slot_bytes)
                 )
-                total_rows = fx.Int32(comb_cfg.world) * l_rows_i32
-                w_l_rows = fx.Int64(total_rows)
-                xs_src_base = disp_slot_va + w_l_rows * fx.Int64(xq_b_i32)
                 disp_peer_counts_va = (
                     fx.Int64(0) if dense_mode else _p0_64(cl.CA_DISP_PEER_COUNTS)
                 )
-                eff_lim_base = valid_rows_per_rank_i32 if dense_mode else l_rows_i32
-                g_tid = wg_x * fx.Int32(cl.BLOCK_THREADS) + tid
-                g_stride = grid_x * fx.Int32(cl.BLOCK_THREADS)
-
-                xq_v4 = xq_b_i32 >> fx.Int32(4)
-                total_xq_v4 = total_rows * xq_v4
-                xq_src_rsrc = isa.buf_rsrc(disp_slot_va, w_l_rows * fx.Int64(xq_b_i32))
-                xq_dst_rsrc = isa.buf_rsrc(xq_va, w_l_rows * fx.Int64(xq_b_i32))
-                k_xq = g_tid
-                while k_xq < total_xq_v4:
-                    row_xq = k_xq // xq_v4
-                    b_xq = row_xq // l_rows_i32
-                    r_xq = row_xq % l_rows_i32
-                    lim_xq = eff_lim_base
-                    if disp_peer_counts_va != fx.Int64(0):
-                        lim_xq = isa.agent_ld_u32(
-                            disp_peer_counts_va + fx.Int64(b_xq) * fx.Int64(4)
-                        )
-                    if r_xq < lim_xq:
-                        v4_xq = isa.buf_load_v4i32(
-                            xq_src_rsrc, k_xq * fx.Int32(16), 0, aux=isa.AUX_SYS
-                        )
-                        isa.buf_store_v4i32(
-                            v4_xq, xq_dst_rsrc, k_xq * fx.Int32(16), 0, aux=isa.AUX_SC1
-                        )
-                    k_xq = k_xq + g_stride
-
-                xs_v4 = xs_b_i32 >> fx.Int32(4)
-                total_xs_v4 = total_rows * xs_v4
-                xs_src_rsrc = isa.buf_rsrc(xs_src_base, w_l_rows * fx.Int64(xs_b_i32))
-                xs_dst_rsrc = isa.buf_rsrc(xs_va, w_l_rows * fx.Int64(xs_b_i32))
-                k_xs = g_tid
-                while k_xs < total_xs_v4:
-                    row_xs = k_xs // xs_v4
-                    b_xs = row_xs // l_rows_i32
-                    r_xs = row_xs % l_rows_i32
-                    lim_xs = eff_lim_base
-                    if disp_peer_counts_va != fx.Int64(0):
-                        lim_xs = isa.agent_ld_u32(
-                            disp_peer_counts_va + fx.Int64(b_xs) * fx.Int64(4)
-                        )
-                    if r_xs < lim_xs:
-                        v4_xs = isa.buf_load_v4i32(
-                            xs_src_rsrc, k_xs * fx.Int32(16), 0, aux=isa.AUX_SYS
-                        )
-                        isa.buf_store_v4i32(
-                            v4_xs, xs_dst_rsrc, k_xs * fx.Int32(16), 0, aux=isa.AUX_SC1
-                        )
-                    k_xs = k_xs + g_stride
+                _p0_unpack_copy(
+                    disp_slot_va,
+                    xq_va,
+                    xs_va,
+                    disp_peer_counts_va,
+                    xq_b_i32,
+                    xs_b_i32,
+                    l_rows_i32,
+                    valid_rows_per_rank_i32,
+                    wg_x,
+                    tid,
+                    grid_x,
+                    world=comb_cfg.world,
+                    dense_mode=dense_mode,
+                )
                 _grid_barrier_256(ctrl_slot_va, tid, word_offset=cl.CTRL_UNPACK_DONE)
 
         rocdl.sched_barrier(0)
@@ -6619,6 +6679,7 @@ def _prepare_sparse_ep_dispatch(
             ctx.ipc_me_va,
             ctx.peer_ipc_tab.data_ptr(),
             ctx.sdma_handles_va,
+            ctx.ctrl.data_ptr(),
             ctx.err_va,
             ctx.epoch_buf.data_ptr(),
             xq_b,
@@ -6762,6 +6823,14 @@ def run_grand_moe_pipeline(
     topk_ids_i32 = topk_ids.to(torch.int32).contiguous()
     topk_w_f32 = topk_weights.to(torch.float32).contiguous()
 
+    use_sparse_ipc_sort = (
+        (world > 1)
+        and input_sp
+        and (not dense_mode)
+        and (l_rows > 0)
+        and (ctx.num_experts_total <= _msf.MAX_EXPERTS)
+    )
+
     # 2. Dispatch front-end
     if world == 1 or (not input_sp):
         xq_gemm1 = xq_local
@@ -6825,12 +6894,7 @@ def run_grand_moe_pipeline(
         xs_gemm1 = ctx.xs_recv_buf
         t_in_gemm1 = w_l_rows
     else:
-        use_fast_ep_sort = (
-            (ctx.ep_size > 1)
-            and (l_rows > 0)
-            and (ctx.num_experts_total <= _msf.MAX_EXPERTS)
-        )
-        if output_sp and (not use_fast_ep_sort):
+        if output_sp and (not use_sparse_ipc_sort):
             bundle["wait_prev_epoch"](
                 ctx.ipc_me_va,
                 ctx.err_va,
@@ -6853,7 +6917,7 @@ def run_grand_moe_pipeline(
             g_exp,
             bundle["experts_per_disp_group"],
             cur_stream,
-            unpack_meta=(not use_fast_ep_sort),
+            unpack_meta=(not use_sparse_ipc_sort),
         )
         xq_gemm1 = ctx.xq_recv_buf
         xs_gemm1 = ctx.xs_recv_buf
@@ -6865,18 +6929,13 @@ def run_grand_moe_pipeline(
     sorted_weights = ctx.sorted_weights[:max_m_padded]
     sorted_eids = ctx.sorted_eids[: (max_m_padded + block_m_sort - 1) // block_m_sort]
 
-    use_fast_ep = (
-        (ctx.ep_size > 1)
-        and (t_in_gemm1 > 0)
-        and (ctx.num_experts_total <= _msf.MAX_EXPERTS)
-    )
     use_fast_sort = (
         (ctx.ep_size == 1)
         and (t_in_gemm1 > 0)
         and (ctx.num_experts_total <= _msf.MAX_EXPERTS)
         and (ctx.num_experts_total <= 256 or t_in_gemm1 >= 8192)
     )
-    if use_fast_ep:
+    if use_sparse_ipc_sort:
         _msf.moe_sort_fast_ep(
             ipc_me_va=ctx.ipc_me_va,
             epoch_va=ctx.epoch_buf.data_ptr(),
@@ -6956,8 +7015,12 @@ def run_grand_moe_pipeline(
         ctx.num_active_exps_g2.data_ptr(),
         ctx.g2_mgroup_tab.data_ptr(),
         ctx.total_g2_tiles_buf.data_ptr(),
-        ctx.ep_hit_mask.data_ptr() if (ctx.ep_size > 1 and not use_fast_ep) else 0,
-        t_in_gemm1 if (ctx.ep_size > 1 and not use_fast_ep) else 0,
+        (
+            ctx.ep_hit_mask.data_ptr()
+            if (ctx.ep_size > 1 and not use_sparse_ipc_sort)
+            else 0
+        ),
+        t_in_gemm1 if (ctx.ep_size > 1 and not use_sparse_ipc_sort) else 0,
         call_args_va,
         xq_gemm1.data_ptr(),
         xs_gemm1.data_ptr(),
@@ -6989,7 +7052,7 @@ def run_grand_moe_pipeline(
         stream=cur_stream,
     )
 
-    if ctx.ep_size > 1 and not use_fast_ep:
+    if ctx.ep_size > 1 and not use_sparse_ipc_sort:
         bundle["compact_ep_route"](
             sorted_ids.data_ptr(),
             ctx.num_valid_ids.data_ptr(),
