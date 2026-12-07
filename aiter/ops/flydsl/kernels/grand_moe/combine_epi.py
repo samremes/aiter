@@ -1246,99 +1246,110 @@ def _ksum_pair_16_elems(
             out1[2 * i + 1] = fx.Float32(acc1_pk[i][1])
         return out0, out1
 
+    def _issue_masked_16_loads(row_idx: fx.Int32, valid):
+        if fx.const_expr(p_dtype == "fp8"):
+            voff_p = valid.select(row_idx * bd_i32 + col_in_512, fx.Int32(cl.DROP_OFF))
+            v4 = isa.buf_load_v4i32(p_rsrc, voff_p, 0, aux=p_aux)
+            sc_byte_idx = col_in_512 >> fx.Int32(5)
+            voff_s8 = valid.select(
+                row_idx * s8_stride + (sc_byte_idx >> fx.Int32(2)) * fx.Int32(4),
+                fx.Int32(cl.DROP_OFF),
+            )
+            sc_dw = isa.buf_load_i32(s8_rsrc, voff_s8, 0, aux=sc_aux)
+            return (v4, sc_dw)
+        voff_p_base = row_idx * (bd_i32 * fx.Int32(2)) + col_in_512 * fx.Int32(2)
+        voff_a = valid.select(voff_p_base, fx.Int32(cl.DROP_OFF))
+        voff_b = valid.select(voff_p_base + fx.Int32(16), fx.Int32(cl.DROP_OFF))
+        v4a = isa.buf_load_v4i32(p_rsrc, voff_a, 0, aux=p_aux)
+        v4b = isa.buf_load_v4i32(p_rsrc, voff_b, 0, aux=p_aux)
+        return (v4a, v4b)
+
+    def _run_pair_branchfree_fallback():
+        acc0_pk = [fx.full(2, 0.0, fx.Float32)] * 8
+        acc1_pk = [fx.full(2, 0.0, fx.Float32)] * 8
+        n_unroll = 2 if topk >= 2 else 1
+        r0_slots = [
+            _issue_masked_16_loads(row_start0 + fx.Int32(j), fx.Int32(j) < k_cnt0)
+            for j in fx.range_constexpr(n_unroll)
+        ]
+        r1_slots = [
+            _issue_masked_16_loads(row_start1 + fx.Int32(j), fx.Int32(j) < k_cnt1)
+            for j in fx.range_constexpr(n_unroll)
+        ]
+        isa.wait_vmcnt(0)
+        rocdl.sched_barrier(0)
+        for j in fx.range_constexpr(n_unroll):
+            vals0_pk = _unpack_partial_16_loads_pk(
+                r0_slots[j], col_in_512, p_dtype=p_dtype
+            )
+            for i in fx.range_constexpr(8):
+                acc0_pk[i] = acc0_pk[i] + vals0_pk[i]
+        for j in fx.range_constexpr(n_unroll):
+            vals1_pk = _unpack_partial_16_loads_pk(
+                r1_slots[j], col_in_512, p_dtype=p_dtype
+            )
+            for i in fx.range_constexpr(8):
+                acc1_pk[i] = acc1_pk[i] + vals1_pk[i]
+
+        if fx.const_expr(topk > n_unroll):
+            j0 = fx.Int32(n_unroll)
+            while j0 < k_cnt0:
+                raw_j0 = _issue_partial_16_loads(
+                    p_rsrc,
+                    s8_rsrc,
+                    row_start0 + j0,
+                    col_in_512,
+                    bd_win,
+                    p_dtype=p_dtype,
+                    aux=p_aux,
+                )
+                isa.wait_vmcnt(0)
+                vals_pk = _unpack_partial_16_loads_pk(
+                    raw_j0, col_in_512, p_dtype=p_dtype
+                )
+                for i in fx.range_constexpr(8):
+                    acc0_pk[i] = acc0_pk[i] + vals_pk[i]
+                j0 = j0 + fx.Int32(1)
+            j1 = fx.Int32(n_unroll)
+            while j1 < k_cnt1:
+                raw_j1 = _issue_partial_16_loads(
+                    p_rsrc,
+                    s8_rsrc,
+                    row_start1 + j1,
+                    col_in_512,
+                    bd_win,
+                    p_dtype=p_dtype,
+                    aux=p_aux,
+                )
+                isa.wait_vmcnt(0)
+                vals_pk = _unpack_partial_16_loads_pk(
+                    raw_j1, col_in_512, p_dtype=p_dtype
+                )
+                for i in fx.range_constexpr(8):
+                    acc1_pk[i] = acc1_pk[i] + vals_pk[i]
+                j1 = j1 + fx.Int32(1)
+
+        out0 = [fx.Float32(0.0)] * 16
+        out1 = [fx.Float32(0.0)] * 16
+        for i in fx.range_constexpr(8):
+            out0[2 * i] = fx.Float32(acc0_pk[i][0])
+            out0[2 * i + 1] = fx.Float32(acc0_pk[i][1])
+            out1[2 * i] = fx.Float32(acc1_pk[i][0])
+            out1[2 * i + 1] = fx.Float32(acc1_pk[i][1])
+        return out0, out1
+
     if fx.const_expr(pipe_p1 >= 2):
         if (k_cnt0 >= fx.Int32(pipe_p1)) & (k_cnt1 >= fx.Int32(pipe_p1)):
             acc0, acc1 = _run_pair_batched(pipe_p1)
         elif fx.const_expr(ep_size > 1 and pipe_p1 > 2):
-            if (k_cnt0 >= fx.Int32(2)) & (k_cnt1 >= fx.Int32(2)):
+            if (k_cnt0 >= fx.Int32(3)) & (k_cnt1 >= fx.Int32(3)):
                 acc0, acc1 = _run_pair_batched(2)
             else:
-                acc0 = list(
-                    _ksum_row_16_elems(
-                        p_rsrc,
-                        s8_rsrc,
-                        tok_part_off_va,
-                        t01,
-                        col_in_512,
-                        lane_mod32,
-                        bd_win=bd_win,
-                        topk=topk,
-                        p_dtype=p_dtype,
-                        p_streaming_nt=p_streaming_nt,
-                    )
-                )
-                acc1 = list(
-                    _ksum_row_16_elems(
-                        p_rsrc,
-                        s8_rsrc,
-                        tok_part_off_va,
-                        t23,
-                        col_in_512,
-                        lane_mod32,
-                        bd_win=bd_win,
-                        topk=topk,
-                        p_dtype=p_dtype,
-                        p_streaming_nt=p_streaming_nt,
-                    )
-                )
+                acc0, acc1 = _run_pair_branchfree_fallback()
         else:
-            acc0 = list(
-                _ksum_row_16_elems(
-                    p_rsrc,
-                    s8_rsrc,
-                    tok_part_off_va,
-                    t01,
-                    col_in_512,
-                    lane_mod32,
-                    bd_win=bd_win,
-                    topk=topk,
-                    p_dtype=p_dtype,
-                    p_streaming_nt=p_streaming_nt,
-                )
-            )
-            acc1 = list(
-                _ksum_row_16_elems(
-                    p_rsrc,
-                    s8_rsrc,
-                    tok_part_off_va,
-                    t23,
-                    col_in_512,
-                    lane_mod32,
-                    bd_win=bd_win,
-                    topk=topk,
-                    p_dtype=p_dtype,
-                    p_streaming_nt=p_streaming_nt,
-                )
-            )
+            acc0, acc1 = _run_pair_branchfree_fallback()
     else:
-        acc0 = list(
-            _ksum_row_16_elems(
-                p_rsrc,
-                s8_rsrc,
-                tok_part_off_va,
-                t01,
-                col_in_512,
-                lane_mod32,
-                bd_win=bd_win,
-                topk=topk,
-                p_dtype=p_dtype,
-                p_streaming_nt=p_streaming_nt,
-            )
-        )
-        acc1 = list(
-            _ksum_row_16_elems(
-                p_rsrc,
-                s8_rsrc,
-                tok_part_off_va,
-                t23,
-                col_in_512,
-                lane_mod32,
-                bd_win=bd_win,
-                topk=topk,
-                p_dtype=p_dtype,
-                p_streaming_nt=p_streaming_nt,
-            )
-        )
+        acc0, acc1 = _run_pair_branchfree_fallback()
     return tuple(acc0), tuple(acc1)
 
 
