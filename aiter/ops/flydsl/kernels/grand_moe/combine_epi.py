@@ -2793,6 +2793,8 @@ def emit_combine_and_epilogue_8w(
     preload_norm_weight: bool = True,
     lds_wt_base_i32: fx.Int32 | None = None,
     disp_send_inv_va: fx.Int64 | None = None,
+    trace_phases: bool = False,
+    trace_pt_va: fx.Int64 | int = 0,
 ) -> None:
     """1-hop Combine decode + single-pass register-resident epilogue (+ optional 2nd-hop AG)."""
     tid = fx.Int32(gpu.thread_id("x"))
@@ -2885,6 +2887,12 @@ def emit_combine_and_epilogue_8w(
                             )
                 win_w = win_w + fx.Int32(cl.WAVES_PER_WG)
         isa.s_barrier()
+        if fx.const_expr(trace_phases):  # noqa: SIM102
+            if (fx.Int32(gpu.block_id("x")) == fx.Int32(0)) & (tid == fx.Int32(0)):
+                isa.agent_st_u64(
+                    fx.Int64(trace_pt_va) + fx.Int64(15 * 8),
+                    isa.s_memrealtime(),
+                )
 
     use_coop8_p2 = can_use_coop8_p2(cfg, pipelined_owner_reduce=pipelined_owner_reduce)
 

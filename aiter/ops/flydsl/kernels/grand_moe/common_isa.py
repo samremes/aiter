@@ -757,6 +757,15 @@ def agent_cas_u64(addr_i64: fx.Int64, cmp_u64: fx.Int64, new_u64: fx.Int64) -> f
     )
 
 
+def agent_atomic_max_u64(addr_i64: fx.Int64, val_u64: fx.Int64) -> None:
+    """Agent-scope 64-bit atomic max."""
+    fx.atomic_max(
+        _gptr(addr_i64, fx.Int64, 8),
+        fx.Int64(val_u64),
+        syncscope="agent",
+    )
+
+
 def agent_atomic_add_i32(addr_i64: fx.Int64, val_i32: fx.Int32) -> fx.Int32:
     """Agent-scope 32-bit atomic fetch-and-add."""
     return fx.Int32(

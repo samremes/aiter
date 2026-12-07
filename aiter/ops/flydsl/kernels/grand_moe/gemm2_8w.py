@@ -3149,6 +3149,8 @@ def emit_gemm2_persistent_wins_8w(
     hrdy_epoch_va: fx.Int64 | int | None = None,
     epoch_i32: fx.Int32 | int | None = None,
     err_va: fx.Int64 | int | None = None,
+    trace_phases: bool = False,
+    trace_pt_va: fx.Int64 | int = 0,
 ) -> None:
     """Persistent Phase-2 GEMM2 window loop for a subset of WGs per XCD (slot_in_xcd < k_gemm2_i32).
 
@@ -3167,11 +3169,24 @@ def emit_gemm2_persistent_wins_8w(
         else (limit_pred & active_wg_pred)
     )
     if is_prod:
+        def _pt_prod(slot_idx: int) -> None:
+            if const_expr(trace_phases):  # noqa: SIM102
+                if tid == fx.Int32(0):
+                    ts = isa.s_memrealtime()
+                    pt64 = fx.Int64(trace_pt_va)
+                    if fx.Int32(gpu.block_id("x")) == fx.Int32(0):
+                        isa.agent_st_u64(pt64 + fx.Int64(slot_idx * 8), ts)
+                    isa.agent_atomic_max_u64(
+                        pt64 + fx.Int64((2 * 64 + slot_idx) * 8), ts
+                    )
+
+        _pt_prod(6)
         w = fx.Int32(start_win)
         while w < n_win_i32:
             if const_expr(cfg.wait_g1_done_before_w1):  # noqa: SIM102
                 if w == fx.Int32(1):
                     _wait_g1_done(ctrl_slot_va, cfg.n_prod_g1, err_va_i64, tid)
+                    _pt_prod(8)
             if w >= fx.Int32(2):
                 if tid == fx.Int32(0):
                     cred_slot = w & fx.Int32(1)
@@ -3182,6 +3197,8 @@ def emit_gemm2_persistent_wins_8w(
                     while isa.agent_ld_u32(cred_va) < need_cred:
                         pass
                 isa.s_barrier()
+                if w == fx.Int32(2):
+                    _pt_prod(10)
             is_even = (w & fx.Int32(1)) == fx.Int32(0)
             p_win_va = is_even.select(p_out_0_va, p_out_1_va)
             s8_win_va = is_even.select(s8_out_0_va, s8_out_1_va)
@@ -3232,6 +3249,12 @@ def emit_gemm2_persistent_wins_8w(
                 epoch_i32=epoch_i32,
                 err_va=err_va,
             )
+            if w == fx.Int32(0):
+                _pt_prod(7)
+            elif w == fx.Int32(1):
+                _pt_prod(9)
+            elif w == fx.Int32(2):
+                _pt_prod(11)
             w = w + fx.Int32(1)
 
 

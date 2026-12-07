@@ -392,7 +392,7 @@ class GrandMoeContext:
         self.disp_send_inv = torch.full(
             (l_rows_max, world), -1, dtype=torch.int32, device=self.device
         )
-        self.phase_trace = torch.zeros((32, 16), dtype=torch.int64, device=self.device)
+        self.phase_trace = torch.zeros((32, 64), dtype=torch.int64, device=self.device)
         self.disp_send_idx_scratch = torch.empty(
             (world, l_rows_max + 1), dtype=torch.int32, device=self.device
         )

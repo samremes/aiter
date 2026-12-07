@@ -102,15 +102,19 @@ CTRL_GEMM1_XCD_CUR_BASE = 1408
 CTRL_GEMM2_XCD_CUR_BASE = 1664
 CTRL_BAND_ENC_DONE_BASE = 5760
 CTRL_SLOT_CREDITS_BASE = 9856
+CTRL_TRACK1_BASE = 9_920   # 9920..11099 reserved for Track 1 (Phase 2 / GEMM2)
+CTRL_TRACK2_BASE = 11_100  # 11100..12287 reserved for Track 2 (EP preamble)
 CTRL_HRDY_BASE = 12_288
 CTRL_FULL_CLEAR_WORDS = CTRL_HRDY_BASE + CTRL_MAX_WINS * 16 * 32
 
 # ---------------------------------------------------------------------------
-# 64 x int64 (512 B) Call-Args Descriptor Table ABI (1-Pointer Kernel ABI)
-# Slots 0..34: static GrandMoeContext VAs (written once in __init__)
+# 128 x int64 (1 KiB) Call-Args Descriptor Table ABI (1-Pointer Kernel ABI)
+# Slots 0..34, 62..63: static GrandMoeContext VAs (written once in __init__)
 # Slots 35..61: dynamic per-call VAs & scalars (written by build_tile_meta)
+# Slots 64..95: reserved for Track 1 (Phase 2 / GEMM2)
+# Slots 96..127: reserved for Track 2 (EP preamble / dispatch / sort)
 # ---------------------------------------------------------------------------
-CA_NUM_SLOTS = 64
+CA_NUM_SLOTS = 128
 
 CA_HQ = 0
 CA_HSS = 1
@@ -177,6 +181,35 @@ CA_CLAMP_LIMIT = 60
 CA_EPS = 61
 CA_DISP_SEND_INV = 62
 CA_PHASE_TRACE = 63
+CA_TRACK1_BASE = 64   # 64..95 reserved for Track 1
+CA_TRACK2_BASE = 96   # 96..127 reserved for Track 2
+
+# ---------------------------------------------------------------------------
+# Frozen disp_inbox SoA Plane Offsets (for CUDAGraph-safe device-epoch parity)
+#
+# Per-parity-slot layout at B = ipc_me + disp_slot0_off + (epoch & 1)*disp_slot_bytes:
+#   XQ           : [0, R*xq_b)                   row stride xq_b
+#   XS           : [R*xq_b, +R*xs_b)             row stride xs_b
+#   IDs          : [R*(xq_b+xs_b), +R*4*k)       row stride 4*k
+#   Weights      : [..., +R*4*k)                 row stride 4*k
+#   Return-order : [..., +R*4)                   row stride 4 (maps h -> d)
+#
+# Permutations (do NOT conflate h and d):
+#   h = ascending-owner-hit index in disp_send_idx[p*L+h] / disp_send_inv[r*world+p]
+#   d = expert-group-packed slot in pack_src_row[p*L+d] / wire_return_order[p*L+h]=d
+#   u = src*L + d is the packed row index in sorted_ids (low 24 bits).
+# ---------------------------------------------------------------------------
+def disp_inbox_plane_offsets(
+    world_l_rows: int, xq_b: int, xs_b: int, topk: int
+) -> tuple[int, int, int, int, int]:
+    """Return byte offsets (xq, xs, ids, weights, recv_order) inside a disp_inbox slot."""
+    ids_b = topk * 4
+    off_xq = 0
+    off_xs = world_l_rows * xq_b
+    off_ids = off_xs + world_l_rows * xs_b
+    off_w = off_ids + world_l_rows * ids_b
+    off_ord = off_w + world_l_rows * ids_b
+    return off_xq, off_xs, off_ids, off_w, off_ord
 
 # ---------------------------------------------------------------------------
 # Uncached IPC Arena Header [0 .. 65536)
