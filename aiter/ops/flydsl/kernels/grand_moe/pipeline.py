@@ -1856,9 +1856,11 @@ def _compile_build_tile_meta_kernel(
     block_m_sort: int,
     bm_gemm1: int,
     gemm2_bm: int,
+    c1_chunk_tiles: int = 0,
 ):
     """1-WG (512-thread) FlyDSL kernel building mgroup_tab, total_m_tiles, and GEMM2 metadata."""
-    kname = f"gm_build_tile_meta_E{e_loc}_bs{block_m_sort}_g1{bm_gemm1}_g2{gemm2_bm}"
+    c1_tag = f"_c1ch{c1_chunk_tiles}" if c1_chunk_tiles > 0 else ""
+    kname = f"gm_build_tile_meta_E{e_loc}_bs{block_m_sort}_g1{bm_gemm1}_g2{gemm2_bm}{c1_tag}"
     mg_rep = max(1, bm_gemm1 // block_m_sort)
     mg_per_sort = max(1, block_m_sort // bm_gemm1)
     g2_rep = max(1, gemm2_bm // block_m_sort)
@@ -1869,16 +1871,19 @@ def _compile_build_tile_meta_kernel(
     off_offs = e_loc * 4
     off_offs_g1 = off_offs + (e_loc + 1) * 4
     off_offs_g2 = off_offs_g1 + (e_loc + 1) * 4
-    off_act = off_offs_g2 + (e_loc + 1) * 4
+    off_offs_c1 = off_offs_g2 + (e_loc + 1) * 4
+    off_act = off_offs_c1 + ((e_loc + 1) * 4 if c1_chunk_tiles > 0 else 0)
     off_scan_w = off_act + e_loc * 4
     off_scan_a = off_scan_w + 32
     off_scan_g1 = off_scan_a + 32
     off_scan_g2 = off_scan_g1 + 32
-    off_tot_c = off_scan_g2 + 32
+    off_scan_c1 = off_scan_g2 + 32
+    off_tot_c = off_scan_c1 + (32 if c1_chunk_tiles > 0 else 0)
     off_tot_a = off_tot_c + 4
     off_tot_g1 = off_tot_a + 4
     off_tot_g2 = off_tot_g1 + 4
-    lds_bytes = off_tot_g2 + 16
+    off_tot_c1 = off_tot_g2 + 4
+    lds_bytes = off_tot_c1 + 16
 
     @fx.struct
     class SharedTileMeta:
@@ -2045,6 +2050,7 @@ def _compile_build_tile_meta_kernel(
         carry_a = fx.Int32(0)
         carry_g1 = fx.Int32(0)
         carry_g2 = fx.Int32(0)
+        carry_c1 = fx.Int32(0)
         for ch in fx.range_constexpr(e_chunks):
             e_idx = fx.Int32(ch * cl.BLOCK_THREADS) + tid
             in_e = e_idx < fx.Int32(e_loc)
@@ -2064,10 +2070,20 @@ def _compile_build_tile_meta_kernel(
                 if fx.const_expr(gemm2_bm > block_m_sort)
                 else (c_val * fx.Int32(g2_per_sort))
             )
+            c1_val = (
+                ((g2_val + fx.Int32(c1_chunk_tiles - 1)) // fx.Int32(c1_chunk_tiles))
+                if fx.const_expr(c1_chunk_tiles > 0)
+                else fx.Int32(0)
+            )
             c_incl = _wave_incl_scan_i32(c_val)
             a_incl = _wave_incl_scan_i32(a_val)
             g1_incl = _wave_incl_scan_i32(g1_val)
             g2_incl = _wave_incl_scan_i32(g2_val)
+            c1_incl = (
+                _wave_incl_scan_i32(c1_val)
+                if fx.const_expr(c1_chunk_tiles > 0)
+                else fx.Int32(0)
+            )
             if lane == fx.Int32(63):
                 ce._lds_store_i32(
                     lds_base + fx.Int32(off_scan_w) + wave * fx.Int32(4), c_incl
@@ -2081,6 +2097,10 @@ def _compile_build_tile_meta_kernel(
                 ce._lds_store_i32(
                     lds_base + fx.Int32(off_scan_g2) + wave * fx.Int32(4), g2_incl
                 )
+                if fx.const_expr(c1_chunk_tiles > 0):
+                    ce._lds_store_i32(
+                        lds_base + fx.Int32(off_scan_c1) + wave * fx.Int32(4), c1_incl
+                    )
             isa.s_barrier()
             if wave == fx.Int32(0):
                 wc = (
@@ -2111,10 +2131,26 @@ def _compile_build_tile_meta_kernel(
                     if lane < fx.Int32(8)
                     else fx.Int32(0)
                 )
+                wc1 = (
+                    (
+                        ce._lds_load_i32(
+                            lds_base + fx.Int32(off_scan_c1) + lane * fx.Int32(4)
+                        )
+                        if lane < fx.Int32(8)
+                        else fx.Int32(0)
+                    )
+                    if fx.const_expr(c1_chunk_tiles > 0)
+                    else fx.Int32(0)
+                )
                 wc_i = _wave_incl_scan_i32(wc)
                 wa_i = _wave_incl_scan_i32(wa)
                 wg1_i = _wave_incl_scan_i32(wg1)
                 wg2_i = _wave_incl_scan_i32(wg2)
+                wc1_i = (
+                    _wave_incl_scan_i32(wc1)
+                    if fx.const_expr(c1_chunk_tiles > 0)
+                    else fx.Int32(0)
+                )
                 if lane < fx.Int32(8):
                     ce._lds_store_i32(
                         lds_base + fx.Int32(off_scan_w) + lane * fx.Int32(4), wc_i - wc
@@ -2130,11 +2166,18 @@ def _compile_build_tile_meta_kernel(
                         lds_base + fx.Int32(off_scan_g2) + lane * fx.Int32(4),
                         wg2_i - wg2,
                     )
+                    if fx.const_expr(c1_chunk_tiles > 0):
+                        ce._lds_store_i32(
+                            lds_base + fx.Int32(off_scan_c1) + lane * fx.Int32(4),
+                            wc1_i - wc1,
+                        )
                 if lane == fx.Int32(7):
                     ce._lds_store_i32(lds_base + fx.Int32(off_tot_c), wc_i)
                     ce._lds_store_i32(lds_base + fx.Int32(off_tot_a), wa_i)
                     ce._lds_store_i32(lds_base + fx.Int32(off_tot_g1), wg1_i)
                     ce._lds_store_i32(lds_base + fx.Int32(off_tot_g2), wg2_i)
+                    if fx.const_expr(c1_chunk_tiles > 0):
+                        ce._lds_store_i32(lds_base + fx.Int32(off_tot_c1), wc1_i)
             isa.s_barrier()
             w_off_c = ce._lds_load_i32(
                 lds_base + fx.Int32(off_scan_w) + wave * fx.Int32(4)
@@ -2148,10 +2191,22 @@ def _compile_build_tile_meta_kernel(
             w_off_g2 = ce._lds_load_i32(
                 lds_base + fx.Int32(off_scan_g2) + wave * fx.Int32(4)
             )
+            w_off_c1 = (
+                ce._lds_load_i32(
+                    lds_base + fx.Int32(off_scan_c1) + wave * fx.Int32(4)
+                )
+                if fx.const_expr(c1_chunk_tiles > 0)
+                else fx.Int32(0)
+            )
             c_excl = (c_incl - c_val) + w_off_c + carry_c
             a_excl = (a_incl - a_val) + w_off_a + carry_a
             g1_excl = (g1_incl - g1_val) + w_off_g1 + carry_g1
             g2_excl = (g2_incl - g2_val) + w_off_g2 + carry_g2
+            c1_excl = (
+                (c1_incl - c1_val) + w_off_c1 + carry_c1
+                if fx.const_expr(c1_chunk_tiles > 0)
+                else fx.Int32(0)
+            )
             if in_e:
                 ce._lds_store_i32(
                     lds_base + fx.Int32(off_offs) + e_idx * fx.Int32(4), c_excl
@@ -2162,6 +2217,10 @@ def _compile_build_tile_meta_kernel(
                 ce._lds_store_i32(
                     lds_base + fx.Int32(off_offs_g2) + e_idx * fx.Int32(4), g2_excl
                 )
+                if fx.const_expr(c1_chunk_tiles > 0):
+                    ce._lds_store_i32(
+                        lds_base + fx.Int32(off_offs_c1) + e_idx * fx.Int32(4), c1_excl
+                    )
                 if a_val != fx.Int32(0):
                     ce._lds_store_i32(
                         lds_base + fx.Int32(off_act) + a_excl * fx.Int32(4), e_idx
@@ -2170,6 +2229,10 @@ def _compile_build_tile_meta_kernel(
             carry_a = carry_a + ce._lds_load_i32(lds_base + fx.Int32(off_tot_a))
             carry_g1 = carry_g1 + ce._lds_load_i32(lds_base + fx.Int32(off_tot_g1))
             carry_g2 = carry_g2 + ce._lds_load_i32(lds_base + fx.Int32(off_tot_g2))
+            if fx.const_expr(c1_chunk_tiles > 0):
+                carry_c1 = carry_c1 + ce._lds_load_i32(
+                    lds_base + fx.Int32(off_tot_c1)
+                )
             isa.s_barrier()
 
         if tid == fx.Int32(0):
@@ -2182,9 +2245,16 @@ def _compile_build_tile_meta_kernel(
             ce._lds_store_i32(
                 lds_base + fx.Int32(off_offs_g2) + fx.Int32(e_loc * 4), carry_g2
             )
+            if fx.const_expr(c1_chunk_tiles > 0):
+                ce._lds_store_i32(
+                    lds_base + fx.Int32(off_offs_c1) + fx.Int32(e_loc * 4), carry_c1
+                )
             isa.agent_st_u32(num_active_exps_g2_va, carry_a)
             isa.agent_st_u32(total_m_tiles_va, carry_g1)
-            isa.agent_st_u32(total_g2_tiles_va, carry_g2)
+            isa.agent_st_u32(
+                total_g2_tiles_va,
+                carry_c1 if fx.const_expr(c1_chunk_tiles > 0) else carry_g2,
+            )
         isa.s_barrier()
 
         # 4. Write exp_tile_offs_g2[0..e_loc] and active_exps_g2[0..carry_a-1]
@@ -2239,26 +2309,52 @@ def _compile_build_tile_meta_kernel(
             g2_1 = ce._lds_load_i32(
                 lds_base + fx.Int32(off_offs_g2) + (e + fx.Int32(1)) * fx.Int32(4)
             )
-            n_g2 = g2_1 - g2_0
-            g2_loc = fx.Int32(0)
-            while g2_loc < n_g2:
-                v4_g2 = fx.Vector.from_elements(
-                    [
-                        e,
-                        m_row_start + g2_loc * fx.Int32(gemm2_bm),
-                        row_end,
-                        fx.Int32(0),
-                    ],
-                    fx.Int32,
+            if fx.const_expr(c1_chunk_tiles > 0):
+                c1_0 = ce._lds_load_i32(
+                    lds_base + fx.Int32(off_offs_c1) + e * fx.Int32(4)
                 )
-                isa.buf_store_v4i32(
-                    v4_g2,
-                    g2_mg_rsrc,
-                    (g2_0 + g2_loc) * fx.Int32(16),
-                    0,
-                    aux=isa.AUX_SC1,
+                c1_1 = ce._lds_load_i32(
+                    lds_base + fx.Int32(off_offs_c1) + (e + fx.Int32(1)) * fx.Int32(4)
                 )
-                g2_loc = g2_loc + fx.Int32(1)
+                n_c1 = c1_1 - c1_0
+                c1_loc = fx.Int32(0)
+                while c1_loc < n_c1:
+                    ts = g2_0 + c1_loc * fx.Int32(c1_chunk_tiles)
+                    te_cand = ts + fx.Int32(c1_chunk_tiles)
+                    te = (te_cand < g2_1).select(te_cand, g2_1)
+                    v4_g2 = fx.Vector.from_elements(
+                        [e, ts, te, fx.Int32(0)],
+                        fx.Int32,
+                    )
+                    isa.buf_store_v4i32(
+                        v4_g2,
+                        g2_mg_rsrc,
+                        (c1_0 + c1_loc) * fx.Int32(16),
+                        0,
+                        aux=isa.AUX_SC1,
+                    )
+                    c1_loc = c1_loc + fx.Int32(1)
+            else:
+                n_g2 = g2_1 - g2_0
+                g2_loc = fx.Int32(0)
+                while g2_loc < n_g2:
+                    v4_g2 = fx.Vector.from_elements(
+                        [
+                            e,
+                            m_row_start + g2_loc * fx.Int32(gemm2_bm),
+                            row_end,
+                            fx.Int32(0),
+                        ],
+                        fx.Int32,
+                    )
+                    isa.buf_store_v4i32(
+                        v4_g2,
+                        g2_mg_rsrc,
+                        (g2_0 + g2_loc) * fx.Int32(16),
+                        0,
+                        aux=isa.AUX_SC1,
+                    )
+                    g2_loc = g2_loc + fx.Int32(1)
             a_i = a_i + fx.Int32(cl.BLOCK_THREADS)
         isa.wait_vmcnt(0)
 
@@ -5328,6 +5424,12 @@ def get_compiled_pipeline(key: PipelineKey) -> dict:
     if kg2_ov:
         k_g2 = int(kg2_ov)
 
+    c1_chunk_tiles = (
+        4
+        if (not use_small_t_grandpipe)
+        and (g2.resolve_gemm2_mode(gemm2_cfg) == "short_k_w2_stat")
+        else 0
+    )
     bundle = {
         "bd_win": bd_win,
         "n_win": n_win,
@@ -5339,7 +5441,7 @@ def get_compiled_pipeline(key: PipelineKey) -> dict:
         "gemm2_cfg": gemm2_cfg,
         "comb_cfg": comb_cfg,
         "build_tile_meta": _compile_build_tile_meta_kernel(
-            e_loc, block_m_sort, bm_gemm1, gemm2_bm
+            e_loc, block_m_sort, bm_gemm1, gemm2_bm, c1_chunk_tiles=c1_chunk_tiles
         ),
         "pipelined_owner_reduce": pipelined_owner_reduce,
         "band_pipelined_ag": band_pipelined_ag,

@@ -494,6 +494,9 @@ def _emit_mode_c1(
     hrdy_epoch_va: fx.Int64 | int | None = None,
     epoch_i32: fx.Int32 | int | None = None,
     err_va: fx.Int64 | int | None = None,
+    use_g2_mgroup_tab: bool = False,
+    g2_mgroup_tab_va: fx.Int64 | int = 0,
+    total_g2_tiles_va: fx.Int64 | int = 0,
 ) -> None:
     tid = fx.Int32(gpu.thread_id("x"))
     lds_base_i32 = isa._uni_i32(lds_base_i32)
@@ -611,9 +614,14 @@ def _emit_mode_c1(
         use_static_first_c1 = use_static_first_c1 & (~is_w0_c1)
         per_xcd_c1 = use_static_first_c1.select(per_xcd_c1, fx.Int32(0))
 
-    # Dynamic intra-XCD M-chunk splitting when E_loc <= 128 and active experts < total WGs
-    m_splits_c1 = fx.Int32(1)
-    if const_expr(allow_m_split):
+    # Work-item count: chunked (e, t_start, t_end) table when use_g2_mgroup_tab=True,
+    # otherwise fall back to active experts (with optional M-splitting for small E_loc).
+    if const_expr(use_g2_mgroup_tab):
+        tot_g2_ptr = fx.inttoptr(
+            fx.PointerType.get(T.i32, fx.AddressSpace.Global, 4), total_g2_tiles_va
+        )
+        total_work_c1 = isa._uni_i32(fx.Int32(tot_g2_ptr[fx.Int32(0)]))
+    elif const_expr(allow_m_split):
         if num_active_exps_i32 < eff_total_wgs_c1:
             raw_sp_c1 = fx.Int32(
                 fx.Uint32(eff_total_wgs_c1) // fx.Uint32(num_active_exps_i32)
@@ -1086,6 +1094,12 @@ def _emit_mode_c1(
     use_w2_prefetch = (not w_fp8) and (I_loc <= 384)
 
     def _decode_c1_work(wid: fx.Int32):
+        if const_expr(use_g2_mgroup_tab):
+            g2_mg_base = fx.Int64(g2_mgroup_tab_va) + fx.Int64(wid) * fx.Int64(16)
+            e_c = isa._uni_i32(isa.agent_ld_u32(g2_mg_base))
+            ts = isa._uni_i32(isa.agent_ld_u32(g2_mg_base + fx.Int64(4)))
+            te = isa._uni_i32(isa.agent_ld_u32(g2_mg_base + fx.Int64(8)))
+            return e_c, ts, te
         if const_expr(allow_m_split):
             a_c = isa._uni_i32(fx.Int32(fx.Uint32(wid) // fx.Uint32(m_splits_c1)))
             sp_c = isa._uni_i32(fx.Int32(fx.Uint32(wid) % fx.Uint32(m_splits_c1)))
@@ -1139,7 +1153,13 @@ def _emit_mode_c1(
     # Main active-expert loop (with 512-col super-window sub_c loop inside each expert)
     if const_expr(use_w2_prefetch):
         if w_id >= fx.Int32(0):
-            if const_expr(allow_m_split):
+            if const_expr(use_g2_mgroup_tab):
+                e_init = isa._uni_i32(
+                    isa.agent_ld_u32(
+                        fx.Int64(g2_mgroup_tab_va) + fx.Int64(w_id) * fx.Int64(16)
+                    )
+                )
+            elif const_expr(allow_m_split):
                 a_init = isa._uni_i32(
                     fx.Int32(fx.Uint32(w_id) // fx.Uint32(m_splits_c1))
                 )
@@ -1181,7 +1201,14 @@ def _emit_mode_c1(
                 )
                 e_nxt = fx.Int32(-1)
                 if w_nxt_id >= fx.Int32(0):
-                    if const_expr(allow_m_split):
+                    if const_expr(use_g2_mgroup_tab):
+                        e_nxt = isa._uni_i32(
+                            isa.agent_ld_u32(
+                                fx.Int64(g2_mgroup_tab_va)
+                                + fx.Int64(w_nxt_id) * fx.Int64(16)
+                            )
+                        )
+                    elif const_expr(allow_m_split):
                         a_nxt = isa._uni_i32(
                             fx.Int32(fx.Uint32(w_nxt_id) // fx.Uint32(m_splits_c1))
                         )
@@ -2969,6 +2996,9 @@ def emit_gemm2_win_8w_body(
                     hrdy_epoch_va=hrdy_epoch_va,
                     epoch_i32=epoch_i32,
                     err_va=err_va,
+                    use_g2_mgroup_tab=use_g2_mgroup_tab,
+                    g2_mgroup_tab_va=g2_mgroup_tab_va,
+                    total_g2_tiles_va=total_g2_tiles_va,
                 )
             else:
                 _emit_mode_c2_or_c3(
