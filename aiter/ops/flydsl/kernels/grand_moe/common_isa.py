@@ -675,6 +675,17 @@ def sys_ld_u64(addr_i64: fx.Int64) -> fx.Int64:
     )
 
 
+def sys_st_u8(addr_i64: fx.Int64, val: fx.Int32) -> None:
+    """System-scope (sc0 sc1) 8-bit global store without buffer_wbl2."""
+    _llvm.inline_asm(
+        None,
+        [fx.Int64(addr_i64).ir_value(), fx.Int32(val).ir_value()],
+        "global_store_byte $0, $1, off sc0 sc1",
+        "v,v",
+        has_side_effects=True,
+    )
+
+
 def sys_st_u32(addr_i64: fx.Int64, val: fx.Int32) -> None:
     """System-scope (sc0 sc1) 32-bit global store without buffer_wbl2."""
     _llvm.inline_asm(
