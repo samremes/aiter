@@ -102,7 +102,7 @@ CTRL_GEMM1_XCD_CUR_BASE = 1408
 CTRL_GEMM2_XCD_CUR_BASE = 1664
 CTRL_BAND_ENC_DONE_BASE = 5760
 CTRL_SLOT_CREDITS_BASE = 9856
-CTRL_TRACK1_BASE = 9_920   # 9920..11099 reserved for Track 1 (Phase 2 / GEMM2)
+CTRL_TRACK1_BASE = 9_920  # 9920..11099 reserved for Track 1 (Phase 2 / GEMM2)
 CTRL_TRACK2_BASE = 11_100  # 11100..12287 reserved for Track 2 (EP preamble)
 CTRL_HRDY_BASE = 12_288
 CTRL_FULL_CLEAR_WORDS = CTRL_HRDY_BASE + CTRL_MAX_WINS * 16 * 32
@@ -181,13 +181,16 @@ CA_CLAMP_LIMIT = 60
 CA_EPS = 61
 CA_DISP_SEND_INV = 62
 CA_PHASE_TRACE = 63
-CA_TRACK1_BASE = 64   # 64..95 reserved for Track 1
-CA_TRACK2_BASE = 96   # 96..127 reserved for Track 2
+CA_TRACK1_BASE = 64  # 64..95 reserved for Track 1
+CA_TRACK2_BASE = 96  # 96..127 reserved for Track 2
+CA_DISP_PAY_ME = CA_TRACK2_BASE + 0
+CA_PEER_DISP_PAY_TAB = CA_TRACK2_BASE + 1
+
 
 # ---------------------------------------------------------------------------
 # Frozen disp_inbox SoA Plane Offsets (for CUDAGraph-safe device-epoch parity)
 #
-# Per-parity-slot layout at B = ipc_me + disp_slot0_off + (epoch & 1)*disp_slot_bytes:
+# Per-parity-slot layout at B = disp_pay_me + disp_slot0_off + (epoch & 1)*disp_slot_bytes:
 #   XQ           : [0, R*xq_b)                   row stride xq_b
 #   XS           : [R*xq_b, +R*xs_b)             row stride xs_b
 #   IDs          : [R*(xq_b+xs_b), +R*4*k)       row stride 4*k
@@ -210,6 +213,7 @@ def disp_inbox_plane_offsets(
     off_w = off_ids + world_l_rows * ids_b
     off_ord = off_w + world_l_rows * ids_b
     return off_xq, off_xs, off_ids, off_w, off_ord
+
 
 # ---------------------------------------------------------------------------
 # Uncached IPC Arena Header [0 .. 65536)

@@ -120,10 +120,10 @@ def _compile_sort_kernels(
         if ep_mode
         else ""
     )
-    kcount_name = f"moe_sort_fast_count_e{num_experts}_bm{block_m}_m{int(has_mask)}{ep_tag}"
-    kscatter_name = (
-        f"moe_sort_fast_scatter_e{num_experts}_bm{block_m}_k{topk}_m{int(has_mask)}{ep_tag}"
+    kcount_name = (
+        f"moe_sort_fast_count_e{num_experts}_bm{block_m}_m{int(has_mask)}{ep_tag}"
     )
+    kscatter_name = f"moe_sort_fast_scatter_e{num_experts}_bm{block_m}_k{topk}_m{int(has_mask)}{ep_tag}"
 
     @flyc.kernel(name=kcount_name, known_block_size=[BLOCK_THREADS, 1, 1])
     def _kcount(
@@ -132,6 +132,7 @@ def _compile_sort_kernels(
         ws_va: fx.Int64,
         num_valid_ids_va: fx.Int64,
         ipc_me_va: fx.Int64,
+        disp_pay_me_va: fx.Int64,
         epoch_va: fx.Int64,
         disp_peer_counts_va: fx.Int64,
         disp_recv_order_va: fx.Int64,
@@ -221,7 +222,7 @@ def _compile_sort_kernels(
 
             w_l_rows = fx.Int64(world) * fx.Int64(l_rows_i32)
             disp_slot_va = (
-                ipc_me_va
+                disp_pay_me_va
                 + fx.Int64(disp_slot0_off)
                 + fx.Int64(slot_i32) * fx.Int64(disp_slot_bytes)
             )
@@ -249,9 +250,7 @@ def _compile_sort_kernels(
                         )
                         if fx.Uint32(e) < fx.Uint32(num_experts):
                             is_loc = (
-                                (lds_local_mask[e] != fx.Int32(0))
-                                if has_mask
-                                else True
+                                (lds_local_mask[e] != fx.Int32(0)) if has_mask else True
                             )
                             if is_loc:
                                 fx.atomic_add(
@@ -260,9 +259,7 @@ def _compile_sort_kernels(
                                     syncscope="workgroup",
                                 )
                                 hit_mask = hit_mask | (fx.Int32(1) << fx.Int32(s))
-                isa.agent_st_u32(
-                    ep_hit_mask_va + fx.Int64(row) * fx.Int64(4), hit_mask
-                )
+                isa.agent_st_u32(ep_hit_mask_va + fx.Int64(row) * fx.Int64(4), hit_mask)
                 row = row + stride_r
         else:
             gpu.barrier()
@@ -437,26 +434,22 @@ def _compile_sort_kernels(
                     s3 = s2 + c3
                     if t4 < t_tokens:
                         isa.agent_st_u32(
-                            tok_part_off_va
-                            + fx.Int64(t4 + fx.Int32(1)) * fx.Int64(4),
+                            tok_part_off_va + fx.Int64(t4 + fx.Int32(1)) * fx.Int64(4),
                             s0,
                         )
                     if (t4 + fx.Int32(1)) < t_tokens:
                         isa.agent_st_u32(
-                            tok_part_off_va
-                            + fx.Int64(t4 + fx.Int32(2)) * fx.Int64(4),
+                            tok_part_off_va + fx.Int64(t4 + fx.Int32(2)) * fx.Int64(4),
                             s1,
                         )
                     if (t4 + fx.Int32(2)) < t_tokens:
                         isa.agent_st_u32(
-                            tok_part_off_va
-                            + fx.Int64(t4 + fx.Int32(3)) * fx.Int64(4),
+                            tok_part_off_va + fx.Int64(t4 + fx.Int32(3)) * fx.Int64(4),
                             s2,
                         )
                     if (t4 + fx.Int32(3)) < t_tokens:
                         isa.agent_st_u32(
-                            tok_part_off_va
-                            + fx.Int64(t4 + fx.Int32(4)) * fx.Int64(4),
+                            tok_part_off_va + fx.Int64(t4 + fx.Int32(4)) * fx.Int64(4),
                             s3,
                         )
                     running = running + tot_blk
@@ -471,7 +464,7 @@ def _compile_sort_kernels(
         sorted_weights_va: fx.Int64,
         sorted_eids_va: fx.Int64,
         ws_va: fx.Int64,
-        ipc_me_va: fx.Int64,
+        disp_pay_me_va: fx.Int64,
         epoch_va: fx.Int64,
         disp_peer_counts_va: fx.Int64,
         ep_hit_mask_va: fx.Int64,
@@ -512,7 +505,7 @@ def _compile_sort_kernels(
             slot_i32 = epoch_i32 & fx.Int32(1)
             w_l_rows = fx.Int64(world) * fx.Int64(l_rows_i32)
             disp_slot_va = (
-                ipc_me_va
+                disp_pay_me_va
                 + fx.Int64(disp_slot0_off)
                 + fx.Int64(slot_i32) * fx.Int64(disp_slot_bytes)
             )
@@ -652,6 +645,7 @@ def _compile_sort_kernels(
         ws_va: fx.Int64,
         num_valid_ids_va: fx.Int64,
         ipc_me_va: fx.Int64,
+        disp_pay_me_va: fx.Int64,
         epoch_va: fx.Int64,
         disp_peer_counts_va: fx.Int64,
         disp_recv_order_va: fx.Int64,
@@ -673,6 +667,7 @@ def _compile_sort_kernels(
             ws_va,
             num_valid_ids_va,
             ipc_me_va,
+            disp_pay_me_va,
             epoch_va,
             disp_peer_counts_va,
             disp_recv_order_va,
@@ -696,7 +691,7 @@ def _compile_sort_kernels(
         sorted_weights_va: fx.Int64,
         sorted_eids_va: fx.Int64,
         ws_va: fx.Int64,
-        ipc_me_va: fx.Int64,
+        disp_pay_me_va: fx.Int64,
         epoch_va: fx.Int64,
         disp_peer_counts_va: fx.Int64,
         ep_hit_mask_va: fx.Int64,
@@ -717,7 +712,7 @@ def _compile_sort_kernels(
             sorted_weights_va,
             sorted_eids_va,
             ws_va,
-            ipc_me_va,
+            disp_pay_me_va,
             epoch_va,
             disp_peer_counts_va,
             ep_hit_mask_va,
@@ -785,6 +780,7 @@ def moe_sort_fast(
         0,
         0,
         0,
+        0,
         total_routes,
         t_tokens,
         0,
@@ -820,6 +816,7 @@ def moe_sort_fast(
 def moe_sort_fast_ep(
     *,
     ipc_me_va: int,
+    disp_pay_me_va: int,
     epoch_va: int,
     disp_peer_counts_va: int,
     disp_recv_order_va: int,
@@ -887,6 +884,7 @@ def moe_sort_fast_ep(
         workspace.data_ptr(),
         num_valid_ids.data_ptr(),
         ipc_me_va,
+        disp_pay_me_va,
         epoch_va,
         disp_peer_counts_va,
         disp_recv_order_va,
@@ -909,7 +907,7 @@ def moe_sort_fast_ep(
         sorted_weights.data_ptr(),
         sorted_expert_ids.data_ptr(),
         workspace.data_ptr(),
-        ipc_me_va,
+        disp_pay_me_va,
         epoch_va,
         disp_peer_counts_va,
         ep_hit_mask_va,

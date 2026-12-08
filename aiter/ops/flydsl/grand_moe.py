@@ -159,7 +159,7 @@ class GrandMoeContext:
         self.ep_rank = self.rank // tp_size
         self.tp_rank = self.rank % tp_size
 
-        # Sizing for uncached IPC arena
+        # Sizing for uncached IPC arena (flags + combine + allgather) and fine-grained disp_payload_heap
         disp_row_bytes = model_dim + (model_dim // 32) + topk * 8 + 4
         self.disp_slot_bytes = _align_4k(world * l_rows_max * disp_row_bytes)
         max_d_wire_pitch = (model_dim // 512) * 1024
@@ -168,16 +168,19 @@ class GrandMoeContext:
             _align_4k(2 * world * l_rows_max * model_dim * 2) if world > 1 else 0
         )
 
-        self.disp_slot0_off = cl.FLAG_REGION_BYTES
-        self.comb_slot0_off = self.disp_slot0_off + 2 * self.disp_slot_bytes
+        self.disp_slot0_off = 0
+        self.disp_pay_total_bytes = 2 * self.disp_slot_bytes
+        self.comb_slot0_off = cl.FLAG_REGION_BYTES
         self.ag_slot0_off = self.comb_slot0_off + 2 * self.comb_slot_bytes
         self.ipc_total_bytes = self.ag_slot0_off + 2 * self.ag_slot_bytes
 
         self._closed = False
         self._peer_ipc_handles: list[int] = []
+        self._peer_disp_pay_handles: list[int] = []
         self._relay_queues: list[tuple[int, int, int]] = []
         self._relay_shadows: list[int] = []
         self._peer_ipc_addrs: list[int] = []
+        self._peer_disp_pay_addrs: list[int] = []
         self.sdma_queues: sdma.GrandSdmaQueues | None = None
         self.poll_ready_va = 0
         self.relay_handles_va = 0
@@ -185,6 +188,7 @@ class GrandMoeContext:
         self.relay_bounce_tab: torch.Tensor | None = None
         self.relay_poll_tab: torch.Tensor | None = None
         self.ipc_me_va = 0
+        self.disp_pay_me_va = 0
         self._ipc_local_tensor: torch.Tensor | None = None
 
         if world > 1:
@@ -223,6 +227,28 @@ class GrandMoeContext:
                 peer_addrs, dtype=torch.int64, device=self.device
             )
             self._peer_ipc_addrs = peer_addrs
+
+            self.disp_pay_me_va = IpcHeap.alloc(
+                self.disp_pay_total_bytes,
+                flags=IpcHeap._HIP_DEVICE_MALLOC_FINEGRAINED,
+                fill=0,
+            )
+            my_pay_handle = IpcHeap.get_mem_handle_bytes(self.disp_pay_me_va)
+            all_pay_handles: list[bytes] = [b""] * world
+            dist.all_gather_object(all_pay_handles, my_pay_handle, group=self.group)
+
+            peer_pay_addrs: list[int] = []
+            for r in range(world):
+                if r == self.rank:
+                    peer_pay_addrs.append(self.disp_pay_me_va)
+                else:
+                    p_pay_va = IpcHeap.open_mem_handle(all_pay_handles[r])
+                    self._peer_disp_pay_handles.append(p_pay_va)
+                    peer_pay_addrs.append(p_pay_va)
+            self.peer_disp_pay_tab = torch.tensor(
+                peer_pay_addrs, dtype=torch.int64, device=self.device
+            )
+            self._peer_disp_pay_addrs = peer_pay_addrs
 
             relay_bounce_bytes = 0
             if tp2_relays > 0:
@@ -269,6 +295,10 @@ class GrandMoeContext:
             self.ipc_me_va = int(self._ipc_local_tensor.data_ptr())
             self.peer_ipc_tab = torch.tensor(
                 [self.ipc_me_va], dtype=torch.int64, device=self.device
+            )
+            self.disp_pay_me_va = 0
+            self.peer_disp_pay_tab = torch.zeros(
+                1, dtype=torch.int64, device=self.device
             )
             self.sdma_handles_va = 0
             self._err_buf = torch.zeros(1, dtype=torch.int32, device=self.device)
@@ -509,6 +539,10 @@ class GrandMoeContext:
         )
         self.call_args_tab[cl.CA_DISP_SEND_INV] = int(self.disp_send_inv.data_ptr())
         self.call_args_tab[cl.CA_PHASE_TRACE] = int(self.phase_trace.data_ptr())
+        self.call_args_tab[cl.CA_DISP_PAY_ME] = int(self.disp_pay_me_va)
+        self.call_args_tab[cl.CA_PEER_DISP_PAY_TAB] = int(
+            self.peer_disp_pay_tab.data_ptr()
+        )
         self.ctx_ptrs_tab = self.call_args_tab[:23]
 
     def _init_tp2_relay_queues(
@@ -583,7 +617,9 @@ class GrandMoeContext:
         IpcHeap._hip_check(hip.hipDeviceSynchronize(), what="hipDeviceSynchronize")
 
     def disp_inbox_view(self, slot_idx: int, nbytes: int) -> torch.Tensor:
-        ptr = self.ipc_me_va + self.disp_slot0_off + slot_idx * self.disp_slot_bytes
+        ptr = (
+            self.disp_pay_me_va + self.disp_slot0_off + slot_idx * self.disp_slot_bytes
+        )
         return torch.as_tensor(_DeviceBytesView(ptr, nbytes), device=self.device)
 
     def reset_epoch(self, val: int = 1) -> None:
@@ -658,6 +694,15 @@ class GrandMoeContext:
         if self.sdma_queues is not None:
             self.sdma_queues.close()
             self.sdma_queues = None
+
+        for p_va in reversed(self._peer_disp_pay_handles):
+            with contextlib.suppress(Exception):
+                hip.hipIpcCloseMemHandle(ctypes.c_void_p(p_va))
+        self._peer_disp_pay_handles.clear()
+
+        if self.world > 1 and self.disp_pay_me_va:
+            hip.hipFree(ctypes.c_void_p(self.disp_pay_me_va))
+            self.disp_pay_me_va = 0
 
         for p_va in reversed(self._peer_ipc_handles):
             with contextlib.suppress(Exception):
