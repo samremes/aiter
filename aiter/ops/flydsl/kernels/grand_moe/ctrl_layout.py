@@ -182,10 +182,15 @@ CA_EPS = 61
 CA_DISP_SEND_INV = 62
 CA_PHASE_TRACE = 63
 CA_TRACK1_BASE = 64  # 64..95 reserved for Track 1
+CA_DIRECT_COMB_ME = CA_TRACK1_BASE + 0
+CA_PEER_DIRECT_COMB_TAB = CA_TRACK1_BASE + 1
+CA_TOPK_IDS = CA_TRACK1_BASE + 2
+CA_DIRECT_COMB_SLOT_BYTES = CA_TRACK1_BASE + 3
+CA_DIRECT_COMB_S8_OFF = CA_TRACK1_BASE + 4
+CA_DIRECT_COMB_ORIG_ROW_OFF = CA_TRACK1_BASE + 5
 CA_TRACK2_BASE = 96  # 96..127 reserved for Track 2
 CA_DISP_PAY_ME = CA_TRACK2_BASE + 0
 CA_PEER_DISP_PAY_TAB = CA_TRACK2_BASE + 1
-
 
 # ---------------------------------------------------------------------------
 # Frozen disp_inbox SoA Plane Offsets (for CUDAGraph-safe device-epoch parity)

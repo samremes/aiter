@@ -37,6 +37,8 @@ class Gemm2Config:
     block_m_sort: int = 64
     wait_g1_done_before_w1: bool = False
     n_prod_g1: int = 256
+    direct_p2p_combine: bool = False
+    world: int = 1
 
 
 def resolve_gemm2_mode(cfg: Gemm2Config) -> str:
@@ -76,6 +78,13 @@ def _validate_cfg(cfg: Gemm2Config) -> str:
     mode = resolve_gemm2_mode(cfg)
     if mode not in ("short_k_w2_stat", "long_k_pingpong", "fused_lds_h"):
         raise ValueError(f"Unsupported mode={cfg.mode}")
+    if cfg.direct_p2p_combine:
+        if cfg.p_dtype != "fp8":
+            raise ValueError("direct_p2p_combine requires p_dtype='fp8'")
+        if mode != "long_k_pingpong":
+            raise ValueError(
+                f"direct_p2p_combine requires mode='long_k_pingpong', got {mode}"
+            )
     if mode == "short_k_w2_stat":
         if cfg.bd_win <= 0 or cfg.bd_win % 512 != 0:
             raise ValueError(
@@ -1621,6 +1630,12 @@ def _emit_mode_c2_or_c3(
     hrdy_epoch_va: fx.Int64 | int | None = None,
     epoch_i32: fx.Int32 | int | None = None,
     err_va: fx.Int64 | int | None = None,
+    direct_comb_me_va: fx.Int64 | int = 0,
+    peer_direct_comb_tab_va: fx.Int64 | int = 0,
+    direct_comb_slot_bytes: fx.Int64 | int = 0,
+    direct_comb_s8_off: fx.Int64 | int = 0,
+    direct_comb_orig_row_off: fx.Int64 | int = 0,
+    l_rows_i32: fx.Int32 | int = 0,
 ) -> None:
     tid = fx.Int32(gpu.thread_id("x"))
     lds_base_i32 = isa._uni_i32(lds_base_i32)
@@ -1693,6 +1708,29 @@ def _emit_mode_c2_or_c3(
     hq_rsrc = isa.buf_rsrc(hq_va, 0x7FFFF000)
     hss_rsrc = isa.buf_rsrc(hss_va, 0x7FFFF000)
     use_route_tbl = cfg.compact_partials
+
+    if const_expr(cfg.direct_p2p_combine):
+        dc_slot = fx.Int32(epoch_i32) & fx.Int32(1)
+        dc_slot_off = fx.Int64(dc_slot) * fx.Int64(direct_comb_slot_bytes)
+        dc_orig_base_va = (
+            fx.Int64(direct_comb_me_va)
+            + dc_slot_off
+            + fx.Int64(direct_comb_orig_row_off)
+        )
+        dc_orig_rsrc = isa.buf_rsrc(dc_orig_base_va, 0x7FFFF000)
+        dc_peer_rsrcs = []
+        for p_dc in range_constexpr(cfg.world):
+            p_dc_va = (
+                isa._uni_i64(
+                    isa.agent_ld_u64(
+                        fx.Int64(peer_direct_comb_tab_va) + fx.Int64(p_dc * 8)
+                    )
+                )
+                + dc_slot_off
+            )
+            dc_peer_rsrcs.append(
+                isa.buf_rsrc(p_dc_va, fx.Int32(direct_comb_slot_bytes))
+            )
 
     rows_per_wave = max(4, BM_half // 4)
     m_quads_per_wave = min(4, max(1, rows_per_wave // 4))
@@ -1866,6 +1904,26 @@ def _emit_mode_c2_or_c3(
         valid = fx.Uint32(tok) < fx.Uint32(t_valid_i32)
         return valid.select(tok * fx.Int32(cfg.topk) + slot, fx.Int32(-1))
 
+    def _resolve_direct_p2p_dst(s_pos: fx.Int32) -> tuple[fx.Int32, fx.Int32]:
+        sid_ptr = fx.inttoptr(
+            fx.PointerType.get(T.i32, fx.AddressSpace.Global, 4), sorted_ids_va
+        )
+        sid = fx.Int32(sid_ptr[s_pos])
+        u = sid & fx.Int32(0xFFFFFF)
+        topk_slot = sid.shrui(fx.Int32(24))
+        valid_u = (fx.Uint32(u) < fx.Uint32(t_valid_i32)) & (
+            fx.Uint32(topk_slot) < fx.Uint32(cfg.topk)
+        )
+        orig_voff = valid_u.select(u * fx.Int32(4), fx.Int32(cl.DROP_OFF))
+        orig_row = isa.buf_load_i32(dc_orig_rsrc, orig_voff, 0, aux=isa.AUX_SYS)
+        owner_rank = valid_u.select(
+            fx.Int32(fx.Uint32(u) // fx.Uint32(fx.Int32(l_rows_i32))), fx.Int32(-1)
+        )
+        dst_slot_row = valid_u.select(
+            orig_row * fx.Int32(cfg.topk) + fx.Int32(topk_slot), fx.Int32(-1)
+        )
+        return owner_rank, dst_slot_row
+
     def _process_tile_c2(
         e_idx: fx.Int32,
         row0: fx.Int32,
@@ -1929,6 +1987,7 @@ def _emit_mode_c2_or_c3(
         # Hoist tile-invariant route_dst_row lookups once per M-tile (separate lane->row maps for P vs FP8 S8)
         n_row_quads = max(1, rows_per_wave // 16)
         p_dst_r_tile = []
+        p_owner_r_tile = []
         for rq in range_constexpr(n_row_quads):
             row_in_half_t = (
                 w_rel * fx.Int32(rows_per_wave)
@@ -1937,12 +1996,21 @@ def _emit_mode_c2_or_c3(
                 + kgrp
             )
             r_abs_c_t = row0 + half_row_base + row_in_half_t
-            dst_r_t = fx.Int32(-1)
-            if r_abs_c_t < row_end:
-                dst_r_t = _resolve_dst_row_c2(r_abs_c_t)
-            p_dst_r_tile.append(dst_r_t)
+            if const_expr(cfg.direct_p2p_combine):
+                own_r_t = fx.Int32(-1)
+                dst_r_t = fx.Int32(-1)
+                if r_abs_c_t < row_end:
+                    own_r_t, dst_r_t = _resolve_direct_p2p_dst(r_abs_c_t)
+                p_owner_r_tile.append(own_r_t)
+                p_dst_r_tile.append(dst_r_t)
+            else:
+                dst_r_t = fx.Int32(-1)
+                if r_abs_c_t < row_end:
+                    dst_r_t = _resolve_dst_row_c2(r_abs_c_t)
+                p_dst_r_tile.append(dst_r_t)
 
         s8_rows_per_wave = max(1, BM_total // 8)
+        s8_owner_r_tile = fx.Int32(-1)
         s8_dst_r_tile = fx.Int32(-1)
         s8_valid_tile = fx.Int32(0) != fx.Int32(0)
         if const_expr(cfg.p_dtype == "fp8"):
@@ -1952,10 +2020,20 @@ def _emit_mode_c2_or_c3(
                 r_s8_t = wave * fx.Int32(s8_rows_per_wave) + lane
                 r_s8_abs_t = row0 + r_s8_t
                 if r_s8_abs_t < row_end:
-                    s8_dst_r_tile = _resolve_dst_row_c2(r_s8_abs_t)
-            s8_valid_tile = (s8_dst_r_tile >= fx.Int32(0)) & (
-                s8_dst_r_tile < m_partial_rows_i32
-            )
+                    if const_expr(cfg.direct_p2p_combine):
+                        s8_owner_r_tile, s8_dst_r_tile = _resolve_direct_p2p_dst(
+                            r_s8_abs_t
+                        )
+                    else:
+                        s8_dst_r_tile = _resolve_dst_row_c2(r_s8_abs_t)
+            if const_expr(cfg.direct_p2p_combine):
+                s8_valid_tile = (s8_owner_r_tile >= fx.Int32(0)) & (
+                    s8_dst_r_tile >= fx.Int32(0)
+                )
+            else:
+                s8_valid_tile = (s8_dst_r_tile >= fx.Int32(0)) & (
+                    s8_dst_r_tile < m_partial_rows_i32
+                )
 
         # Hoist tile-invariant rw_vals + initial n_sub_rt=0 slot 0 DMA/scales before N-subtile loop
         rw_tile_vals = []
@@ -2772,21 +2850,48 @@ def _emit_mode_c2_or_c3(
                             )
                         )
                 tot_c2 = m_quads_per_wave * n_vecs_per_row
-                for m in range_constexpr(m_quads_per_wave):
-                    r_m = isa.dpp_row_share_b32(dst_r, m)
-                    b_m = isa.dpp_row_share_b32(base_b, m) + lane16 * fx.Int32(
-                        16 * n_vecs_per_row
-                    )
-                    valid_r = (r_m >= fx.Int32(0)) & (r_m < m_partial_rows_i32)
-                    for s_idx in range_constexpr(n_vecs_per_row):
-                        idx_c2 = m * n_vecs_per_row + s_idx
+                if const_expr(cfg.direct_p2p_combine):
+                    own_r = p_owner_r_tile[rq]
+                    for m in range_constexpr(m_quads_per_wave):
+                        o_m = isa.dpp_row_share_b32(own_r, m)
+                        r_m = isa.dpp_row_share_b32(dst_r, m)
+                        b_m = isa.dpp_row_share_b32(base_b, m) + lane16 * fx.Int32(16)
+                        valid_r = (o_m >= fx.Int32(0)) & (r_m >= fx.Int32(0))
                         isa.rocdl.sched_barrier(0)
-                        isa.wait_lgkmcnt(tot_c2 - 1 - idx_c2)
+                        isa.wait_lgkmcnt(tot_c2 - 1 - m)
                         isa.rocdl.sched_barrier(0)
-                        voff = valid_r.select(
-                            b_m + fx.Int32(s_idx * 16), fx.Int32(cl.DROP_OFF)
+                        for p_dc in range_constexpr(cfg.world):
+                            is_p = valid_r & (o_m == fx.Int32(p_dc))
+                            mask_p = isa._uni_i64(
+                                fx.Int64(isa.rocdl.ballot(T.i64, is_p.ir_value()))
+                            )
+                            if mask_p != fx.Int64(0):
+                                voff = is_p.select(b_m, fx.Int32(cl.DROP_OFF))
+                                isa.buf_store_v4i32(
+                                    v4_c2[m],
+                                    dc_peer_rsrcs[p_dc],
+                                    voff,
+                                    0,
+                                    aux=isa.AUX_SYS_NT,
+                                )
+                else:
+                    for m in range_constexpr(m_quads_per_wave):
+                        r_m = isa.dpp_row_share_b32(dst_r, m)
+                        b_m = isa.dpp_row_share_b32(base_b, m) + lane16 * fx.Int32(
+                            16 * n_vecs_per_row
                         )
-                        isa.buf_store_v4i32(v4_c2[idx_c2], p_rsrc, voff, 0, aux=p_aux)
+                        valid_r = (r_m >= fx.Int32(0)) & (r_m < m_partial_rows_i32)
+                        for s_idx in range_constexpr(n_vecs_per_row):
+                            idx_c2 = m * n_vecs_per_row + s_idx
+                            isa.rocdl.sched_barrier(0)
+                            isa.wait_lgkmcnt(tot_c2 - 1 - idx_c2)
+                            isa.rocdl.sched_barrier(0)
+                            voff = valid_r.select(
+                                b_m + fx.Int32(s_idx * 16), fx.Int32(cl.DROP_OFF)
+                            )
+                            isa.buf_store_v4i32(
+                                v4_c2[idx_c2], p_rsrc, voff, 0, aux=p_aux
+                            )
 
             # Flush S8 in 16B chunks (every 2 N-subtiles = 16 B, or final subtile; 8B when single-subtile split)
             # off_s8_half was already synchronized by the CShuffle barrier above.
@@ -2800,41 +2905,116 @@ def _emit_mode_c2_or_c3(
                     r_s8 = wave * fx.Int32(s8_rows_per_wave) + lane
                     s8_dst_r = s8_dst_r_tile
                     s8_valid = s8_valid_tile
-                    if ((n_sub_e - n_sub_s) == fx.Int32(1)) | (
-                        ((n_sub_rt & fx.Int32(1)) == fx.Int32(0))
-                        & (n_sub_rt == (n_sub_e - fx.Int32(1)))
-                    ):
-                        s8_lds_b = (
-                            off_s8_half
-                            + r_s8 * fx.Int32(32)
-                            + (n_sub_rt & fx.Int32(1)) * fx.Int32(8)
-                        )
-                        s8_w0 = _lds_load_i32(s8_lds_b)
-                        s8_w1 = _lds_load_i32(s8_lds_b + fx.Int32(4))
-                        isa.wait_lgkmcnt(0)
-                        s8_off0 = s8_valid.select(
-                            s8_dst_r * s8_stride_rt + n_sub_rt * fx.Int32(8),
-                            fx.Int32(cl.DROP_OFF),
-                        )
-                        s8_off1 = s8_valid.select(
-                            s8_dst_r * s8_stride_rt
-                            + n_sub_rt * fx.Int32(8)
-                            + fx.Int32(4),
-                            fx.Int32(cl.DROP_OFF),
-                        )
-                        isa.buf_store_i32(s8_w0, s8_rsrc, s8_off0, 0, aux=p_aux)
-                        isa.buf_store_i32(s8_w1, s8_rsrc, s8_off1, 0, aux=p_aux)
+                    if const_expr(cfg.direct_p2p_combine):
+                        if ((n_sub_e - n_sub_s) == fx.Int32(1)) | (
+                            ((n_sub_rt & fx.Int32(1)) == fx.Int32(0))
+                            & (n_sub_rt == (n_sub_e - fx.Int32(1)))
+                        ):
+                            s8_lds_b_dc = (
+                                off_s8_half
+                                + r_s8 * fx.Int32(32)
+                                + (n_sub_rt & fx.Int32(1)) * fx.Int32(8)
+                            )
+                            s8_w0_dc = _lds_load_i32(s8_lds_b_dc)
+                            s8_w1_dc = _lds_load_i32(s8_lds_b_dc + fx.Int32(4))
+                            isa.wait_lgkmcnt(0)
+                            s8_base8 = (
+                                fx.Int32(direct_comb_s8_off)
+                                + s8_dst_r * s8_stride_rt
+                                + n_sub_rt * fx.Int32(8)
+                            )
+                            for p_dc in range_constexpr(cfg.world):
+                                is_p = s8_valid & (s8_owner_r_tile == fx.Int32(p_dc))
+                                mask_p = isa._uni_i64(
+                                    fx.Int64(isa.rocdl.ballot(T.i64, is_p.ir_value()))
+                                )
+                                if mask_p != fx.Int64(0):
+                                    s8_off0 = is_p.select(
+                                        s8_base8, fx.Int32(cl.DROP_OFF)
+                                    )
+                                    s8_off1 = is_p.select(
+                                        s8_base8 + fx.Int32(4), fx.Int32(cl.DROP_OFF)
+                                    )
+                                    isa.buf_store_i32(
+                                        s8_w0_dc,
+                                        dc_peer_rsrcs[p_dc],
+                                        s8_off0,
+                                        0,
+                                        aux=isa.AUX_SYS_NT,
+                                    )
+                                    isa.buf_store_i32(
+                                        s8_w1_dc,
+                                        dc_peer_rsrcs[p_dc],
+                                        s8_off1,
+                                        0,
+                                        aux=isa.AUX_SYS_NT,
+                                    )
+                        else:
+                            s8_v4_dc = _lds_load_v4i32_asm(
+                                off_s8_half + r_s8 * fx.Int32(32)
+                            )
+                            isa.rocdl.sched_barrier(0)
+                            isa.wait_lgkmcnt(0)
+                            isa.rocdl.sched_barrier(0)
+                            s8_base = (
+                                fx.Int32(direct_comb_s8_off)
+                                + s8_dst_r * s8_stride_rt
+                                + (n_sub_rt.shrui(fx.Int32(1))) * fx.Int32(16)
+                            )
+                            for p_dc in range_constexpr(cfg.world):
+                                is_p = s8_valid & (s8_owner_r_tile == fx.Int32(p_dc))
+                                mask_p = isa._uni_i64(
+                                    fx.Int64(isa.rocdl.ballot(T.i64, is_p.ir_value()))
+                                )
+                                if mask_p != fx.Int64(0):
+                                    s8_voff = is_p.select(
+                                        s8_base, fx.Int32(cl.DROP_OFF)
+                                    )
+                                    isa.buf_store_v4i32(
+                                        s8_v4_dc,
+                                        dc_peer_rsrcs[p_dc],
+                                        s8_voff,
+                                        0,
+                                        aux=isa.AUX_SYS_NT,
+                                    )
                     else:
-                        s8_v4 = _lds_load_v4i32_asm(off_s8_half + r_s8 * fx.Int32(32))
-                        isa.rocdl.sched_barrier(0)
-                        isa.wait_lgkmcnt(0)
-                        isa.rocdl.sched_barrier(0)
-                        s8_voff = s8_valid.select(
-                            s8_dst_r * s8_stride_rt
-                            + (n_sub_rt.shrui(fx.Int32(1))) * fx.Int32(16),
-                            fx.Int32(cl.DROP_OFF),
-                        )
-                        isa.buf_store_v4i32(s8_v4, s8_rsrc, s8_voff, 0, aux=p_aux)
+                        if ((n_sub_e - n_sub_s) == fx.Int32(1)) | (
+                            ((n_sub_rt & fx.Int32(1)) == fx.Int32(0))
+                            & (n_sub_rt == (n_sub_e - fx.Int32(1)))
+                        ):
+                            s8_lds_b = (
+                                off_s8_half
+                                + r_s8 * fx.Int32(32)
+                                + (n_sub_rt & fx.Int32(1)) * fx.Int32(8)
+                            )
+                            s8_w0 = _lds_load_i32(s8_lds_b)
+                            s8_w1 = _lds_load_i32(s8_lds_b + fx.Int32(4))
+                            isa.wait_lgkmcnt(0)
+                            s8_off0 = s8_valid.select(
+                                s8_dst_r * s8_stride_rt + n_sub_rt * fx.Int32(8),
+                                fx.Int32(cl.DROP_OFF),
+                            )
+                            s8_off1 = s8_valid.select(
+                                s8_dst_r * s8_stride_rt
+                                + n_sub_rt * fx.Int32(8)
+                                + fx.Int32(4),
+                                fx.Int32(cl.DROP_OFF),
+                            )
+                            isa.buf_store_i32(s8_w0, s8_rsrc, s8_off0, 0, aux=p_aux)
+                            isa.buf_store_i32(s8_w1, s8_rsrc, s8_off1, 0, aux=p_aux)
+                        else:
+                            s8_v4 = _lds_load_v4i32_asm(
+                                off_s8_half + r_s8 * fx.Int32(32)
+                            )
+                            isa.rocdl.sched_barrier(0)
+                            isa.wait_lgkmcnt(0)
+                            isa.rocdl.sched_barrier(0)
+                            s8_voff = s8_valid.select(
+                                s8_dst_r * s8_stride_rt
+                                + (n_sub_rt.shrui(fx.Int32(1))) * fx.Int32(16),
+                                fx.Int32(cl.DROP_OFF),
+                            )
+                            isa.buf_store_v4i32(s8_v4, s8_rsrc, s8_voff, 0, aux=p_aux)
 
             if const_expr(not cross_sub_prefetch_c2):  # noqa: SIM114
                 isa.s_barrier()
@@ -3087,6 +3267,12 @@ def emit_gemm2_win_8w_body(
     hrdy_epoch_va: fx.Int64 | int | None = None,
     epoch_i32: fx.Int32 | int | None = None,
     err_va: fx.Int64 | int | None = None,
+    direct_comb_me_va: fx.Int64 | int = 0,
+    peer_direct_comb_tab_va: fx.Int64 | int = 0,
+    direct_comb_slot_bytes: fx.Int64 | int = 0,
+    direct_comb_s8_off: fx.Int64 | int = 0,
+    direct_comb_orig_row_off: fx.Int64 | int = 0,
+    l_rows_i32: fx.Int32 | int = 0,
 ) -> None:
     """Emit 1x8-wave GEMM2 window body (Mode C1, C2, or C3)."""
     _ = sorted_eids_va
@@ -3169,6 +3355,12 @@ def emit_gemm2_win_8w_body(
                     hrdy_epoch_va=hrdy_epoch_va,
                     epoch_i32=epoch_i32,
                     err_va=err_va,
+                    direct_comb_me_va=direct_comb_me_va,
+                    peer_direct_comb_tab_va=peer_direct_comb_tab_va,
+                    direct_comb_slot_bytes=direct_comb_slot_bytes,
+                    direct_comb_s8_off=direct_comb_s8_off,
+                    direct_comb_orig_row_off=direct_comb_orig_row_off,
+                    l_rows_i32=l_rows_i32,
                 )
 
         if const_expr(publish_win_ready):

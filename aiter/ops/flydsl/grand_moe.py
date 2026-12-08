@@ -190,6 +190,13 @@ class GrandMoeContext:
         self.ipc_me_va = 0
         self.disp_pay_me_va = 0
         self._ipc_local_tensor: torch.Tensor | None = None
+        self.direct_comb_ipc_me_va = 0
+        self._direct_comb_ipc_handles: list[int] = []
+        self._direct_comb_local_tensor: torch.Tensor | None = None
+        self.peer_direct_comb_tab: torch.Tensor | None = None
+        self.direct_comb_slot_bytes = 0
+        self.direct_comb_s8_off = 0
+        self.direct_comb_orig_row_off = 0
 
         if world > 1:
             cur_hip = (
@@ -622,6 +629,58 @@ class GrandMoeContext:
         )
         return torch.as_tensor(_DeviceBytesView(ptr, nbytes), device=self.device)
 
+    def ensure_direct_comb_ipc(self) -> None:
+        if self.direct_comb_ipc_me_va != 0:
+            return
+        fp8_bytes = self.l_rows_max * self.topk * self.model_dim
+        s8_bytes = self.l_rows_max * self.topk * (self.model_dim // 32)
+        orig_bytes = self.world * self.l_rows_max * 4
+        self.direct_comb_s8_off = fp8_bytes
+        self.direct_comb_orig_row_off = _align_4k(fp8_bytes + s8_bytes)
+        self.direct_comb_slot_bytes = _align_4k(
+            self.direct_comb_orig_row_off + orig_bytes
+        )
+        total_bytes = 2 * self.direct_comb_slot_bytes
+        if total_bytes == 0:
+            return
+        if self.world > 1:
+            self.direct_comb_ipc_me_va = IpcHeap.alloc(total_bytes, fill=0)
+            my_handle = IpcHeap.get_mem_handle_bytes(self.direct_comb_ipc_me_va)
+            all_handles: list[bytes] = [b""] * self.world
+            dist.all_gather_object(all_handles, my_handle, group=self.group)
+            peer_addrs: list[int] = []
+            for r in range(self.world):
+                if r == self.rank:
+                    peer_addrs.append(self.direct_comb_ipc_me_va)
+                else:
+                    p_va = IpcHeap.open_mem_handle(all_handles[r])
+                    self._direct_comb_ipc_handles.append(p_va)
+                    peer_addrs.append(p_va)
+            self.peer_direct_comb_tab = torch.tensor(
+                peer_addrs, dtype=torch.int64, device=self.device
+            )
+        else:
+            self._direct_comb_local_tensor = torch.zeros(
+                total_bytes, dtype=torch.uint8, device=self.device
+            )
+            self.direct_comb_ipc_me_va = int(
+                self._direct_comb_local_tensor.data_ptr()
+            )
+            self.peer_direct_comb_tab = torch.tensor(
+                [self.direct_comb_ipc_me_va], dtype=torch.int64, device=self.device
+            )
+        self.call_args_tab[cl.CA_DIRECT_COMB_ME] = int(self.direct_comb_ipc_me_va)
+        self.call_args_tab[cl.CA_PEER_DIRECT_COMB_TAB] = int(
+            self.peer_direct_comb_tab.data_ptr()
+        )
+        self.call_args_tab[cl.CA_DIRECT_COMB_SLOT_BYTES] = int(
+            self.direct_comb_slot_bytes
+        )
+        self.call_args_tab[cl.CA_DIRECT_COMB_S8_OFF] = int(self.direct_comb_s8_off)
+        self.call_args_tab[cl.CA_DIRECT_COMB_ORIG_ROW_OFF] = int(
+            self.direct_comb_orig_row_off
+        )
+
     def reset_epoch(self, val: int = 1) -> None:
         self.epoch_buf.fill_(int(val))
         self.ctrl.zero_()
@@ -712,6 +771,15 @@ class GrandMoeContext:
         if self.world > 1 and self.ipc_me_va:
             hip.hipFree(ctypes.c_void_p(self.ipc_me_va))
             self.ipc_me_va = 0
+
+        for p_va in reversed(self._direct_comb_ipc_handles):
+            with contextlib.suppress(Exception):
+                hip.hipIpcCloseMemHandle(ctypes.c_void_p(p_va))
+        self._direct_comb_ipc_handles.clear()
+
+        if self.world > 1 and self.direct_comb_ipc_me_va:
+            hip.hipFree(ctypes.c_void_p(self.direct_comb_ipc_me_va))
+            self.direct_comb_ipc_me_va = 0
 
     def __del__(self) -> None:
         if contextlib is not None:

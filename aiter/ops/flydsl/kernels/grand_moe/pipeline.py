@@ -66,6 +66,7 @@ class PipelineKey:
     fuse_w0_on_p1: bool = False
     t_bucket: int = 16384
     trace_phases: bool = False
+    direct_p2p_combine: bool = False
 
 
 _PIPELINE_CACHE: dict[PipelineKey, dict] = {}
@@ -1230,6 +1231,105 @@ def _compile_ep_send_merged_kernel(
     return isa.fast_launcher(_launch)
 
 
+def _compile_ep_send_orig_row_kernel(world: int):
+    """Push pack_src_row[p, 0..cnt-1] into peer direct_comb[slot].orig_row[rank, 0..cnt-1]."""
+    kname = f"gm_ep_send_orig_row_W{world}"
+
+    @flyc.kernel(name=kname, known_block_size=[256, 1, 1])
+    def _send_orig_kernel(
+        pack_src_row_va: fx.Int64,
+        disp_send_cnts_va: fx.Int64,
+        ipc_me_va: fx.Int64,
+        peer_direct_comb_tab_va: fx.Int64,
+        err_va: fx.Int64,
+        epoch_va: fx.Int64,
+        direct_comb_slot_bytes: fx.Int64,
+        direct_comb_orig_row_off: fx.Int64,
+        l_rows_i32: fx.Int32,
+        rank_i32: fx.Int32,
+    ):
+        tid = fx.Int32(gpu.thread_id("x"))
+        wg_x = fx.Int32(gpu.block_id("x"))
+        wave_in_wg = tid // fx.Int32(64)
+        lane = tid % fx.Int32(64)
+
+        epoch_i32 = isa._uni_i32(isa.agent_ld_u32(epoch_va))
+        if fx.const_expr(world > 1):
+            if wave_in_wg == fx.Int32(0):
+                sdma.wait_ipc_flags_sys(
+                    ipc_me_va,
+                    cl.PH_DISP_CNT,
+                    1,
+                    rank_i32,
+                    epoch_i32 - fx.Int32(1),
+                    world,
+                    lane,
+                    err_va,
+                    include_self=False,
+                )
+            isa.s_barrier()
+
+        if wg_x < fx.Int32(world):
+            cnt = isa._uni_i32(
+                isa.agent_ld_u32(disp_send_cnts_va + fx.Int64(wg_x) * fx.Int64(4))
+            )
+            if cnt > fx.Int32(0):
+                slot = epoch_i32 & fx.Int32(1)
+                peer_base_va = isa._uni_i64(
+                    isa.agent_ld_u64(
+                        peer_direct_comb_tab_va + fx.Int64(wg_x) * fx.Int64(8)
+                    )
+                )
+                dst_va = (
+                    peer_base_va
+                    + fx.Int64(slot) * direct_comb_slot_bytes
+                    + direct_comb_orig_row_off
+                    + fx.Int64(rank_i32) * fx.Int64(l_rows_i32) * fx.Int64(4)
+                )
+                src_va = (
+                    pack_src_row_va
+                    + fx.Int64(wg_x) * fx.Int64(l_rows_i32) * fx.Int64(4)
+                )
+                dst_rsrc = isa.buf_rsrc(dst_va, cnt * fx.Int32(4))
+                src_rsrc = isa.buf_rsrc(src_va, cnt * fx.Int32(4))
+                d = tid
+                while d < cnt:
+                    val = isa.buf_load_i32(src_rsrc, d * fx.Int32(4), 0, aux=isa.AUX_NONE)
+                    isa.wait_vmcnt(0)
+                    isa.buf_store_i32(val, dst_rsrc, d * fx.Int32(4), 0, aux=isa.AUX_SYS_NT)
+                    d = d + fx.Int32(256)
+                isa.wait_vmcnt(0)
+
+    @flyc.jit
+    def _launch(
+        pack_src_row_va: fx.Int64,
+        disp_send_cnts_va: fx.Int64,
+        ipc_me_va: fx.Int64,
+        peer_direct_comb_tab_va: fx.Int64,
+        err_va: fx.Int64,
+        epoch_va: fx.Int64,
+        direct_comb_slot_bytes: fx.Int64,
+        direct_comb_orig_row_off: fx.Int64,
+        l_rows_i32: fx.Int32,
+        rank_i32: fx.Int32,
+        stream: fx.Stream = _DEFAULT_STREAM,
+    ):
+        _send_orig_kernel(
+            pack_src_row_va,
+            disp_send_cnts_va,
+            ipc_me_va,
+            peer_direct_comb_tab_va,
+            err_va,
+            epoch_va,
+            direct_comb_slot_bytes,
+            direct_comb_orig_row_off,
+            l_rows_i32,
+            rank_i32,
+        ).launch(grid=(world, 1, 1), block=(256, 1, 1), stream=stream)
+
+    return isa.fast_launcher(_launch)
+
+
 def _compile_tp2_relay_prepost_kernel(
     tp2_relays: int,
     n_win: int,
@@ -2260,6 +2360,7 @@ def _compile_build_tile_meta_kernel(
         situ_beta2: fx.Float32,
         clamp_limit: fx.Float32,
         eps_f32: fx.Float32,
+        topk_ids_va: fx.Int64,
     ):
         lds = fx.SharedAllocator().allocate(SharedTileMeta).peek()
         lds_base = fx.Int32(fx.ptrtoint(lds.arena.ptr))
@@ -2318,6 +2419,9 @@ def _compile_build_tile_meta_kernel(
             isa.agent_st_u32(
                 call_args_tab_va + fx.Int64(cl.CA_SITU_BETA1 * 8),
                 situ_beta1.bitcast(fx.Int32),
+            )
+            isa.agent_st_u64(
+                call_args_tab_va + fx.Int64(cl.CA_TOPK_IDS * 8), topk_ids_va
             )
             isa.agent_st_u32(
                 call_args_tab_va + fx.Int64(cl.CA_SITU_BETA2 * 8),
@@ -2725,6 +2829,7 @@ def _compile_build_tile_meta_kernel(
         situ_beta2: fx.Float32,
         clamp_limit: fx.Float32,
         eps_f32: fx.Float32,
+        topk_ids_va: fx.Int64,
         stream: fx.Stream = _DEFAULT_STREAM,
     ):
         _meta_kernel(
@@ -2767,6 +2872,7 @@ def _compile_build_tile_meta_kernel(
             situ_beta2,
             clamp_limit,
             eps_f32,
+            topk_ids_va,
         ).launch(grid=(1, 1, 1), block=(cl.BLOCK_THREADS, 1, 1), stream=stream)
 
     return isa.fast_launcher(_launch)
@@ -3398,7 +3504,61 @@ def _compile_grandpipe_persistent_wrapper(
             relay_poll_tab_va = _p2_64(cl.CA_RELAY_POLL_TAB)
             l_rows_u = l_rows_i32 // fx.Int32(comb_cfg.wire_unit_rows)
 
-            if slot_in_xcd < fx.Int32(k_gemm2):
+            if fx.const_expr(comb_cfg.direct_p2p_combine):
+                g2.emit_gemm2_win_8w_body(
+                    lds_base,
+                    _p2_64(cl.CA_HQ),
+                    _p2_64(cl.CA_HSS),
+                    w2_va,
+                    w2s_va,
+                    _p2_64(cl.CA_SORTED_IDS),
+                    _p2_64(cl.CA_SORTED_WEIGHTS),
+                    sorted_eids_va,
+                    exp_tile_offs_va,
+                    active_exps_va,
+                    num_active_exps_va,
+                    fx.Int64(0),
+                    fx.Int64(0),
+                    fx.Int64(0),
+                    ctrl_slot_va,
+                    fx.Int32(0),
+                    fx.Int32(0),
+                    m_partial_rows_i32,
+                    t_in_i32,
+                    cfg=gemm2_cfg,
+                    publish_win_ready=False,
+                    use_g2_mgroup_tab=True,
+                    g2_mgroup_tab_va=_p2_64(cl.CA_G2_MGROUP_TAB),
+                    total_g2_tiles_va=_p2_64(cl.CA_TOTAL_G2_TILES),
+                    bd_win_i32=fx.Int32(comb_cfg.model_dim),
+                    active_wgs_per_xcd=fx.Int32(cl.CUS_PER_XCD),
+                    h_aux=isa.AUX_SC1,
+                    hrdy_epoch_va=hrdy_va_p2,
+                    epoch_i32=epoch_i32,
+                    err_va=err_va,
+                    direct_comb_me_va=_p2_64(cl.CA_DIRECT_COMB_ME),
+                    peer_direct_comb_tab_va=_p2_64(cl.CA_PEER_DIRECT_COMB_TAB),
+                    direct_comb_slot_bytes=_p2_64(cl.CA_DIRECT_COMB_SLOT_BYTES),
+                    direct_comb_s8_off=_p2_64(cl.CA_DIRECT_COMB_S8_OFF),
+                    direct_comb_orig_row_off=_p2_64(cl.CA_DIRECT_COMB_ORIG_ROW_OFF),
+                    l_rows_i32=l_rows_i32,
+                )
+                isa.wait_vmcnt(0)
+                _grid_barrier_256(
+                    ctrl_slot_va, tid, word_offset=cl.CTRL_P2_DONE, flush_l2=False
+                )
+                if (wg_x == fx.Int32(0)) & (tid == fx.Int32(0)):
+                    epoch_u64 = fx.Int64(fx.Uint32(epoch_i32))
+                    flag_off = fx.Int64(
+                        cl.flag_byte_offset(cl.PH_COMB_1HOP, 0, 0)
+                    ) + fx.Int64(rank_i32) * fx.Int64(8)
+                    for p in fx.range_constexpr(comb_cfg.world):
+                        if fx.Int32(p) != rank_i32:
+                            p_ipc_va = isa.agent_ld_u64(
+                                peer_ipc_tab_va + fx.Int64(p) * fx.Int64(8)
+                            )
+                            isa.sys_st_u64(p_ipc_va + flag_off, epoch_u64)
+            elif slot_in_xcd < fx.Int32(k_gemm2):
                 g2.emit_gemm2_persistent_wins_8w(
                     lds_base,
                     _p2_64(cl.CA_HQ),
@@ -4037,7 +4197,49 @@ def _compile_grandpipe_persistent_wrapper(
             u_owner_va = _p3_64(cl.CA_U_OWNER)
             owner_sq_va = _p3_64(cl.CA_OWNER_SQ)
 
-            if fx.const_expr(band_pipelined_ag):
+            if fx.const_expr(comb_cfg.direct_p2p_combine):
+                wave_in_wg_p3 = tid // fx.Int32(64)
+                lane_p3 = tid % fx.Int32(64)
+                if wave_in_wg_p3 == fx.Int32(0):
+                    sdma.wait_ipc_flags_sys(
+                        ipc_me_va,
+                        cl.PH_COMB_1HOP,
+                        0,
+                        rank_i32,
+                        epoch_i32,
+                        comb_cfg.world,
+                        lane_p3,
+                        err_va,
+                        include_self=False,
+                    )
+                isa.s_barrier()
+                ce.emit_direct_p2p_owner_reduce_8w(
+                    _p3_64(cl.CA_DIRECT_COMB_ME),
+                    _p3_64(cl.CA_TOPK_IDS),
+                    out_va,
+                    valid_owner_rows_i32,
+                    epoch_i32,
+                    _p3_64(cl.CA_DIRECT_COMB_SLOT_BYTES),
+                    _p3_64(cl.CA_DIRECT_COMB_S8_OFF),
+                    model_dim=comb_cfg.model_dim,
+                    topk=comb_cfg.topk,
+                    num_experts_total=comb_cfg.num_experts_total,
+                )
+                _emit_clear_next_ctrl_and_inc_epoch(
+                    ctrl_va,
+                    ctrl_slot_va,
+                    epoch_va,
+                    epoch_i32,
+                    peer_ipc_tab_va,
+                    rank_i32,
+                    tid,
+                    wg_x,
+                    grid_x,
+                    world=comb_cfg.world,
+                    output_sp=comb_cfg.output_sp,
+                    done_word_offset=cl.CTRL_ALL_DONE,
+                )
+            elif fx.const_expr(band_pipelined_ag):
                 w_fin = fx.Int32(comb_cfg.n_win - 1)
                 is_even_fin = (w_fin & fx.Int32(1)) == fx.Int32(0)
                 p_win_fin_va = is_even_fin.select(p_out_0_va, p_out_1_va)
@@ -5430,23 +5632,27 @@ def get_compiled_pipeline(key: PipelineKey) -> dict:
     # Keep Schedule S (2-stage LDS-H) where it wins (fp4 or I_loc <= 320); route fp8 I_loc > 320
     # through Schedule W (3-stage 3w2x GEMM1 + W2-stationary Mode C1 + windowed AG)
     use_small_t_grandpipe = (
-        key.small_t_fused
+        (not key.direct_p2p_combine)
+        and key.small_t_fused
         and key.small_t_fused_lds_h
         and (key.a_dtype == "fp4" or key.inter_dim_loc <= 320)
     )
     use_grandpipe = not use_small_t_grandpipe
     use_hrdy_stream = use_grandpipe
 
-    bd_win, n_win, win_widths = cl.select_bd_windows(
-        key.model_dim,
-        1024 if use_small_t_grandpipe else key.t_bucket,
-        small_t_fused=use_small_t_grandpipe,
-        inter_dim_loc=key.inter_dim_loc,
-        ep_size=key.ep_size,
-        topk=key.topk,
-        p_elem_bytes=p_elem_bytes,
-        i_loc_bytes_per_row=h_row_bytes,
-    )
+    if key.direct_p2p_combine:
+        bd_win, n_win, win_widths = key.model_dim, 1, (key.model_dim,)
+    else:
+        bd_win, n_win, win_widths = cl.select_bd_windows(
+            key.model_dim,
+            1024 if use_small_t_grandpipe else key.t_bucket,
+            small_t_fused=use_small_t_grandpipe,
+            inter_dim_loc=key.inter_dim_loc,
+            ep_size=key.ep_size,
+            topk=key.topk,
+            p_elem_bytes=p_elem_bytes,
+            i_loc_bytes_per_row=h_row_bytes,
+        )
 
     base_tile_mode = "small_m" if use_small_t_grandpipe else "auto"
     probe_g1_cfg = g1.Gemm1Config(
@@ -5508,9 +5714,13 @@ def get_compiled_pipeline(key: PipelineKey) -> dict:
         h_dtype=key.h_dtype,
         w2_dtype=key.w2_dtype,
         p_dtype=key.p_dtype,
-        mode="long_k_pingpong" if use_small_t_grandpipe else "auto",
+        mode=(
+            "long_k_pingpong"
+            if (use_small_t_grandpipe or key.direct_p2p_combine)
+            else "auto"
+        ),
         bm_total=gemm2_bm,
-        compact_partials=(key.ep_size > 1),
+        compact_partials=(key.ep_size > 1) and (not key.direct_p2p_combine),
         p_streaming_nt=(
             use_grandpipe
             or use_small_t_grandpipe
@@ -5524,10 +5734,13 @@ def get_compiled_pipeline(key: PipelineKey) -> dict:
         block_m_sort=block_m_sort,
         wait_g1_done_before_w1=(use_hrdy_stream and n_win >= 2),
         n_prod_g1=cl.NUM_CUS,
+        direct_p2p_combine=key.direct_p2p_combine,
+        world=world,
     )
 
     prenorm_win_int4_ag = (
-        use_grandpipe
+        (not key.direct_p2p_combine)
+        and use_grandpipe
         and (world > 1)
         and key.dense_combine
         and (not key.output_sp)
@@ -5561,10 +5774,12 @@ def get_compiled_pipeline(key: PipelineKey) -> dict:
         p_streaming_nt=gemm2_cfg.p_streaming_nt,
         windows=win_widths,
         ag_wire_format=ag_wire_format,
+        direct_p2p_combine=key.direct_p2p_combine,
+        num_experts_total=key.num_experts_total,
     )
 
     band_pipelined_ag = False
-    pipelined_owner_reduce = (not prenorm_win_int4_ag) and (
+    pipelined_owner_reduce = (not key.direct_p2p_combine) and (not prenorm_win_int4_ag) and (
         band_pipelined_ag
         or (
             (not key.small_t_fused)
@@ -5579,7 +5794,9 @@ def get_compiled_pipeline(key: PipelineKey) -> dict:
         )
     )
 
-    if key.ep_size >= 4 or key.ep_size == 2:
+    if key.direct_p2p_combine:
+        k_g2 = cl.CUS_PER_XCD
+    elif key.ep_size >= 4 or key.ep_size == 2:
         k_g2 = 24
     elif key.topk >= 12:
         k_g2 = 22
@@ -5699,6 +5916,8 @@ def get_compiled_pipeline(key: PipelineKey) -> dict:
                 key.disp_slot_bytes,
                 wait_prev_epoch=key.output_sp,
             )
+            if key.direct_p2p_combine:
+                bundle["ep_send_orig_row"] = _compile_ep_send_orig_row_kernel(world)
 
     if world == 2 and key.tp2_relays > 0:
         bundle["tp2_relay_prepost_key"] = (
@@ -6468,6 +6687,7 @@ def _prepare_sparse_ep_dispatch(
     experts_per_disp_group: int,
     cur_stream: fx.Stream,
     unpack_meta: bool = True,
+    direct_p2p_combine: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, int]:
     """Zero-sync sparse EP dispatch: group-ordered pack, count exchange, and SDMA."""
     world = ctx.world
@@ -6566,6 +6786,20 @@ def _prepare_sparse_ep_dispatch(
             stream=cur_stream,
         )
     else:
+        if direct_p2p_combine:
+            bundle["ep_send_orig_row"](
+                ctx.ep_pack_src_row.data_ptr(),
+                ctx.disp_send_cnts.data_ptr(),
+                ctx.ipc_me_va,
+                ctx.peer_direct_comb_tab.data_ptr(),
+                ctx.err_va,
+                ctx.epoch_buf.data_ptr(),
+                ctx.direct_comb_slot_bytes,
+                ctx.direct_comb_orig_row_off,
+                l_rows,
+                rank,
+                stream=cur_stream,
+            )
         bundle["ep_send_merged"](
             ctx.send_buf.data_ptr(),
             ctx.disp_send_cnts.data_ptr(),
@@ -6656,6 +6890,26 @@ def run_grand_moe_pipeline(
 
     t_bucket = cl.t_bucket_for_tokens(t_global)
 
+    env_direct_p2p = os.environ.get("GRAND_MOE_DIRECT_P2P_COMBINE", "")
+    if env_direct_p2p == "0":
+        use_direct_p2p = False
+    else:
+        use_direct_p2p = (
+            (world > 1)
+            and (ctx.ep_size >= 8 or env_direct_p2p == "1")
+            and (ctx.ep_size > 1)
+            and (ctx.topk <= 8)
+            and (epi_mode == "raw_bf16")
+            and (out_dtype == "bf16")
+            and input_sp
+            and output_sp
+            and (not dense_mode)
+            and (l_rows > 0)
+            and (ctx.num_experts_total <= _msf.MAX_EXPERTS)
+        )
+    if use_direct_p2p:
+        ctx.ensure_direct_comb_ipc()
+
     key = PipelineKey(
         model_dim=ctx.model_dim,
         inter_dim_loc=ctx.i_loc,
@@ -6691,6 +6945,7 @@ def run_grand_moe_pipeline(
         fuse_w0_on_p1=False,
         t_bucket=t_bucket,
         trace_phases=(os.environ.get("GRAND_MOE_PHASE_TRACE", "0") == "1"),
+        direct_p2p_combine=use_direct_p2p,
     )
     bundle = get_compiled_pipeline(key)
     cur_stream = _ts.current_stream_arg(x.device)
@@ -6812,6 +7067,7 @@ def run_grand_moe_pipeline(
             bundle["experts_per_disp_group"],
             cur_stream,
             unpack_meta=(not use_sparse_ipc_sort),
+            direct_p2p_combine=use_direct_p2p,
         )
         xq_gemm1 = ctx.xq_recv_buf
         xs_gemm1 = ctx.xs_recv_buf
@@ -6944,6 +7200,7 @@ def run_grand_moe_pipeline(
         float(situ_beta2),
         float(clamp_limit),
         float(eps),
+        topk_ids_i32.data_ptr(),
         stream=cur_stream,
     )
 
