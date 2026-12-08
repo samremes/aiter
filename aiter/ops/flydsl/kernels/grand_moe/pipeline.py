@@ -922,9 +922,13 @@ def _compile_ep_send_merged_kernel(
     disp_slot0_off: int,
     disp_slot_bytes: int,
     wait_prev_epoch: bool,
+    direct_p2p_combine: bool = False,
 ):
-    """Merged wait_prev_epoch + cnt_exch + self-stage + CU-P2P meta push + IOD SDMA."""
-    kname = f"gm_ep_send_merged_W{world}_G{g_exp}_wp{int(wait_prev_epoch)}"
+    """Merged wait_prev_epoch + cnt_exch + self-stage + CU-P2P meta (+ orig_row) push + IOD SDMA."""
+    kname = (
+        f"gm_ep_send_merged_W{world}_G{g_exp}_wp{int(wait_prev_epoch)}"
+        f"_dc{int(direct_p2p_combine)}"
+    )
 
     @flyc.kernel(name=kname, known_block_size=[256, 1, 1])
     def _merged_kernel(
@@ -939,6 +943,10 @@ def _compile_ep_send_merged_kernel(
         ctrl_va: fx.Int64,
         err_va: fx.Int64,
         epoch_va: fx.Int64,
+        pack_src_row_va: fx.Int64,
+        peer_direct_comb_tab_va: fx.Int64,
+        direct_comb_slot_bytes: fx.Int64,
+        direct_comb_orig_row_off: fx.Int64,
         xq_b: fx.Int32,
         xs_b: fx.Int32,
         ids_b: fx.Int32,
@@ -1118,6 +1126,22 @@ def _compile_ep_send_merged_kernel(
                         m_tid,
                         m_stride,
                     )
+                    if fx.const_expr(direct_p2p_combine):
+                        peer_dc_va = isa._uni_i64(
+                            isa.agent_ld_u64(
+                                peer_direct_comb_tab_va + fx.Int64(peer) * fx.Int64(8)
+                            )
+                        )
+                        _cp_v4_striped(
+                            pack_src_row_va + peer_row_off * fx.Int64(4),
+                            peer_dc_va
+                            + fx.Int64(slot) * direct_comb_slot_bytes
+                            + direct_comb_orig_row_off
+                            + rank_row_off * fx.Int64(4),
+                            cnt_tot * fx.Int32(4),
+                            m_tid,
+                            m_stride,
+                        )
 
                 isa.wait_vmcnt(0)
                 isa.s_barrier()
@@ -1185,6 +1209,22 @@ def _compile_ep_send_merged_kernel(
                 g_tid,
                 g_stride,
             )
+            if fx.const_expr(direct_p2p_combine):
+                self_dc_va = isa._uni_i64(
+                    isa.agent_ld_u64(
+                        peer_direct_comb_tab_va + fx.Int64(rank_i32) * fx.Int64(8)
+                    )
+                )
+                _cp_v4_striped(
+                    pack_src_row_va + rank_row_off * fx.Int64(4),
+                    self_dc_va
+                    + fx.Int64(slot) * direct_comb_slot_bytes
+                    + direct_comb_orig_row_off
+                    + rank_row_off * fx.Int64(4),
+                    cnt_self * fx.Int32(4),
+                    g_tid,
+                    g_stride,
+                )
             isa.wait_vmcnt(0)
 
     @flyc.jit
@@ -1200,6 +1240,10 @@ def _compile_ep_send_merged_kernel(
         ctrl_va: fx.Int64,
         err_va: fx.Int64,
         epoch_va: fx.Int64,
+        pack_src_row_va: fx.Int64,
+        peer_direct_comb_tab_va: fx.Int64,
+        direct_comb_slot_bytes: fx.Int64,
+        direct_comb_orig_row_off: fx.Int64,
         xq_b: fx.Int32,
         xs_b: fx.Int32,
         ids_b: fx.Int32,
@@ -1220,6 +1264,10 @@ def _compile_ep_send_merged_kernel(
             ctrl_va,
             err_va,
             epoch_va,
+            pack_src_row_va,
+            peer_direct_comb_tab_va,
+            direct_comb_slot_bytes,
+            direct_comb_orig_row_off,
             xq_b,
             xs_b,
             ids_b,
@@ -1227,105 +1275,6 @@ def _compile_ep_send_merged_kernel(
             l_rows_i32,
             rank_i32,
         ).launch(grid=(64, 1, 1), block=(256, 1, 1), stream=stream)
-
-    return isa.fast_launcher(_launch)
-
-
-def _compile_ep_send_orig_row_kernel(world: int):
-    """Push pack_src_row[p, 0..cnt-1] into peer direct_comb[slot].orig_row[rank, 0..cnt-1]."""
-    kname = f"gm_ep_send_orig_row_W{world}"
-
-    @flyc.kernel(name=kname, known_block_size=[256, 1, 1])
-    def _send_orig_kernel(
-        pack_src_row_va: fx.Int64,
-        disp_send_cnts_va: fx.Int64,
-        ipc_me_va: fx.Int64,
-        peer_direct_comb_tab_va: fx.Int64,
-        err_va: fx.Int64,
-        epoch_va: fx.Int64,
-        direct_comb_slot_bytes: fx.Int64,
-        direct_comb_orig_row_off: fx.Int64,
-        l_rows_i32: fx.Int32,
-        rank_i32: fx.Int32,
-    ):
-        tid = fx.Int32(gpu.thread_id("x"))
-        wg_x = fx.Int32(gpu.block_id("x"))
-        wave_in_wg = tid // fx.Int32(64)
-        lane = tid % fx.Int32(64)
-
-        epoch_i32 = isa._uni_i32(isa.agent_ld_u32(epoch_va))
-        if fx.const_expr(world > 1):
-            if wave_in_wg == fx.Int32(0):
-                sdma.wait_ipc_flags_sys(
-                    ipc_me_va,
-                    cl.PH_DISP_CNT,
-                    1,
-                    rank_i32,
-                    epoch_i32 - fx.Int32(1),
-                    world,
-                    lane,
-                    err_va,
-                    include_self=False,
-                )
-            isa.s_barrier()
-
-        if wg_x < fx.Int32(world):
-            cnt = isa._uni_i32(
-                isa.agent_ld_u32(disp_send_cnts_va + fx.Int64(wg_x) * fx.Int64(4))
-            )
-            if cnt > fx.Int32(0):
-                slot = epoch_i32 & fx.Int32(1)
-                peer_base_va = isa._uni_i64(
-                    isa.agent_ld_u64(
-                        peer_direct_comb_tab_va + fx.Int64(wg_x) * fx.Int64(8)
-                    )
-                )
-                dst_va = (
-                    peer_base_va
-                    + fx.Int64(slot) * direct_comb_slot_bytes
-                    + direct_comb_orig_row_off
-                    + fx.Int64(rank_i32) * fx.Int64(l_rows_i32) * fx.Int64(4)
-                )
-                src_va = (
-                    pack_src_row_va
-                    + fx.Int64(wg_x) * fx.Int64(l_rows_i32) * fx.Int64(4)
-                )
-                dst_rsrc = isa.buf_rsrc(dst_va, cnt * fx.Int32(4))
-                src_rsrc = isa.buf_rsrc(src_va, cnt * fx.Int32(4))
-                d = tid
-                while d < cnt:
-                    val = isa.buf_load_i32(src_rsrc, d * fx.Int32(4), 0, aux=isa.AUX_NONE)
-                    isa.wait_vmcnt(0)
-                    isa.buf_store_i32(val, dst_rsrc, d * fx.Int32(4), 0, aux=isa.AUX_SYS_NT)
-                    d = d + fx.Int32(256)
-                isa.wait_vmcnt(0)
-
-    @flyc.jit
-    def _launch(
-        pack_src_row_va: fx.Int64,
-        disp_send_cnts_va: fx.Int64,
-        ipc_me_va: fx.Int64,
-        peer_direct_comb_tab_va: fx.Int64,
-        err_va: fx.Int64,
-        epoch_va: fx.Int64,
-        direct_comb_slot_bytes: fx.Int64,
-        direct_comb_orig_row_off: fx.Int64,
-        l_rows_i32: fx.Int32,
-        rank_i32: fx.Int32,
-        stream: fx.Stream = _DEFAULT_STREAM,
-    ):
-        _send_orig_kernel(
-            pack_src_row_va,
-            disp_send_cnts_va,
-            ipc_me_va,
-            peer_direct_comb_tab_va,
-            err_va,
-            epoch_va,
-            direct_comb_slot_bytes,
-            direct_comb_orig_row_off,
-            l_rows_i32,
-            rank_i32,
-        ).launch(grid=(world, 1, 1), block=(256, 1, 1), stream=stream)
 
     return isa.fast_launcher(_launch)
 
@@ -5915,9 +5864,8 @@ def get_compiled_pipeline(key: PipelineKey) -> dict:
                 key.disp_slot0_off,
                 key.disp_slot_bytes,
                 wait_prev_epoch=key.output_sp,
+                direct_p2p_combine=key.direct_p2p_combine,
             )
-            if key.direct_p2p_combine:
-                bundle["ep_send_orig_row"] = _compile_ep_send_orig_row_kernel(world)
 
     if world == 2 and key.tp2_relays > 0:
         bundle["tp2_relay_prepost_key"] = (
@@ -6786,20 +6734,6 @@ def _prepare_sparse_ep_dispatch(
             stream=cur_stream,
         )
     else:
-        if direct_p2p_combine:
-            bundle["ep_send_orig_row"](
-                ctx.ep_pack_src_row.data_ptr(),
-                ctx.disp_send_cnts.data_ptr(),
-                ctx.ipc_me_va,
-                ctx.peer_direct_comb_tab.data_ptr(),
-                ctx.err_va,
-                ctx.epoch_buf.data_ptr(),
-                ctx.direct_comb_slot_bytes,
-                ctx.direct_comb_orig_row_off,
-                l_rows,
-                rank,
-                stream=cur_stream,
-            )
         bundle["ep_send_merged"](
             ctx.send_buf.data_ptr(),
             ctx.disp_send_cnts.data_ptr(),
@@ -6812,6 +6746,10 @@ def _prepare_sparse_ep_dispatch(
             ctx.ctrl.data_ptr(),
             ctx.err_va,
             ctx.epoch_buf.data_ptr(),
+            ctx.ep_pack_src_row.data_ptr(),
+            ctx.peer_direct_comb_tab.data_ptr() if direct_p2p_combine else 0,
+            ctx.direct_comb_slot_bytes if direct_p2p_combine else 0,
+            ctx.direct_comb_orig_row_off if direct_p2p_combine else 0,
             xq_b,
             xs_b,
             ids_b,
