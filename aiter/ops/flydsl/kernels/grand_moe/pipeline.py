@@ -64,6 +64,7 @@ class PipelineKey:
     ag_slot_bytes: int
     compress_ag_int4: bool = False
     fuse_w0_on_p1: bool = False
+    is_guinterleave: bool = False
     t_bucket: int = 16384
     trace_phases: bool = False
     direct_p2p_combine: bool = False
@@ -3094,6 +3095,7 @@ def _can_use_fused_lds_h(
     p_dtype: str,
     act: str,
     world: int,
+    is_guinterleave: bool = False,
 ) -> bool:
     if inter_dim_loc > 512:
         return False
@@ -3107,6 +3109,7 @@ def _can_use_fused_lds_h(
         act=act,
         tile_mode="small_m",
         world=world,
+        is_guinterleave=is_guinterleave,
     )
     g2_cfg = g2.Gemm2Config(
         model_dim=model_dim,
@@ -5615,6 +5618,7 @@ def get_compiled_pipeline(key: PipelineKey) -> dict:
         tile_mode=base_tile_mode,
         keep_h_in_lds=use_small_t_grandpipe,
         world=world,
+        is_guinterleave=key.is_guinterleave,
     )
     tp1 = g1.resolve_tile_params(probe_g1_cfg)
     bm_gemm1 = tp1["bm_total"]
@@ -5652,6 +5656,7 @@ def get_compiled_pipeline(key: PipelineKey) -> dict:
         xs_aux=g1_xs_aux,
         publish_hrdy_epoch=use_hrdy_stream,
         block_m_sort=block_m_sort,
+        is_guinterleave=key.is_guinterleave,
     )
 
     gemm2_cfg = g2.Gemm2Config(
@@ -5728,18 +5733,22 @@ def get_compiled_pipeline(key: PipelineKey) -> dict:
     )
 
     band_pipelined_ag = False
-    pipelined_owner_reduce = (not key.direct_p2p_combine) and (not prenorm_win_int4_ag) and (
-        band_pipelined_ag
-        or (
-            (not key.small_t_fused)
-            and (world > 1)
-            and comb_cfg.dense_combine
-            and (not comb_cfg.output_sp)
-            and (key.epi_mode == "raw_bf16")
-            and (key.out_dtype == "bf16")
-            and (not comb_cfg.compress_ag_int4)
-            and (not (world == 2 and key.tp2_relays > 0))
-            and (n_win >= 2)
+    pipelined_owner_reduce = (
+        (not key.direct_p2p_combine)
+        and (not prenorm_win_int4_ag)
+        and (
+            band_pipelined_ag
+            or (
+                (not key.small_t_fused)
+                and (world > 1)
+                and comb_cfg.dense_combine
+                and (not comb_cfg.output_sp)
+                and (key.epi_mode == "raw_bf16")
+                and (key.out_dtype == "bf16")
+                and (not comb_cfg.compress_ag_int4)
+                and (not (world == 2 and key.tp2_relays > 0))
+                and (n_win >= 2)
+            )
         )
     )
 
@@ -6791,6 +6800,7 @@ def run_grand_moe_pipeline(
     norm_weight: torch.Tensor | None,
     eps: float,
     unit_offset_norm: bool,
+    is_guinterleave: bool = False,
     out: torch.Tensor,
     residual_out: torch.Tensor | None,
     out_scale: torch.Tensor | None,
@@ -6824,6 +6834,7 @@ def run_grand_moe_pipeline(
         p_dtype,
         act,
         world,
+        is_guinterleave=is_guinterleave,
     )
 
     t_bucket = cl.t_bucket_for_tokens(t_global)
@@ -6881,6 +6892,7 @@ def run_grand_moe_pipeline(
         ag_slot_bytes=ctx.ag_slot_bytes,
         compress_ag_int4=False,
         fuse_w0_on_p1=False,
+        is_guinterleave=is_guinterleave,
         t_bucket=t_bucket,
         trace_phases=(os.environ.get("GRAND_MOE_PHASE_TRACE", "0") == "1"),
         direct_p2p_combine=use_direct_p2p,

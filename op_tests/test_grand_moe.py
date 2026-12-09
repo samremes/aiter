@@ -152,6 +152,7 @@ def test_grand_moe_op(
     dtype: torch.dtype,
     clamp_limit: float = float("inf"),
     zero_token_experts: bool = False,
+    gate_mode: str = "separated",
 ):
     from aiter.ops.flydsl.grand_moe import (
         GrandMoeContext,
@@ -192,7 +193,7 @@ def test_grand_moe_op(
     w2_f32 = _dequant_mx_ref(w2_q, w2_s, w_dtype)
 
     w1_shuf, w2_shuf, w1s_shuf, w2s_shuf = prepare_grand_moe_weights(
-        w1_q, w2_q, w1_s, w2_s
+        w1_q, w2_q, w1_s, w2_s, gate_mode=gate_mode
     )
 
     residual = (
@@ -263,6 +264,7 @@ def test_grand_moe_op(
             residual=residual,
             norm_weight=norm_weight,
             unit_offset_norm=unit_offset_norm,
+            gate_mode=gate_mode,
             out=out,
             residual_out=res_out,
         )
@@ -503,6 +505,68 @@ def test_cudagraph_and_varying_t() -> None:
         ctx.close()
 
 
+def test_empty_t_global() -> None:
+    """Verify collective t_global == 0 returns empty tensors without launching or advancing epoch."""
+    from aiter.ops.flydsl.grand_moe import (
+        GrandMoeContext,
+        grand_moe,
+        prepare_grand_moe_weights,
+    )
+
+    d_model, i_loc, e_num, topk = 4608, 2304, 48, 8
+    g = torch.Generator(device="cuda").manual_seed(999)
+    w1_q, w1_s = _quant_mx_ref(
+        torch.randn((e_num, 2 * i_loc, d_model), dtype=torch.float32, generator=g),
+        "fp8",
+    )
+    w2_q, w2_s = _quant_mx_ref(
+        torch.randn((e_num, d_model, i_loc), dtype=torch.float32, generator=g),
+        "fp8",
+    )
+    w1_shuf, w2_shuf, w1s_shuf, w2s_shuf = prepare_grand_moe_weights(
+        w1_q, w2_q, w1_s, w2_s, gate_mode="interleave"
+    )
+    ctx = GrandMoeContext(
+        None,
+        tp_size=1,
+        ep_size=1,
+        max_tokens=2048,
+        model_dim=d_model,
+        inter_dim_total=i_loc,
+        num_experts_total=e_num,
+        topk=topk,
+    )
+    try:
+        epoch_before = int(ctx.epoch_buf.item())
+        x0 = torch.empty((0, d_model), dtype=dtypes.bf16)
+        ids0 = torch.empty((0, topk), dtype=torch.int32)
+        w0 = torch.empty((0, topk), dtype=torch.float32)
+        res = grand_moe(
+            x0,
+            ids0,
+            w0,
+            w1_shuf,
+            w2_shuf,
+            w1s_shuf,
+            w2s_shuf,
+            ctx=ctx,
+            tp_size=1,
+            ep_size=1,
+            a_dtype="fp8",
+            h_dtype="fp8",
+            epi_mode="raw_bf16",
+            gate_mode="interleave",
+            t_global=0,
+        )
+        assert res.out.shape == (0, d_model)
+        assert res.out.dtype == dtypes.bf16
+        assert res.valid_rows == 0
+        assert res.padded_rows == 0
+        assert int(ctx.epoch_buf.item()) == epoch_before
+    finally:
+        ctx.close()
+
+
 def main():
     if get_gfx_runtime() not in SUPPORTED_GFX:
         aiter.logger.warning("grand_moe unsupported on %s; skipping", get_gfx_runtime())
@@ -714,7 +778,30 @@ def main():
                 dtype,
             )
         )
+        # Inkling-2-Small shape (D=4608, I=2304, E=48, k=8): separated A4W4 + interleave A8W8/A4W4
+        for qm, gm in [
+            ("A4W4", "separated"),
+            ("A8W8", "interleave"),
+            ("A4W4", "interleave"),
+        ]:
+            rows.append(
+                test_grand_moe_op(
+                    64,
+                    4608,
+                    2304,
+                    48,
+                    8,
+                    qm,
+                    "situ_glu",
+                    "raw_bf16",
+                    "mxfp8",
+                    False,
+                    dtype,
+                    gate_mode=gm,
+                )
+            )
         test_cudagraph_and_varying_t()
+        test_empty_t_global()
         df = pd.DataFrame(rows)
         aiter.logger.info(
             "grand_moe summary (markdown):\n%s", df.to_markdown(index=False)

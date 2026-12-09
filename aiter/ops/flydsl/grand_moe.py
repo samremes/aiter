@@ -17,7 +17,7 @@ from aiter.ops.flydsl.ipc_heap import IpcHeap
 from aiter.ops.flydsl.kernels.grand_moe import ctrl_layout as cl
 from aiter.ops.flydsl.kernels.grand_moe import pipeline as _pipe
 from aiter.ops.flydsl.kernels.grand_moe import sdma_device as sdma
-from aiter.ops.shuffle import shuffle_weight
+from aiter.ops.shuffle import shuffle_scale, shuffle_weight
 from aiter.utility.fp4_utils import e8m0_shuffle
 
 
@@ -42,14 +42,34 @@ def prepare_grand_moe_weights(
     w2_raw: torch.Tensor,
     w1_scale_raw: torch.Tensor,
     w2_scale_raw: torch.Tensor,
+    *,
+    gate_mode: str = "separated",
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Preshuffle (w1, w2, w1_scale, w2_scale) into Grand MoE layout."""
+    if gate_mode not in ("separated", "interleave"):
+        raise ValueError(
+            f"Unsupported gate_mode={gate_mode!r}; expected 'separated' or 'interleave'"
+        )
     e_loc = w1_raw.shape[0]
-    w1_shuf = shuffle_weight(w1_raw, layout=(16, 16)).contiguous()
-    w2_shuf = shuffle_weight(w2_raw, layout=(16, 16)).contiguous()
-    w1s_shuf = e8m0_shuffle(
-        w1_scale_raw.reshape(e_loc * w1_raw.shape[1], w1_scale_raw.shape[-1])
+    is_interleave = gate_mode == "interleave"
+    w1_shuf = shuffle_weight(
+        w1_raw,
+        layout=(16, 16),
+        is_guinterleave=is_interleave,
+        gate_up=is_interleave,
     ).contiguous()
+    w2_shuf = shuffle_weight(w2_raw, layout=(16, 16)).contiguous()
+    if is_interleave:
+        w1s_shuf = shuffle_scale(
+            w1_scale_raw.reshape(e_loc * w1_raw.shape[1], w1_scale_raw.shape[-1]),
+            experts_cnt=e_loc,
+            is_guinterleave=True,
+            gate_up=True,
+        ).contiguous()
+    else:
+        w1s_shuf = e8m0_shuffle(
+            w1_scale_raw.reshape(e_loc * w1_raw.shape[1], w1_scale_raw.shape[-1])
+        ).contiguous()
     w2s_shuf = e8m0_shuffle(
         w2_scale_raw.reshape(e_loc * w2_raw.shape[1], w2_scale_raw.shape[-1])
     ).contiguous()
@@ -663,9 +683,7 @@ class GrandMoeContext:
             self._direct_comb_local_tensor = torch.zeros(
                 total_bytes, dtype=torch.uint8, device=self.device
             )
-            self.direct_comb_ipc_me_va = int(
-                self._direct_comb_local_tensor.data_ptr()
-            )
+            self.direct_comb_ipc_me_va = int(self._direct_comb_local_tensor.data_ptr())
             self.peer_direct_comb_tab = torch.tensor(
                 [self.direct_comb_ipc_me_va], dtype=torch.int64, device=self.device
             )
@@ -867,6 +885,7 @@ def grand_moe(
     norm_weight: torch.Tensor | None = None,
     eps: float = 1e-6,
     unit_offset_norm: bool = False,
+    gate_mode: str = "separated",
     tp2_relays: int = 0,
     relay_devices: tuple[int, ...] | None = None,
     t_global: int | None = None,
@@ -875,6 +894,12 @@ def grand_moe(
     out_scale: torch.Tensor | None = None,
 ) -> GrandMoeResult:
     """Execute Grand MoE (Dispatch + 1x8w GEMM1 + 1x8w GEMM2 + ksum + Combine + Epilogue)."""
+    if gate_mode not in ("separated", "interleave"):
+        raise ValueError(
+            f"Unsupported gate_mode={gate_mode!r}; expected 'separated' or 'interleave'"
+        )
+    is_guinterleave = gate_mode == "interleave"
+
     world = tp_size * ep_size
     t_in = x.shape[0]
     if t_global is None:
@@ -888,6 +913,40 @@ def grand_moe(
     i_loc = w1.shape[1] // 2
     inter_dim_total = i_loc * tp_size
     topk = topk_ids.shape[1]
+
+    if eff_t_global == 0:
+        out_rows = 0
+        if out is None:
+            if out_dtype == "bf16":
+                out = torch.empty(
+                    (out_rows, model_dim), dtype=torch.bfloat16, device=x.device
+                )
+            elif out_dtype == "fp8":
+                out = torch.empty(
+                    (out_rows, model_dim), dtype=torch.float8_e4m3fn, device=x.device
+                )
+            elif out_dtype == "fp4":
+                out = torch.empty(
+                    (out_rows, model_dim // 2), dtype=torch.uint8, device=x.device
+                )
+            else:
+                raise ValueError(f"Unsupported out_dtype={out_dtype!r}")
+        if epi_mode == "add_rmsnorm" and residual_out is None:
+            residual_out = torch.empty(
+                (out_rows, model_dim), dtype=torch.bfloat16, device=x.device
+            )
+        if out_dtype in ("fp8", "fp4") and out_scale is None:
+            out_scale = torch.empty(
+                (out_rows, model_dim // 32), dtype=torch.uint8, device=x.device
+            )
+        return GrandMoeResult(
+            out=out,
+            residual_out=residual_out,
+            out_scale=out_scale,
+            row_start=0,
+            valid_rows=0,
+            padded_rows=0,
+        )
 
     if ctx is None:
         ctx = _get_or_create_ctx(
@@ -969,6 +1028,7 @@ def grand_moe(
         norm_weight=norm_weight,
         eps=eps,
         unit_offset_norm=unit_offset_norm,
+        is_guinterleave=is_guinterleave,
         out=out,
         residual_out=residual_out,
         out_scale=out_scale,
