@@ -583,8 +583,10 @@ def emit_gemm1_8w_body(
             qm = total_m_tiles // fx.Int32(cl.XCD_COUNT)
             rm = total_m_tiles & fx.Int32(cl.XCD_COUNT - 1)
             xcd_m_start = cur_xcd * qm + (cur_xcd < rm).select(cur_xcd, rm)
-            mt_loc = xcd_m_start + (off // fx.Int32(N_SLICES))
-            ns_loc = off % fx.Int32(N_SLICES)
+            xcd_m_len = qm + (cur_xcd < rm).select(fx.Int32(1), fx.Int32(0))
+            safe_mlen = (xcd_m_len > fx.Int32(0)).select(xcd_m_len, fx.Int32(1))
+            ns_loc = off // safe_mlen
+            mt_loc = xcd_m_start + (off % safe_mlen)
             return (mt_loc << fx.Int32(8)) | ns_loc
 
     def _xcd_len(cur_xcd: fx.Int32) -> fx.Int32:
@@ -2143,6 +2145,7 @@ def emit_gemm1_8w_body(
                     _issue_w1_dma_grp(fx.Int32(0), 0, grp)
                     ws_g_cur, ws_u_cur = _load_w1_scales(fx.Int32(0))
                     if const_expr(use_3stage):
+                        rocdl.sched_barrier(0)
                         _issue_x_dma(fx.Int32(1), 1, unconditional=True)
                         _issue_w1_dma_grp(fx.Int32(1), 1, grp)
                         isa.wait_vmcnt_barrier(vmcnt_keep_dma)
@@ -2233,7 +2236,7 @@ def emit_gemm1_8w_body(
                                         acc_u_loc,
                                         ws_g_l,
                                         ws_u_l,
-                                        branchless=branchless,
+                                        branchless=True,
                                         dma_after=dma_after,
                                         on_dma=_dma_3s_0,
                                     )
@@ -2255,7 +2258,7 @@ def emit_gemm1_8w_body(
                                         acc_u_loc,
                                         ws_g_l,
                                         ws_u_l,
-                                        branchless=branchless,
+                                        branchless=True,
                                         dma_after=dma_after,
                                         on_dma=_dma_3s_1,
                                     )
@@ -2284,7 +2287,7 @@ def emit_gemm1_8w_body(
                                     acc_u_loc,
                                     ws_g_l,
                                     ws_u_l,
-                                    branchless=branchless,
+                                    branchless=True,
                                     dma_after=dma_after,
                                 )
                                 isa.wait_vmcnt_barrier(0)
@@ -2297,7 +2300,7 @@ def emit_gemm1_8w_body(
                                     acc_u_loc,
                                     ws_g_l,
                                     ws_u_l,
-                                    branchless=branchless,
+                                    branchless=True,
                                     dma_after=dma_after,
                                 )
                                 isa.wait_vmcnt_barrier(0)
@@ -3125,12 +3128,18 @@ def emit_gemm1_8w_body(
                 else:
                     _compute_tile_to_lds(False)
             else:
-                if row_valid_mask == fx.Int32((1 << M_CHUNKS) - 1):
-                    _compute_tile_to_lds(True)
-                elif row_valid_mask == fx.Int32(0):
-                    _compute_tile_to_lds_empty()
+                if const_expr(K_STAGES == 3):
+                    if row_valid_mask != fx.Int32(0):
+                        _compute_tile_to_lds(False)
+                    else:
+                        _compute_tile_to_lds_empty()
                 else:
-                    _compute_tile_to_lds(False)
+                    if row_valid_mask == fx.Int32((1 << M_CHUNKS) - 1):
+                        _compute_tile_to_lds(True)
+                    elif row_valid_mask == fx.Int32(0):
+                        _compute_tile_to_lds_empty()
+                    else:
+                        _compute_tile_to_lds(False)
             isa.s_barrier()
 
             # Now all 8 waves read 32-column groups from LDS and quantize via DPP!
