@@ -22,7 +22,7 @@ from aiter.ops.flydsl.kernels.grand_moe import sdma_device as sdma
 
 @dataclass(frozen=True)
 class Gemm1Config:
-    model_dim: int  # D in {2048,2560,3584,4096,5120,6144,7168,8192}
+    model_dim: int  # D in {2048,2560,3584,4096,4608,5120,6144,7168,8192}
     inter_dim_loc: int  # I_loc (% 64 == 0, in [64, 3072])
     num_experts_loc: int  # E_loc = E_total // ep_size
     a_dtype: str = "fp8"  # "fp4" | "fp8"

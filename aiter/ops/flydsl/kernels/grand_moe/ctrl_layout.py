@@ -35,7 +35,7 @@ CU_PUSH_MAX_PHASE_BYTES = 4 * 1024 * 1024
 DEFAULT_TIMEOUT_TICKS = 200_000_000
 DROP_OFF = 0x7FFFFFF0
 
-SUPPORTED_MODEL_DIMS = (2048, 2560, 3584, 4096, 5120, 6144, 7168, 8192)
+SUPPORTED_MODEL_DIMS = (2048, 2560, 3584, 4096, 4608, 5120, 6144, 7168, 8192)
 
 # ---------------------------------------------------------------------------
 # Sticky Error Bitmasks (written via system-scope atomic OR)
@@ -375,6 +375,10 @@ def select_bd_windows(
     if ep_size >= 4:
         if model_dim == 5120 and _fits_mall(2560, 2560):
             return 2560, 2, (2560, 2560)
+        if model_dim == 4608 and _fits_mall(2560, 2048):
+            return 2560, 2, (2560, 2048)
+        if model_dim == 4608 and _fits_mall(1536, 1536):
+            return 1536, 3, (1536, 1536, 1536)
         if model_dim == 3584 and _fits_mall(2048, 1536):
             return 2048, 2, (2048, 1536)
         if model_dim == 3584 and _fits_mall(2048, 1024):
@@ -392,6 +396,12 @@ def select_bd_windows(
                     rem -= w
             assert rem == 0 and wins
             return max(wins), len(wins), tuple(wins)
+
+    if model_dim == 4608:
+        if _fits_mall(1536, 1536):
+            return 1536, 3, (1536, 1536, 1536)
+        if _fits_mall(1024, 1024):
+            return 1024, 5, (1024, 1024, 1024, 1024, 512)
 
     if model_dim == 4096 and topk <= 8 and ep_size == 1:
         if num_tokens <= 8192 and _fits_mall(2048, 1024):
@@ -415,7 +425,9 @@ def select_bd_windows(
     else:
         bd = 1024
     n_win = model_dim // bd
-    return bd, n_win, (bd,) * n_win
+    rem = model_dim - n_win * bd
+    wins_fb = [bd] * n_win + ([rem] if rem > 0 else [])
+    return bd, len(wins_fb), tuple(wins_fb)
 
 
 def p_hit_ep_group(num_experts: int, topk: int, ep_size: int) -> float:
