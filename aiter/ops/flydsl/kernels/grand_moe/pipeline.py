@@ -70,6 +70,8 @@ class PipelineKey:
     trace_phases: bool = False
     direct_p2p_combine: bool = False
     use_bm64: bool = False
+    situ_b4: bool = False
+    pair_amax: bool = False
 
 
 _PIPELINE_CACHE: dict[PipelineKey, dict] = {}
@@ -3196,6 +3198,8 @@ def _compile_grandpipe_persistent_wrapper(
         f"_{comb_cfg.epi_mode}_{comb_cfg.out_dtype}"
         f"_isp{int(comb_cfg.input_sp)}_osp{int(comb_cfg.output_sp)}_c4{int(comb_cfg.compress_ag_int4)}"
         + ("_pt1" if trace_phases else "")
+        + ("_sb4" if gemm1_cfg.situ_b4 else "")
+        + ("_pam" if gemm1_cfg.pair_amax else "")
     )
 
     @flyc.kernel(name=kname, known_block_size=[cl.BLOCK_THREADS, 1, 1])
@@ -4846,6 +4850,7 @@ def _compile_small_t_grandpipe_wrapper(
         f"_{g1_cfg.a_dtype}{g1_cfg.w1_dtype}_{g1_cfg.h_dtype}_{g1_cfg.act}"
         f"_{g2_cfg.p_dtype}_{comb_cfg.wire_format}_dm{int(dense_mode)}_g{g_exp}_di{int(use_disp_inbox)}"
         f"_{comb_cfg.epi_mode}_{comb_cfg.out_dtype}_isp{int(comb_cfg.input_sp)}_osp{int(comb_cfg.output_sp)}"
+        + ("_sb4" if g1_cfg.situ_b4 else "")
     )
 
     @flyc.kernel(name=kname, known_block_size=[cl.BLOCK_THREADS, 1, 1])
@@ -5677,6 +5682,8 @@ def get_compiled_pipeline(key: PipelineKey) -> dict:
         publish_hrdy_epoch=use_hrdy_stream,
         block_m_sort=block_m_sort,
         is_guinterleave=key.is_guinterleave,
+        situ_b4=key.situ_b4,
+        pair_amax=key.pair_amax,
     )
 
     gemm2_cfg = g2.Gemm2Config(
@@ -6890,6 +6897,12 @@ def run_grand_moe_pipeline(
     if use_direct_p2p:
         ctx.ensure_direct_comb_ipc()
 
+    situ_b4 = (
+        act == "situ_glu"
+        and float(situ_beta1) == 4.0
+        and float(situ_beta2) > 0.0
+        and os.environ.get("GRAND_MOE_SITU_B4", "1") != "0"
+    )
     use_bm64 = (
         (not small_t_fused_lds_h)
         and (a_dtype == "fp8")
@@ -6937,6 +6950,8 @@ def run_grand_moe_pipeline(
         trace_phases=(os.environ.get("GRAND_MOE_PHASE_TRACE", "0") == "1"),
         direct_p2p_combine=use_direct_p2p,
         use_bm64=use_bm64,
+        situ_b4=situ_b4,
+        pair_amax=os.environ.get("GRAND_MOE_PAIR_AMAX", "1") != "0",
     )
     bundle = get_compiled_pipeline(key)
     cur_stream = _ts.current_stream_arg(x.device)

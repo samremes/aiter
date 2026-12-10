@@ -43,6 +43,82 @@ class Gemm1Config:
     block_m_sort: int = 64
     lds_budget: int | None = None
     inreg_h_quant: bool | None = None
+    # situ_glu with beta1 == 4: share one exponential between tanh(g/4) and sigmoid(g).
+    situ_b4: bool = False
+    # In-register H quant: reduce two 8-value batches' 32-group amax together.
+    pair_amax: bool = False
+
+
+def _situ_b4_pk(
+    gs: list[fx.Float32],
+    us: list[fx.Float32],
+    g_lo: fx.Float32,
+    g_hi: fx.Float32,
+    u_lim: fx.Float32,
+    c_g: fx.Float32,
+    c_u: fx.Float32,
+    beta_prod: fx.Float32,
+) -> list[fx.Float32]:
+    """SiTU-GLU for beta1 == 4 on natural (v, v+1) pairs of packed f32.
+
+    With e = exp(-g/2) and f = exp(-2u/beta2):
+    beta1*tanh(g/4)*sigmoid(g)*beta2*tanh(u/beta2)
+        = beta1*beta2*(1-e)(1-f) / ((1+e)(1+e^2)(1+f)),
+    which needs 3 TRANS per element and no abs/sign bit work. The clamps
+    g >= g_lo (-10*beta1) and |u| <= u_lim (<= 12*beta2) keep the denominator
+    below 3e36; tanh is exactly +-1 in f32 at those bounds.
+    """
+    n = len(gs)
+    assert n % 2 == 0
+    one = fx.full(2, 1.0, fx.Float32)
+    c_g_pk = fx.Vector.from_elements([c_g, c_g], fx.Float32)
+    c_u_pk = fx.Vector.from_elements([c_u, c_u], fx.Float32)
+    bp_pk = fx.Vector.from_elements([beta_prod, beta_prod], fx.Float32)
+    nbp_pk = fx.Vector.from_elements([-beta_prod, -beta_prod], fx.Float32)
+    neg_u_lim = -u_lim
+
+    def _pair(vals: list[fx.Float32], lo, hi, p: int) -> fx.Vector:
+        return fx.Vector.from_elements(
+            [
+                fx.Float32(rocdl.fmed3(T.f32, vals[2 * p + i].ir_value(), lo, hi))
+                for i in range_constexpr(2)
+            ],
+            fx.Float32,
+        )
+
+    def _map2(fn, v: fx.Vector) -> fx.Vector:
+        return fx.Vector.from_elements(
+            [fn(fx.Float32(v[0])), fn(fx.Float32(v[1]))], fx.Float32
+        )
+
+    def _exp2(x: fx.Float32) -> fx.Float32:
+        return fx.exp2(x, fastmath="afn")
+
+    def _rcp(x: fx.Float32) -> fx.Float32:
+        return fx.Float32(rocdl.rcp(T.f32, x.ir_value()))
+
+    n_p = n // 2
+    xg = [
+        _pair(gs, g_lo.ir_value(), g_hi.ir_value(), p) * c_g_pk
+        for p in range_constexpr(n_p)
+    ]
+    xu = [
+        _pair(us, neg_u_lim.ir_value(), u_lim.ir_value(), p) * c_u_pk
+        for p in range_constexpr(n_p)
+    ]
+    es = [_map2(_exp2, xg[p]) for p in range_constexpr(n_p)]
+    fs = [_map2(_exp2, xu[p]) for p in range_constexpr(n_p)]
+    out: list[fx.Float32] = []
+    for p in range_constexpr(n_p):
+        e, f = es[p], fs[p]
+        q = fx.Vector(fmath.fma(e, e, one))
+        den_g = fx.Vector(fmath.fma(e, q, q))
+        den = fx.Vector(fmath.fma(den_g, f, den_g))
+        num_g = fx.Vector(fmath.fma(nbp_pk, e, bp_pk))
+        num = fx.Vector(fmath.fma(-num_g, f, num_g))
+        h = num * _map2(_rcp, den)
+        out += [fx.Float32(h[0]), fx.Float32(h[1])]
+    return out
 
 
 def resolve_tile_params(cfg: Gemm1Config) -> dict:
@@ -591,6 +667,8 @@ def emit_gemm1_8w_body(
     situ_beta_prod = situ_beta1 * situ_beta2
     situ_neg_beta_prod = -situ_beta_prod
     situ_neg_clamp = -clamp_limit
+    situ_g_lo = fx.Float32(-10.0) * situ_beta1
+    situ_u_lim = fx.min(clamp_limit, fx.Float32(12.0) * situ_beta2)
 
     wgs_per_xcd = isa._uni_i32(fx.Int32(fx.grid_dim.x) >> fx.Int32(3))
     bid = isa._uni_i32(fx.Int32(fx.block_idx.x))
@@ -2089,6 +2167,19 @@ def emit_gemm1_8w_body(
             def _act_batch_inline(
                 gs: list[fx.Float32], us: list[fx.Float32]
             ) -> list[fx.Float32]:
+                if const_expr(
+                    cfg.act == "situ_glu" and cfg.situ_b4 and len(gs) % 2 == 0
+                ):
+                    return _situ_b4_pk(
+                        gs,
+                        us,
+                        situ_g_lo,
+                        clamp_limit,
+                        situ_u_lim,
+                        situ_c_g,
+                        situ_c_u,
+                        situ_beta_prod,
+                    )
                 if const_expr(cfg.act == "situ_glu"):
                     return _situ_glu_batch_inline(gs, us)
                 if const_expr(cfg.act == "silu_glu"):
@@ -3109,7 +3200,6 @@ def emit_gemm1_8w_body(
                                 fx.Float32(u1_vec[v]) for v in range_constexpr(4)
                             ]
                             hs = _act_batch_inline(gs, us)
-                            hs = [hv.to(fx.BFloat16).to(fx.Float32) for hv in hs]
                             m0 = isa.v_max3_abs_f32(hs[0], hs[1], hs[2])
                             m1 = isa.v_max3_abs_f32(hs[4], hs[5], hs[6])
                             m2 = isa.v_max3_abs_f32(hs[3], hs[7], m0)
@@ -3139,7 +3229,6 @@ def emit_gemm1_8w_body(
                             gs = [fx.Float32(gs_vec[v]) for v in range_constexpr(4)]
                             us = [fx.Float32(us_vec[v]) for v in range_constexpr(4)]
                             hs = _act_batch_inline(gs, us)
-                            hs = [hv.to(fx.BFloat16).to(fx.Float32) for hv in hs]
                             m0 = isa.v_max3_abs_f32(hs[0], hs[1], hs[2])
                             loc_amax = m0.maximumf(fx.Float32(fmath.absf(hs[3])))
                             amax_16 = isa.permlane_amax_4groups(loc_amax, nonneg=True)
@@ -3261,7 +3350,115 @@ def emit_gemm1_8w_body(
                         lane_div_16 >> fx.Int32(1)
                     )
 
+                    def _emit_inreg_quant_chunk_paired(gi_c: int) -> None:
+                        # Batches b0/b1: one permlane16 swap reduces both batches' rows
+                        # pairwise, one permlane32 swap leaves rows [A, B, A, B], and one
+                        # permlane16 swap broadcasts each scale. Row k writes byte b0+(k&1).
+                        for bp in range_constexpr(NR // 4):
+                            hs_pair = []
+                            loc_pair = []
+                            for j in range_constexpr(2):
+                                b = 2 * bp + j
+                                g0_vec = acc_g_loc[gi_c][2 * b].load()
+                                u0_vec = acc_u_loc[gi_c][2 * b].load()
+                                g1_vec = acc_g_loc[gi_c][2 * b + 1].load()
+                                u1_vec = acc_u_loc[gi_c][2 * b + 1].load()
+                                gs = [
+                                    fx.Float32(g0_vec[v]) for v in range_constexpr(4)
+                                ] + [fx.Float32(g1_vec[v]) for v in range_constexpr(4)]
+                                us = [
+                                    fx.Float32(u0_vec[v]) for v in range_constexpr(4)
+                                ] + [fx.Float32(u1_vec[v]) for v in range_constexpr(4)]
+                                hs = _act_batch_inline(gs, us)
+                                m0 = isa.v_max3_abs_f32(hs[0], hs[1], hs[2])
+                                m1 = isa.v_max3_abs_f32(hs[4], hs[5], hs[6])
+                                m2 = isa.v_max3_abs_f32(hs[3], hs[7], m0)
+                                hs_pair.append(hs)
+                                loc_pair.append(m2.maximumf(m1))
+                            z0, z1 = isa.permlane16_swap_b32(
+                                loc_pair[0].bitcast(fx.Int32),
+                                loc_pair[1].bitcast(fx.Int32),
+                            )
+                            z = z0.bitcast(fx.Float32).maximumf(z1.bitcast(fx.Float32))
+                            w0, w1 = isa.permlane32_swap_b32(
+                                z.bitcast(fx.Int32), z.bitcast(fx.Int32)
+                            )
+                            amax_ab = w0.bitcast(fx.Float32).maximumf(
+                                w1.bitcast(fx.Float32)
+                            )
+                            if const_expr(H_FP8):
+                                e8, sc_ab = isa.e8m0_from_amax_fp8(amax_ab)
+                            else:
+                                e8, sc_ab = isa.e8m0_from_amax_fp4(amax_ab)
+                            sc_ab_i = sc_ab.bitcast(fx.Int32)
+                            s_a, s_b = isa.permlane16_swap_b32(sc_ab_i, sc_ab_i)
+                            for j in range_constexpr(2):
+                                _store_hq_batch(
+                                    gi_c,
+                                    2 * bp + j,
+                                    hs_pair[j],
+                                    [s_a, s_b][j].bitcast(fx.Float32),
+                                )
+                            _lds_st_i8(
+                                hss_lds_base,
+                                fx.Int32(gi_c * 16 * N_GRP32 + 2 * bp)
+                                + (lane_div_16 & fx.Int32(1)),
+                                e8,
+                            )
+
+                    def _store_hq_batch(
+                        gi_c: int, b: int, hs: list[fx.Float32], sc: fx.Float32
+                    ) -> None:
+                        if const_expr(H_FP8):
+                            pk0 = isa.pack_fp8x4_f32(hs[:4], sc)
+                            pk1 = isa.pack_fp8x4_f32(hs[4:], sc)
+                            g32_off = (
+                                fx.Int32(gi_c * 16 * HQ_LDS_ROW_STRIDE)
+                                + (w_in_grp * fx.Int32(NR // 2) + fx.Int32(b))
+                                * fx.Int32(32)
+                                + lane_div_16 * fx.Int32(4)
+                            )
+                            _lds_st_i32(hq_lds_base, g32_off, pk0)
+                            _lds_st_i32(hq_lds_base, g32_off + fx.Int32(16), pk1)
+                        else:
+                            zero_i = fx.Int32(0).ir_value()
+                            sc_ir = fx.Float32(sc).ir_value()
+                            pks = []
+                            for h4 in range_constexpr(2):
+                                pk_ir = rocdl.cvt_scalef32_pk_fp4_f32(
+                                    T.i32,
+                                    zero_i,
+                                    hs[4 * h4].ir_value(),
+                                    hs[4 * h4 + 1].ir_value(),
+                                    sc_ir,
+                                    0,
+                                )
+                                pk_ir = rocdl.cvt_scalef32_pk_fp4_f32(
+                                    T.i32,
+                                    pk_ir,
+                                    hs[4 * h4 + 2].ir_value(),
+                                    hs[4 * h4 + 3].ir_value(),
+                                    sc_ir,
+                                    1,
+                                )
+                                pks.append(fx.Int32(pk_ir))
+                            r0, r1 = isa.permlane16_swap_b32(pks[0], pks[1])
+                            dw = (r1 << fx.Int32(16)) | (r0 & fx.Int32(0xFFFF))
+                            g32_off = (
+                                fx.Int32(gi_c * 16 * HQ_LDS_ROW_STRIDE)
+                                + (w_in_grp * fx.Int32(NR // 2) + fx.Int32(b))
+                                * fx.Int32(16)
+                                + dw_in_4 * fx.Int32(4)
+                            )
+                            _lds_st_i32(hq_lds_base, g32_off, dw)
+
                     def _emit_inreg_quant_chunk(gi_c: int) -> None:
+                        if const_expr(cfg.pair_amax and (NR % 4) == 0):
+                            _emit_inreg_quant_chunk_paired(gi_c)
+                        else:
+                            _emit_inreg_quant_chunk_single(gi_c)
+
+                    def _emit_inreg_quant_chunk_single(gi_c: int) -> None:
                         for b in range_constexpr(NR // 2):
                             g0_vec = acc_g_loc[gi_c][2 * b].load()
                             u0_vec = acc_u_loc[gi_c][2 * b].load()
@@ -3274,8 +3471,6 @@ def emit_gemm1_8w_body(
                                 fx.Float32(u1_vec[v]) for v in range_constexpr(4)
                             ]
                             hs = _act_batch_inline(gs, us)
-                            if const_expr(H_FP8):
-                                hs = [hv.to(fx.BFloat16).to(fx.Float32) for hv in hs]
                             m0 = isa.v_max3_abs_f32(hs[0], hs[1], hs[2])
                             m1 = isa.v_max3_abs_f32(hs[4], hs[5], hs[6])
                             m2 = isa.v_max3_abs_f32(hs[3], hs[7], m0)
@@ -3437,8 +3632,6 @@ def emit_gemm1_8w_body(
                                     gs.append(fx.Float32(g_vec[v]))
                                     us.append(fx.Float32(u_vec[v]))
                             hs = _act_batch_inline(gs, us)
-                            if const_expr(H_FP8):
-                                hs = [hv.to(fx.BFloat16).to(fx.Float32) for hv in hs]
                             for dj in range_constexpr(ACT_BATCH_J):
                                 if const_expr(USE_EPI_XOR_SWIZZLE):
                                     off = fx.Int32(gi_c * 16 * EPI_STRIDE_F32 * 4)
@@ -4648,6 +4841,17 @@ def emit_gemm1_single_tile_lds_8w(
             ) -> list[fx.Float32]:
                 n = len(gs)
                 one = fx.Float32(1.0)
+                if const_expr(cfg.act == "situ_glu" and cfg.situ_b4 and n % 2 == 0):
+                    return _situ_b4_pk(
+                        gs,
+                        us,
+                        fx.Float32(-10.0) * situ_beta1,
+                        clamp_limit,
+                        fx.min(clamp_limit, fx.Float32(12.0) * situ_beta2),
+                        situ_c_g,
+                        situ_c_u,
+                        situ_beta_prod,
+                    )
                 if const_expr(cfg.act == "situ_glu"):
                     gcs = [fx.min(gs[v], clamp_limit) for v in range_constexpr(n)]
                     ucs = [
@@ -4817,10 +5021,6 @@ def emit_gemm1_single_tile_lds_8w(
                                     fx.Float32(u0_vec[v]) for v in range_constexpr(4)
                                 ] + [fx.Float32(u1_vec[v]) for v in range_constexpr(4)]
                                 hs = _act_lds_inline(gs, us)
-                                if const_expr(H_FP8):
-                                    hs = [
-                                        hv.to(fx.BFloat16).to(fx.Float32) for hv in hs
-                                    ]
                                 m0 = isa.v_max3_abs_f32(hs[0], hs[1], hs[2])
                                 m1 = isa.v_max3_abs_f32(hs[4], hs[5], hs[6])
                                 m2 = isa.v_max3_abs_f32(hs[3], hs[7], m0)
@@ -4938,8 +5138,6 @@ def emit_gemm1_single_tile_lds_8w(
                             gs = [fx.Float32(g_vec[v]) for v in range_constexpr(4)]
                             us = [fx.Float32(u_vec[v]) for v in range_constexpr(4)]
                             hs = _act_lds_inline(gs, us)
-                            if const_expr(H_FP8):
-                                hs = [hv.to(fx.BFloat16).to(fx.Float32) for hv in hs]
                             for v in range_constexpr(4):
                                 off = (
                                     row_local * fx.Int32(EPI_STRIDE_F32)
