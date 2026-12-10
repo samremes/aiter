@@ -5608,8 +5608,20 @@ def get_compiled_pipeline(key: PipelineKey) -> dict:
         )
 
     use_bm64 = key.use_bm64 and (not use_small_t_grandpipe)
+    is_a8w8_g1 = (key.a_dtype == "fp8") and (key.w1_dtype == "fp8")
+    e_loc = max(1, key.num_experts_total // max(1, key.ep_size))
+    m_loc_est = (key.t_bucket * key.topk) // max(1, key.ep_size)
+    est_m_tiles_128 = e_loc * max(1, (m_loc_est + e_loc * 128 - 1) // (e_loc * 128))
+    n_slices_192 = (key.inter_dim_loc + 191) // 192
+    use_g1_192 = (
+        is_a8w8_g1
+        and (key.inter_dim_loc > 384)
+        and (est_m_tiles_128 * n_slices_192 >= 8 * cl.NUM_CUS)
+    )
     base_tile_mode = (
-        "small_m" if use_small_t_grandpipe else ("l2_sweep" if use_bm64 else "auto")
+        "small_m"
+        if use_small_t_grandpipe
+        else ("l2_sweep" if use_bm64 else ("m2_nt1_192" if use_g1_192 else "auto"))
     )
     probe_g1_cfg = g1.Gemm1Config(
         model_dim=key.model_dim,

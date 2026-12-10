@@ -109,7 +109,7 @@ def resolve_tile_params(cfg: Gemm1Config) -> dict:
     elif mode == "m2_nt1_192":
         bm_total = 128
         bn_i = min(cfg.inter_dim_loc, 192)
-        w1_aux = isa.AUX_SC0
+        w1_aux = isa.AUX_NONE if is_a8w8 else isa.AUX_SC0
     elif mode == "m2_nt1_256":
         bm_total = 128
         bn_i = min(cfg.inter_dim_loc, 256)
