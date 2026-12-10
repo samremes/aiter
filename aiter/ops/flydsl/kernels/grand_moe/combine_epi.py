@@ -649,13 +649,17 @@ def _issue_partial_8_loads(
     *,
     p_dtype: str,
     aux: int = isa.AUX_SC1,
+    valid=None,
 ):
-    """Issue MUBUF loads for 8 elements (soff=0, voff=row*stride+col) without waiting."""
+    """Issue MUBUF loads for 8 elements (soff=0, voff=row*stride+col) without waiting.
+
+    With ``valid`` given, invalid rows load from DROP_OFF and unpack to zeros.
+    """
     bd_i32 = fx.Int32(bd_win)
+    drop = fx.Int32(cl.DROP_OFF)
     if p_dtype == "fp8":
         voff_p = row_idx * bd_i32 + col_in_win + lane * fx.Int32(8)
-        w0 = isa.buf_load_i32(p_rsrc, voff_p, 0, aux=aux)
-        w1 = isa.buf_load_i32(p_rsrc, voff_p + fx.Int32(4), 0, aux=aux)
+        voff_p1 = voff_p + fx.Int32(4)
         s8_stride = (
             ((bd_i32 // fx.Int32(cl.MX_SCALE_GROUP)) + fx.Int32(15))
             // fx.Int32(16)
@@ -663,12 +667,20 @@ def _issue_partial_8_loads(
         )
         sc_byte_idx = (col_in_win >> fx.Int32(5)) + (lane >> fx.Int32(2))
         voff_s8 = row_idx * s8_stride + (sc_byte_idx >> fx.Int32(2)) * fx.Int32(4)
+        if valid is not None:
+            voff_p = valid.select(voff_p, drop)
+            voff_p1 = valid.select(voff_p1, drop)
+            voff_s8 = valid.select(voff_s8, drop)
+        w0 = isa.buf_load_i32(p_rsrc, voff_p, 0, aux=aux)
+        w1 = isa.buf_load_i32(p_rsrc, voff_p1, 0, aux=aux)
         sc_aux = isa.AUX_SC1 if aux == isa.AUX_SC1_NT else isa.AUX_NONE
         sc_dw = isa.buf_load_i32(s8_rsrc, voff_s8, 0, aux=sc_aux)
         return (w0, w1, sc_dw)
     voff_p = row_idx * (bd_i32 * fx.Int32(2)) + (
         col_in_win + lane * fx.Int32(8)
     ) * fx.Int32(2)
+    if valid is not None:
+        voff_p = valid.select(voff_p, drop)
     return isa.buf_load_v4i32(p_rsrc, voff_p, 0, aux=aux)
 
 
@@ -831,17 +843,28 @@ def _ksum_row_8_elems(
     topk: int,
     p_dtype: str,
     p_streaming_nt: bool = False,
+    row_start_pre: fx.Int32 | None = None,
+    k_cnt_pre: fx.Int32 | None = None,
 ) -> tuple[fx.Float32, ...]:
-    """Runtime k-loop ksum for 1 token row (8 elems/lane) with double-buffered SW pipelining."""
+    """Runtime k-loop ksum for 1 token row (8 elems/lane) with double-buffered SW pipelining.
+
+    ``row_start_pre``/``k_cnt_pre`` reuse a caller's tok_part_off loads (sparse only).
+    """
     p_aux = isa.AUX_SC1_NT if p_streaming_nt else isa.AUX_NT
     row_start = fx.Int32(0)
     k_cnt = fx.Int32(0)
     if tok_part_off_va != fx.Int64(0):
-        row_start = isa.agent_ld_u32(tok_part_off_va + fx.Int64(tok_idx) * fx.Int64(4))
-        row_end = isa.agent_ld_u32(
-            tok_part_off_va + fx.Int64(tok_idx + fx.Int32(1)) * fx.Int64(4)
-        )
-        k_cnt = row_end - row_start
+        if fx.const_expr(row_start_pre is not None):
+            row_start = row_start_pre
+            k_cnt = k_cnt_pre
+        else:
+            row_start = isa.agent_ld_u32(
+                tok_part_off_va + fx.Int64(tok_idx) * fx.Int64(4)
+            )
+            row_end = isa.agent_ld_u32(
+                tok_part_off_va + fx.Int64(tok_idx + fx.Int32(1)) * fx.Int64(4)
+            )
+            k_cnt = row_end - row_start
     else:
         row_start = tok_idx * fx.Int32(topk)
         k_cnt = fx.Int32(topk)
@@ -907,20 +930,27 @@ def _ksum_row_8_elems(
                 vals = _unpack_partial_8_loads(slots_cur[p], lane, p_dtype=p_dtype)
                 for i in fx.range_constexpr(8):
                     acc[i] = acc[i] + vals[i]
-        while j < k_cnt:
-            vals = _load_partial_8_elems(
-                p_rsrc,
-                s8_rsrc,
-                row_start + j,
-                col_in_win,
-                lane,
-                bd_win,
-                p_dtype=p_dtype,
-                aux=p_aux,
-            )
-            for i in fx.range_constexpr(8):
-                acc[i] = acc[i] + vals[i]
-            j = j + fx.Int32(1)
+        # Tail (< pipe partials) as one predicated batch: 1 round trip instead of k_cnt - j
+        if j < k_cnt:
+            slots_tail = [
+                _issue_partial_8_loads(
+                    p_rsrc,
+                    s8_rsrc,
+                    row_start + j + fx.Int32(p),
+                    col_in_win,
+                    lane,
+                    bd_win,
+                    p_dtype=p_dtype,
+                    aux=p_aux,
+                    valid=(j + fx.Int32(p)) < k_cnt,
+                )
+                for p in fx.range_constexpr(pipe - 1)
+            ]
+            isa.wait_vmcnt(0)
+            for p in fx.range_constexpr(pipe - 1):
+                vals = _unpack_partial_8_loads(slots_tail[p], lane, p_dtype=p_dtype)
+                for i in fx.range_constexpr(8):
+                    acc[i] = acc[i] + vals[i]
     return tuple(acc)
 
 
@@ -1897,10 +1927,12 @@ def emit_ksum_and_send_win_8w(
 
                         # Direct-copy fast path for k_cnt == 1 when (p_dtype, wire_format) matches
                         did_fast = fx.Int32(0)
-                        if fx.const_expr(  # noqa: SIM102
-                            (cfg.p_dtype == "fp8" and cfg.wire_format == "mxfp8")
-                            or (cfg.p_dtype == "bf16" and cfg.wire_format == "bf16")
-                        ):
+                        fast_cfg = (
+                            cfg.p_dtype == "fp8" and cfg.wire_format == "mxfp8"
+                        ) or (cfg.p_dtype == "bf16" and cfg.wire_format == "bf16")
+                        rs_pre = fx.Int32(0)
+                        kc_pre = fx.Int32(0)
+                        if fx.const_expr(fast_cfg):  # noqa: SIM102
                             if v_tok & (tok_part_off_va != fx.Int64(0)):
                                 rs = isa.agent_ld_u32(
                                     tok_part_off_va + fx.Int64(t_tok) * fx.Int64(4)
@@ -1909,6 +1941,8 @@ def emit_ksum_and_send_win_8w(
                                     tok_part_off_va
                                     + fx.Int64(t_tok + fx.Int32(1)) * fx.Int64(4)
                                 )
+                                rs_pre = rs
+                                kc_pre = re_ - rs
                                 if (re_ - rs) == fx.Int32(1):
                                     if fx.const_expr(cfg.p_dtype == "bf16"):
                                         voff_cp = rs * (bd_rt * fx.Int32(2)) + (
@@ -1996,6 +2030,8 @@ def emit_ksum_and_send_win_8w(
                                         topk=cfg.topk,
                                         p_dtype=cfg.p_dtype,
                                         p_streaming_nt=cfg.p_streaming_nt,
+                                        row_start_pre=rs_pre if fast_cfg else None,
+                                        k_cnt_pre=kc_pre if fast_cfg else None,
                                     )
                                 )
                             else:
@@ -6837,9 +6873,7 @@ def emit_direct_p2p_owner_reduce_8w(
     active = r_local < fx.Int32(rows_per_wg)
 
     slot = epoch_i32 & fx.Int32(1)
-    slot_base_va = direct_comb_me_va + fx.Int64(slot) * fx.Int64(
-        direct_comb_slot_bytes
-    )
+    slot_base_va = direct_comb_me_va + fx.Int64(slot) * fx.Int64(direct_comb_slot_bytes)
     fp8_rsrc = isa.buf_rsrc(slot_base_va, fx.Int32(direct_comb_s8_off))
     s8_rsrc = isa.buf_rsrc(
         slot_base_va + fx.Int64(direct_comb_s8_off),
