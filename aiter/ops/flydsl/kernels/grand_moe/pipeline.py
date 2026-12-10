@@ -68,6 +68,7 @@ class PipelineKey:
     t_bucket: int = 16384
     trace_phases: bool = False
     direct_p2p_combine: bool = False
+    use_bm64: bool = False
 
 
 _PIPELINE_CACHE: dict[PipelineKey, dict] = {}
@@ -5606,7 +5607,10 @@ def get_compiled_pipeline(key: PipelineKey) -> dict:
             i_loc_bytes_per_row=h_row_bytes,
         )
 
-    base_tile_mode = "small_m" if use_small_t_grandpipe else "auto"
+    use_bm64 = key.use_bm64 and (not use_small_t_grandpipe)
+    base_tile_mode = (
+        "small_m" if use_small_t_grandpipe else ("l2_sweep" if use_bm64 else "auto")
+    )
     probe_g1_cfg = g1.Gemm1Config(
         model_dim=key.model_dim,
         inter_dim_loc=key.inter_dim_loc,
@@ -5626,7 +5630,9 @@ def get_compiled_pipeline(key: PipelineKey) -> dict:
     n_slices_g1 = (key.inter_dim_loc + bn_i_g1 - 1) // bn_i_g1
     block_m_sort = 32 if use_small_t_grandpipe else 64
     gemm2_bm = (
-        32 if use_small_t_grandpipe else (128 if key.inter_dim_loc >= 640 else 64)
+        32
+        if use_small_t_grandpipe
+        else (64 if use_bm64 else (128 if key.inter_dim_loc >= 640 else 64))
     )
 
     use_disp_inbox = (
@@ -6859,6 +6865,15 @@ def run_grand_moe_pipeline(
     if use_direct_p2p:
         ctx.ensure_direct_comb_ipc()
 
+    use_bm64 = (
+        (not small_t_fused_lds_h)
+        and (a_dtype == "fp8")
+        and (w1_dtype == "fp8")
+        and (w2_dtype == "fp8")
+        and (ctx.i_loc >= 640)
+        and (t_global * ctx.topk <= 48 * ctx.num_experts_total)
+    )
+
     key = PipelineKey(
         model_dim=ctx.model_dim,
         inter_dim_loc=ctx.i_loc,
@@ -6896,6 +6911,7 @@ def run_grand_moe_pipeline(
         t_bucket=t_bucket,
         trace_phases=(os.environ.get("GRAND_MOE_PHASE_TRACE", "0") == "1"),
         direct_p2p_combine=use_direct_p2p,
+        use_bm64=use_bm64,
     )
     bundle = get_compiled_pipeline(key)
     cur_stream = _ts.current_stream_arg(x.device)
