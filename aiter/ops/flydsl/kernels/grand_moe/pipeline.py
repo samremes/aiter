@@ -3200,6 +3200,12 @@ def _compile_grandpipe_persistent_wrapper(
         + ("_pt1" if trace_phases else "")
         + ("_sb4" if gemm1_cfg.situ_b4 else "")
         + ("_pam" if gemm1_cfg.pair_amax else "")
+        + ("_g1tm" if gemm1_cfg.tile_major else "")
+        + (
+            f"_io{gemm2_cfg.item_ovh_base_q12}x{gemm2_cfg.item_ovh_tok_q12}"
+            if gemm2_cfg.item_ovh_base_q12
+            else ""
+        )
     )
 
     @flyc.kernel(name=kname, known_block_size=[cl.BLOCK_THREADS, 1, 1])
@@ -3500,6 +3506,7 @@ def _compile_grandpipe_persistent_wrapper(
                     direct_comb_s8_off=_p2_64(cl.CA_DIRECT_COMB_S8_OFF),
                     direct_comb_orig_row_off=_p2_64(cl.CA_DIRECT_COMB_ORIG_ROW_OFF),
                     l_rows_i32=l_rows_i32,
+                    t_global_i32=t_global_i32,
                 )
                 isa.wait_vmcnt(0)
                 _grid_barrier_256(
@@ -5657,6 +5664,23 @@ def get_compiled_pipeline(key: PipelineKey) -> dict:
     use_disp_inbox = (
         (use_grandpipe or use_small_t_grandpipe) and (world > 1) and key.input_sp
     )
+    # Tile-major GEMM1 lets streamed GEMM2 start on whole M-tiles early; with several M-tiles
+    # per expert, slice-major keeps the expert's W1 slice L2-resident across them instead.
+    g1_tile_major = (
+        use_hrdy_stream and (key.ep_size > 1) and (m_loc_est <= e_loc * bm_gemm1)
+    )
+    # dp2p GEMM2 per-item overhead (claim, m-group load, remote-store drain) in W2-stream
+    # bytes, fitted on EP4 D4608 sweeps: ~104 KiB per item + ~1.6 KB per routed tile row.
+    g2_ovh_base_q12 = 0
+    g2_ovh_tok_q12 = 0
+    if key.direct_p2p_combine:
+        g2_sub_w2_bytes = (
+            256 * key.inter_dim_loc * (1 if key.w2_dtype == "fp8" else 0.5)
+        )
+        g2_ovh_base_q12 = round(4096 * 106496 / g2_sub_w2_bytes)
+        g2_ovh_tok_q12 = round(
+            4096 * 1600 * key.topk / max(1, key.ep_size) / g2_sub_w2_bytes
+        )
     if world > 1 and key.input_sp:
         g1_x_aux = isa.AUX_SC0 if use_disp_inbox else isa.AUX_SC1
         g1_xs_aux = isa.AUX_SC0 if use_disp_inbox else isa.AUX_SC1
@@ -5684,6 +5708,7 @@ def get_compiled_pipeline(key: PipelineKey) -> dict:
         is_guinterleave=key.is_guinterleave,
         situ_b4=key.situ_b4,
         pair_amax=key.pair_amax,
+        tile_major=g1_tile_major,
     )
 
     gemm2_cfg = g2.Gemm2Config(
@@ -5717,6 +5742,8 @@ def get_compiled_pipeline(key: PipelineKey) -> dict:
         n_prod_g1=cl.NUM_CUS,
         direct_p2p_combine=key.direct_p2p_combine,
         world=world,
+        item_ovh_base_q12=g2_ovh_base_q12,
+        item_ovh_tok_q12=g2_ovh_tok_q12,
     )
 
     prenorm_win_int4_ag = (

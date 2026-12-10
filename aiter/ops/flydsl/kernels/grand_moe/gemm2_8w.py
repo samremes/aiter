@@ -39,6 +39,10 @@ class Gemm2Config:
     n_prod_g1: int = 256
     direct_p2p_combine: bool = False
     world: int = 1
+    # Per-item overhead (claim, m-group load, end-of-item store drain) for the subtile
+    # split chooser, in 1/4096 subtile: base + t_global * per_tok / tiles. 0 = ignore.
+    item_ovh_base_q12: int = 0
+    item_ovh_tok_q12: int = 0
 
 
 def resolve_gemm2_mode(cfg: Gemm2Config) -> str:
@@ -1802,17 +1806,27 @@ def _choose_subtile_split(
     total_tiles_i32: fx.Int32,
     n_subtiles_rt: fx.Int32,
     gx_u: fx.Uint32,
+    item_ovh_q12: fx.Int32 | None = None,
 ) -> tuple[fx.Int32, fx.Int32, fx.Int32]:
-    # Choose largest sub_step in {n_subtiles_rt, 4, 2, 1} minimizing sub_step * ceil(work / grid_x)
+    # Choose largest sub_step in {n_subtiles_rt, 4, 2, 1} minimizing
+    # (sub_step + item_overhead) * ceil(work / grid_x); overhead in 1/4096 subtile.
+    def _cost(n_items_u: fx.Uint32, step) -> fx.Uint32:
+        rounds = (n_items_u + gx_u - fx.Uint32(1)) // gx_u
+        if const_expr(item_ovh_q12 is not None):
+            return rounds * (
+                fx.Uint32(step) * fx.Uint32(4096) + fx.Uint32(item_ovh_q12)
+            )
+        if const_expr(isinstance(step, int) and step == 1):
+            return rounds
+        return rounds * fx.Uint32(step)
+
     sub_step_l = n_subtiles_rt
     n_splits_l = fx.Int32(1)
-    best_cost_l = (
-        (fx.Uint32(total_tiles_i32) + gx_u - fx.Uint32(1)) // gx_u
-    ) * fx.Uint32(n_subtiles_rt)
+    best_cost_l = _cost(fx.Uint32(total_tiles_i32), n_subtiles_rt)
     if (n_subtiles_rt >= fx.Int32(8)) & ((n_subtiles_rt & fx.Int32(3)) == fx.Int32(0)):
         ns4 = n_subtiles_rt.shrui(fx.Int32(2))
         w4 = fx.Uint32(total_tiles_i32) * fx.Uint32(ns4)
-        c4 = ((w4 + gx_u - fx.Uint32(1)) // gx_u) * fx.Uint32(4)
+        c4 = _cost(w4, 4)
         if c4 < best_cost_l:
             best_cost_l = c4
             sub_step_l = fx.Int32(4)
@@ -1820,7 +1834,7 @@ def _choose_subtile_split(
     if (n_subtiles_rt >= fx.Int32(4)) & ((n_subtiles_rt & fx.Int32(1)) == fx.Int32(0)):
         ns2 = n_subtiles_rt.shrui(fx.Int32(1))
         w2 = fx.Uint32(total_tiles_i32) * fx.Uint32(ns2)
-        c2 = ((w2 + gx_u - fx.Uint32(1)) // gx_u) * fx.Uint32(2)
+        c2 = _cost(w2, 2)
         if c2 < best_cost_l:
             best_cost_l = c2
             sub_step_l = fx.Int32(2)
@@ -1828,7 +1842,7 @@ def _choose_subtile_split(
     if n_subtiles_rt >= fx.Int32(2):
         ns1 = n_subtiles_rt
         w1 = fx.Uint32(total_tiles_i32) * fx.Uint32(ns1)
-        c1 = (w1 + gx_u - fx.Uint32(1)) // gx_u
+        c1 = _cost(w1, 1)
         if c1 < best_cost_l:
             best_cost_l = c1
             sub_step_l = fx.Int32(1)
@@ -1879,6 +1893,7 @@ def _emit_mode_c2_or_c3(
     direct_comb_s8_off: fx.Int64 | int = 0,
     direct_comb_orig_row_off: fx.Int64 | int = 0,
     l_rows_i32: fx.Int32 | int = 0,
+    t_global_i32: fx.Int32 | None = None,
 ) -> None:
     tid = fx.Int32(gpu.thread_id("x"))
     lds_base_i32 = isa._uni_i32(lds_base_i32)
@@ -4081,8 +4096,22 @@ def _emit_mode_c2_or_c3(
                             ns0 = isa._uni_i32(sp_h * sub_h + s_in_c * sub_t)
                             ns1 = isa._uni_i32(ns0 + sub_t)
         else:
+            item_ovh_q12 = None
+            if const_expr(cfg.item_ovh_base_q12 > 0 and t_global_i32 is not None):
+                tiles_nz_g2 = fx.Uint32(
+                    (total_g2_tiles_i32 > fx.Int32(0)).select(
+                        total_g2_tiles_i32, fx.Int32(1)
+                    )
+                )
+                item_ovh_q12 = isa._uni_i32(
+                    fx.Int32(cfg.item_ovh_base_q12)
+                    + fx.Int32(
+                        fx.Uint32(t_global_i32 * fx.Int32(cfg.item_ovh_tok_q12))
+                        // tiles_nz_g2
+                    )
+                )
             sub_step, n_splits, total_work_g2 = _choose_subtile_split(
-                total_g2_tiles_i32, n_subtiles_rt, gx_u
+                total_g2_tiles_i32, n_subtiles_rt, gx_u, item_ovh_q12
             )
             gx_i32 = fx.Int32(gx_u)
             batch_w0 = isa._uni_i32(
@@ -4371,6 +4400,7 @@ def emit_gemm2_win_8w_body(
     direct_comb_s8_off: fx.Int64 | int = 0,
     direct_comb_orig_row_off: fx.Int64 | int = 0,
     l_rows_i32: fx.Int32 | int = 0,
+    t_global_i32: fx.Int32 | None = None,
 ) -> None:
     """Emit 1x8-wave GEMM2 window body (Mode C1, C2, or C3)."""
     _ = sorted_eids_va
@@ -4459,6 +4489,7 @@ def emit_gemm2_win_8w_body(
                     direct_comb_s8_off=direct_comb_s8_off,
                     direct_comb_orig_row_off=direct_comb_orig_row_off,
                     l_rows_i32=l_rows_i32,
+                    t_global_i32=t_global_i32,
                 )
 
         if const_expr(publish_win_ready):

@@ -47,6 +47,9 @@ class Gemm1Config:
     situ_b4: bool = False
     # In-register H quant: reduce two 8-value batches' 32-group amax together.
     pair_amax: bool = False
+    # Per-XCD work order: all N slices of an M-tile before the next M-tile, so streamed
+    # H-ready tiles complete progressively (pays off when each expert is one M-tile).
+    tile_major: bool = False
 
 
 def _situ_b4_pk(
@@ -686,6 +689,10 @@ def emit_gemm1_8w_body(
             rm = total_m_tiles & fx.Int32(cl.XCD_COUNT - 1)
             xcd_m_start = cur_xcd * qm + (cur_xcd < rm).select(cur_xcd, rm)
             xcd_m_len = qm + (cur_xcd < rm).select(fx.Int32(1), fx.Int32(0))
+            if const_expr(cfg.tile_major):
+                ns_loc = off % fx.Int32(N_SLICES)
+                mt_loc = xcd_m_start + off // fx.Int32(N_SLICES)
+                return (mt_loc << fx.Int32(8)) | ns_loc
             safe_mlen = (xcd_m_len > fx.Int32(0)).select(xcd_m_len, fx.Int32(1))
             ns_loc = off // safe_mlen
             mt_loc = xcd_m_start + (off % safe_mlen)
