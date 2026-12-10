@@ -325,6 +325,7 @@ def select_bd_windows(
     *,
     inter_dim_loc: int | None = None,
     ep_size: int = 1,
+    tp_size: int = 1,
     topk: int = 16,
     p_elem_bytes: int = 1,
     i_loc_bytes_per_row: int = 0,
@@ -375,6 +376,14 @@ def select_bd_windows(
             m_part_est * (w0 + w1) * p_elem_bytes + h_bytes_est <= mall_budget
             and m_part_est * max(w0, w1) * p_elem_bytes <= 0x7FFF0000
         )
+
+    if ep_size == 4 and tp_size == 1 and model_dim == 4608:
+        # Measured EP4 (TP1): a 512-wide last window shortens the exposed final
+        # ksum + SDMA tail, and at T >= 8k narrower leading windows shorten the
+        # GEMM2 head; 1536-wide pairs win at T=32k despite the MALL estimate.
+        if num_tokens <= 4096:
+            return 2560, 3, (2560, 1536, 512)
+        return 1536, 4, (1536, 1536, 1024, 512)
 
     if ep_size >= 4:
         if model_dim == 5120 and _fits_mall(2560, 2560):

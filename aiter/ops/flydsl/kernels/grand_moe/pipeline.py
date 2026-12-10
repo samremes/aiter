@@ -5603,6 +5603,7 @@ def get_compiled_pipeline(key: PipelineKey) -> dict:
             small_t_fused=use_small_t_grandpipe,
             inter_dim_loc=key.inter_dim_loc,
             ep_size=key.ep_size,
+            tp_size=key.tp_size,
             topk=key.topk,
             p_elem_bytes=p_elem_bytes,
             i_loc_bytes_per_row=h_row_bytes,
@@ -5773,6 +5774,8 @@ def get_compiled_pipeline(key: PipelineKey) -> dict:
 
     if key.direct_p2p_combine:
         k_g2 = cl.CUS_PER_XCD
+    elif key.ep_size == 4 and key.tp_size == 1 and key.model_dim == 4608:
+        k_g2 = 20
     elif key.ep_size >= 4 or key.ep_size == 2:
         k_g2 = 24
     elif key.topk >= 12:
@@ -6862,9 +6865,18 @@ def run_grand_moe_pipeline(
     if env_direct_p2p == "0":
         use_direct_p2p = False
     else:
+        # EP4 TP1 D4608 (Inkling-2-Small): one all-CU window + direct P2P combine beats the
+        # windowed SDMA pipeline up to T_global=2048 for A4W4 (-2..-10%) and 3072 for A8W8
+        # (-4..-7%); it loses beyond (A4W4 +2% at 3072, A8W8 +4% at 4096).
+        ep4_small_t_p2p = (
+            ctx.ep_size == 4
+            and ctx.tp_size == 1
+            and ctx.model_dim == 4608
+            and t_global <= (3072 if a_dtype == "fp8" else 2048)
+        )
         use_direct_p2p = (
             (world > 1)
-            and (ctx.ep_size >= 8 or env_direct_p2p == "1")
+            and (ctx.ep_size >= 8 or env_direct_p2p == "1" or ep4_small_t_p2p)
             and (ctx.ep_size > 1)
             and (ctx.topk <= 8)
             and (epi_mode == "raw_bf16")
