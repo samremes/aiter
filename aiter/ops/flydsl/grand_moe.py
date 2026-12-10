@@ -192,7 +192,13 @@ class GrandMoeContext:
         self.disp_pay_total_bytes = 2 * self.disp_slot_bytes
         self.comb_slot0_off = cl.FLAG_REGION_BYTES
         self.ag_slot0_off = self.comb_slot0_off + 2 * self.comb_slot_bytes
-        self.ipc_total_bytes = self.ag_slot0_off + 2 * self.ag_slot_bytes
+        self.halo_slot_bytes = (
+            _align_4k(cl.MAX_HALO_ROWS * model_dim * 2) if world > 1 else 0
+        )
+        self.halo_slot0_off = self.ag_slot0_off + 2 * self.ag_slot_bytes
+        self.ipc_total_bytes = (
+            self.halo_slot0_off + cl.HALO_SLOTS * self.halo_slot_bytes
+        )
 
         self._closed = False
         self._peer_ipc_handles: list[int] = []
@@ -886,6 +892,7 @@ def grand_moe(
     eps: float = 1e-6,
     unit_offset_norm: bool = False,
     gate_mode: str = "separated",
+    halo_rows: int = 0,
     tp2_relays: int = 0,
     relay_devices: tuple[int, ...] | None = None,
     t_global: int | None = None,
@@ -897,6 +904,11 @@ def grand_moe(
     if gate_mode not in ("separated", "interleave"):
         raise ValueError(
             f"Unsupported gate_mode={gate_mode!r}; expected 'separated' or 'interleave'"
+        )
+    halo_rows = int(halo_rows)
+    if halo_rows < 0 or halo_rows > cl.MAX_HALO_ROWS:
+        raise ValueError(
+            f"halo_rows={halo_rows} out of supported range [0, {cl.MAX_HALO_ROWS}]"
         )
     is_guinterleave = gate_mode == "interleave"
 
@@ -975,18 +987,31 @@ def grand_moe(
         padded_rows = eff_t_global
         out_rows = eff_t_global
 
+    use_halo = halo_rows > 0 and world > 1
+    if halo_rows > 0:
+        if not output_sp:
+            raise ValueError("halo_rows > 0 requires output_sp=True")
+        if out_dtype != "bf16" or epi_mode != "raw_bf16":
+            raise ValueError(
+                f"halo_rows > 0 requires out_dtype='bf16' and epi_mode='raw_bf16', "
+                f"got out_dtype={out_dtype!r}, epi_mode={epi_mode!r}"
+            )
+        if valid_rows < halo_rows:
+            raise ValueError(f"halo_rows={halo_rows} exceeds valid_rows={valid_rows}")
+
+    alloc_out_rows = out_rows + halo_rows if use_halo else out_rows
     if out is None:
         if out_dtype == "bf16":
             out = torch.empty(
-                (out_rows, model_dim), dtype=torch.bfloat16, device=x.device
+                (alloc_out_rows, model_dim), dtype=torch.bfloat16, device=x.device
             )
         elif out_dtype == "fp8":
             out = torch.empty(
-                (out_rows, model_dim), dtype=torch.float8_e4m3fn, device=x.device
+                (alloc_out_rows, model_dim), dtype=torch.float8_e4m3fn, device=x.device
             )
         elif out_dtype == "fp4":
             out = torch.empty(
-                (out_rows, model_dim // 2), dtype=torch.uint8, device=x.device
+                (alloc_out_rows, model_dim // 2), dtype=torch.uint8, device=x.device
             )
         else:
             raise ValueError(f"Unsupported out_dtype={out_dtype!r}")
@@ -1000,6 +1025,13 @@ def grand_moe(
         out_scale = torch.empty(
             (out_rows, model_dim // 32), dtype=torch.uint8, device=x.device
         )
+
+    if use_halo:
+        out_block_view = (
+            out[:out_rows] if ctx.rank == 0 else out[halo_rows : halo_rows + out_rows]
+        )
+    else:
+        out_block_view = out
 
     _pipe.run_grand_moe_pipeline(
         ctx,
@@ -1029,10 +1061,18 @@ def grand_moe(
         eps=eps,
         unit_offset_norm=unit_offset_norm,
         is_guinterleave=is_guinterleave,
-        out=out,
+        out=out_block_view,
         residual_out=residual_out,
         out_scale=out_scale,
     )
+
+    if use_halo:
+        _pipe.run_sp_halo_exchange(
+            ctx,
+            out,
+            valid_rows=valid_rows,
+            halo_rows=halo_rows,
+        )
 
     return GrandMoeResult(
         out=out,

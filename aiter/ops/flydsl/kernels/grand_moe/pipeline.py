@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from typing import Any
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -1518,7 +1519,7 @@ def _emit_clear_next_ctrl_and_inc_epoch(
             ctrl_slot_va + fx.Int64(done_word_offset * 4), fx.Int32(1)
         )
         if (wg_done + fx.Int32(1)) == grid_x:
-            if fx.const_expr(output_sp and world > 1):
+            if fx.const_expr(world > 1):
                 epoch_u64 = fx.Int64(fx.Uint32(epoch_i32))
                 flag_off = fx.Int64(
                     cl.flag_byte_offset(cl.PH_DISP_CNT, 1, 0)
@@ -7236,5 +7237,188 @@ def run_grand_moe_pipeline(
         return
     bundle["grandpipe"](
         ctx.call_args_tab.data_ptr(),
+        stream=cur_stream,
+    )
+
+
+_SP_HALO_CACHE: dict[tuple[int, int, int, int, int], Any] = {}
+
+
+def _compile_sp_halo_exchange_kernel(
+    world: int,
+    model_dim: int,
+    halo_rows: int,
+    halo_slot0_off: int,
+    halo_slot_bytes: int,
+):
+    """1-WG CU-P2P IPC boundary halo exchange for SP windows (S + halo_rows, model_dim).
+
+    Matches SGLang's Inkling2 SP window convention bit-for-bit with zero NCCL:
+    - rank 0 owns out[0 : valid_rows]; receives rank 1's first halo_rows into out[valid_rows : valid_rows + halo_rows].
+    - rank r > 0 owns out[halo_rows : halo_rows + valid_rows]; receives rank r-1's last halo_rows into out[0 : halo_rows].
+    """
+    row_bytes = model_dim * 2
+    halo_bytes = halo_rows * row_bytes
+    n_v4 = halo_bytes // 16
+    kname = (
+        f"gm_sp_halo_W{world}_D{model_dim}_H{halo_rows}"
+        f"_o{halo_slot0_off}_s{halo_slot_bytes}"
+    )
+
+    @flyc.kernel(name=kname, known_block_size=[cl.BLOCK_THREADS, 1, 1])
+    def _halo_kernel(
+        out_va: fx.Int64,
+        ipc_me_va: fx.Int64,
+        peer_ipc_tab_va: fx.Int64,
+        epoch_va: fx.Int64,
+        err_va: fx.Int64,
+        valid_rows_i32: fx.Int32,
+        rank_i32: fx.Int32,
+    ):
+        tid = fx.Int32(gpu.thread_id("x"))
+        wave = tid >> fx.Int32(6)
+        lane = tid & fx.Int32(63)
+
+        # GrandPipe just incremented *epoch_va; use the completed call's epoch.
+        epoch_i32 = isa._uni_i32(isa.agent_ld_u32(epoch_va)) - fx.Int32(1)
+        epoch_u64 = fx.Int64(fx.Uint32(epoch_i32))
+        slot = epoch_i32 & fx.Int32(cl.HALO_SLOTS - 1)
+        halo_off = fx.Int64(halo_slot0_off) + fx.Int64(slot) * fx.Int64(halo_slot_bytes)
+
+        # 1. Push last halo_rows of own block to rank + 1 (if rank < world - 1).
+        if rank_i32 < fx.Int32(world - 1):
+            src_row = (rank_i32 == fx.Int32(0)).select(
+                valid_rows_i32 - fx.Int32(halo_rows), valid_rows_i32
+            )
+            src_va = out_va + fx.Int64(src_row) * fx.Int64(row_bytes)
+            dst_ipc_va = isa.agent_ld_u64(
+                peer_ipc_tab_va + fx.Int64(rank_i32 + fx.Int32(1)) * fx.Int64(8)
+            )
+            src_rsrc = isa.buf_rsrc(src_va, fx.Int32(halo_bytes))
+            dst_rsrc = isa.buf_rsrc(dst_ipc_va + halo_off, fx.Int32(halo_bytes))
+            idx = tid
+            while idx < fx.Int32(n_v4):
+                v4 = isa.buf_load_v4i32(
+                    src_rsrc, idx * fx.Int32(16), 0, aux=isa.AUX_SC1
+                )
+                isa.wait_vmcnt(0)
+                isa.buf_store_v4i32(
+                    v4, dst_rsrc, idx * fx.Int32(16), 0, aux=isa.AUX_SYS
+                )
+                idx = idx + fx.Int32(cl.BLOCK_THREADS)
+            isa.wait_vmcnt(0)
+            isa.s_barrier()
+            if tid == fx.Int32(0):
+                flag_off = fx.Int64(
+                    cl.flag_byte_offset(cl.PH_DISP_CNT, cl.PH_SP_HALO_SUB_IDX, 0)
+                ) + fx.Int64(rank_i32) * fx.Int64(8)
+                isa.sys_st_u64(dst_ipc_va + flag_off, epoch_u64)
+
+        # 2. Rank 1 also pushes first halo_rows of its own block to rank 0.
+        if rank_i32 == fx.Int32(1):
+            src_va0 = out_va + fx.Int64(halo_rows * row_bytes)
+            dst_ipc0_va = isa.agent_ld_u64(peer_ipc_tab_va)
+            src_rsrc0 = isa.buf_rsrc(src_va0, fx.Int32(halo_bytes))
+            dst_rsrc0 = isa.buf_rsrc(dst_ipc0_va + halo_off, fx.Int32(halo_bytes))
+            idx = tid
+            while idx < fx.Int32(n_v4):
+                v4 = isa.buf_load_v4i32(
+                    src_rsrc0, idx * fx.Int32(16), 0, aux=isa.AUX_SC1
+                )
+                isa.wait_vmcnt(0)
+                isa.buf_store_v4i32(
+                    v4, dst_rsrc0, idx * fx.Int32(16), 0, aux=isa.AUX_SYS
+                )
+                idx = idx + fx.Int32(cl.BLOCK_THREADS)
+            isa.wait_vmcnt(0)
+            isa.s_barrier()
+            if tid == fx.Int32(0):
+                flag_off0 = fx.Int64(
+                    cl.flag_byte_offset(cl.PH_DISP_CNT, cl.PH_SP_HALO_SUB_IDX, 1)
+                )
+                isa.sys_st_u64(dst_ipc0_va + flag_off0, epoch_u64)
+
+        # 3. Wait for neighbor (rank 1 for rank 0; rank - 1 for rank > 0) and pull into local out.
+        src_peer = (rank_i32 == fx.Int32(0)).select(fx.Int32(1), rank_i32 - fx.Int32(1))
+        if wave == fx.Int32(0):
+            sdma.wait_ipc_flags_sys(
+                ipc_me_va,
+                cl.PH_DISP_CNT,
+                cl.PH_SP_HALO_SUB_IDX,
+                rank_i32,
+                epoch_i32,
+                world,
+                lane,
+                err_va,
+                include_self=False,
+                active_peer_mask=fx.Int32(1) << src_peer,
+            )
+        isa.s_barrier()
+        dst_row = (rank_i32 == fx.Int32(0)).select(valid_rows_i32, fx.Int32(0))
+        local_dst_va = out_va + fx.Int64(dst_row) * fx.Int64(row_bytes)
+        in_rsrc = isa.buf_rsrc(ipc_me_va + halo_off, fx.Int32(halo_bytes))
+        out_rsrc = isa.buf_rsrc(local_dst_va, fx.Int32(halo_bytes))
+        idx = tid
+        while idx < fx.Int32(n_v4):
+            v4 = isa.buf_load_v4i32(in_rsrc, idx * fx.Int32(16), 0, aux=isa.AUX_SYS)
+            isa.wait_vmcnt(0)
+            isa.buf_store_v4i32(v4, out_rsrc, idx * fx.Int32(16), 0, aux=isa.AUX_SC1)
+            idx = idx + fx.Int32(cl.BLOCK_THREADS)
+        isa.wait_vmcnt(0)
+
+    @flyc.jit
+    def _launch(
+        out_va: fx.Int64,
+        ipc_me_va: fx.Int64,
+        peer_ipc_tab_va: fx.Int64,
+        epoch_va: fx.Int64,
+        err_va: fx.Int64,
+        valid_rows_i32: fx.Int32,
+        rank_i32: fx.Int32,
+        stream: fx.Stream = _DEFAULT_STREAM,
+    ):
+        _halo_kernel(
+            out_va,
+            ipc_me_va,
+            peer_ipc_tab_va,
+            epoch_va,
+            err_va,
+            valid_rows_i32,
+            rank_i32,
+        ).launch(grid=(1, 1, 1), block=(cl.BLOCK_THREADS, 1, 1), stream=stream)
+
+    return isa.fast_launcher(_launch)
+
+
+def run_sp_halo_exchange(
+    ctx: Any,
+    out: torch.Tensor,
+    *,
+    valid_rows: int,
+    halo_rows: int,
+) -> None:
+    """Exchange SP boundary halo rows directly over GrandMoE's peer IPC arena (zero NCCL)."""
+    if halo_rows <= 0 or ctx.world <= 1:
+        return
+    rk = (
+        ctx.world,
+        ctx.model_dim,
+        halo_rows,
+        ctx.halo_slot0_off,
+        ctx.halo_slot_bytes,
+    )
+    fn = _SP_HALO_CACHE.get(rk)
+    if fn is None:
+        fn = _compile_sp_halo_exchange_kernel(*rk)
+        _SP_HALO_CACHE[rk] = fn
+    cur_stream = _ts.current_stream_arg(out.device)
+    fn(
+        out.data_ptr(),
+        ctx.ipc_me_va,
+        ctx.peer_ipc_tab.data_ptr(),
+        ctx.epoch_buf.data_ptr(),
+        ctx.err_va,
+        int(valid_rows),
+        int(ctx.rank),
         stream=cur_stream,
     )

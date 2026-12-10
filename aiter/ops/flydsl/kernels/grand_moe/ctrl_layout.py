@@ -192,6 +192,7 @@ CA_TRACK2_BASE = 96  # 96..127 reserved for Track 2
 CA_DISP_PAY_ME = CA_TRACK2_BASE + 0
 CA_PEER_DISP_PAY_TAB = CA_TRACK2_BASE + 1
 
+
 # ---------------------------------------------------------------------------
 # Frozen disp_inbox SoA Plane Offsets (for CUDAGraph-safe device-epoch parity)
 #
@@ -236,6 +237,9 @@ MAX_IPC_SUB_IDX = 128
 MAX_WORLD_RANKS = 8
 N_AG_BANDS = 4
 PH_COMB_1HOP_BAND_BASE = 64
+PH_SP_HALO_SUB_IDX = 3
+MAX_HALO_ROWS = 8
+HALO_SLOTS = 4
 
 IPC_EPOCH_FLAGS_BASE = 0
 IPC_DISP_COUNTS_BASE = 49_152
