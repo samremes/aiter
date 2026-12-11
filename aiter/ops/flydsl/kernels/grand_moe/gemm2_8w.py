@@ -1827,6 +1827,7 @@ def _choose_subtile_split(
     gx_u: fx.Uint32,
     item_ovh_q12: fx.Int32 | None = None,
     even_only: bool = False,
+    ragged4: bool = False,
 ) -> tuple[fx.Int32, fx.Int32, fx.Int32]:
     # Choose largest sub_step in {n_subtiles_rt, 4, 2, 1} minimizing
     # (sub_step + item_overhead) * ceil(work / grid_x); overhead in 1/4096 subtile.
@@ -1843,8 +1844,12 @@ def _choose_subtile_split(
     sub_step_l = n_subtiles_rt
     n_splits_l = fx.Int32(1)
     best_cost_l = _cost(fx.Uint32(total_tiles_i32), n_subtiles_rt)
-    if (n_subtiles_rt >= fx.Int32(8)) & ((n_subtiles_rt & fx.Int32(3)) == fx.Int32(0)):
-        ns4 = n_subtiles_rt.shrui(fx.Int32(2))
+    if (n_subtiles_rt >= fx.Int32(8)) & (
+        ((n_subtiles_rt & fx.Int32(3)) == fx.Int32(0))
+        | (fx.Boolean(ragged4) & ((n_subtiles_rt & fx.Int32(1)) == fx.Int32(0)))
+    ):
+        # ragged4: the last split of each tile may hold 2 subtiles (callers clamp ns1).
+        ns4 = (n_subtiles_rt + fx.Int32(3)).shrui(fx.Int32(2))
         w4 = fx.Uint32(total_tiles_i32) * fx.Uint32(ns4)
         c4 = _cost(w4, 4)
         if c4 < best_cost_l:
@@ -4185,7 +4190,12 @@ def _emit_mode_c2_or_c3(
                     )
                 )
             sub_step, n_splits, total_work_g2 = _choose_subtile_split(
-                total_g2_tiles_i32, n_subtiles_rt, gx_u, item_ovh_q12, even_only=wide_n
+                total_g2_tiles_i32,
+                n_subtiles_rt,
+                gx_u,
+                item_ovh_q12,
+                even_only=wide_n,
+                ragged4=True,
             )
             gx_i32 = fx.Int32(gx_u)
             batch_w0 = isa._uni_i32(
@@ -4205,7 +4215,11 @@ def _emit_mode_c2_or_c3(
                 g2_idx = isa._uni_i32(fx.Int32(fx.Uint32(w_id) // fx.Uint32(n_splits)))
                 sp = isa._uni_i32(fx.Int32(fx.Uint32(w_id) % fx.Uint32(n_splits)))
                 ns0 = isa._uni_i32(sp * sub_step)
-                ns1 = isa._uni_i32(ns0 + sub_step)
+                ns1 = isa._uni_i32(
+                    (ns0 + sub_step < n_subtiles_rt).select(
+                        ns0 + sub_step, n_subtiles_rt
+                    )
+                )
 
         while g2_idx >= fx.Int32(0):
             g2_mg_base = fx.Int64(g2_mgroup_tab_va) + fx.Int64(g2_idx) * fx.Int64(16)
@@ -4380,7 +4394,11 @@ def _emit_mode_c2_or_c3(
                     )
                     sp = isa._uni_i32(fx.Int32(fx.Uint32(w_id) % fx.Uint32(n_splits)))
                     ns0 = isa._uni_i32(sp * sub_step)
-                    ns1 = isa._uni_i32(ns0 + sub_step)
+                    ns1 = isa._uni_i32(
+                        (ns0 + sub_step < n_subtiles_rt).select(
+                            ns0 + sub_step, n_subtiles_rt
+                        )
+                    )
                 else:
                     g2_idx = fx.Int32(-1)
         return
