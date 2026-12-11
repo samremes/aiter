@@ -43,6 +43,9 @@ class Gemm2Config:
     # split chooser, in 1/4096 subtile: base + t_global * per_tok / tiles. 0 = ignore.
     item_ovh_base_q12: int = 0
     item_ovh_tok_q12: int = 0
+    # Wide-N: both 4-wave halves share the tile's bm_total (<= 64) rows and each computes
+    # its own 256-col N-subtile, so one K-loop pass covers two subtiles.
+    wide_n: bool = False
 
 
 def resolve_gemm2_mode(cfg: Gemm2Config) -> str:
@@ -109,6 +112,18 @@ def _validate_cfg(cfg: Gemm2Config) -> str:
             raise ValueError(
                 f"Unsupported bm_total={cfg.bm_total}; must be >= 32 (32, 64, 128, 256)"
             )
+    if cfg.wide_n and not (
+        mode == "long_k_pingpong"
+        and cfg.bm_total == 64
+        and cfg.h_dtype == "fp4"
+        and cfg.w2_dtype == "fp4"
+        and cfg.direct_p2p_combine
+        and cfg.bd_win % 512 == 0
+    ):
+        raise ValueError(
+            "wide_n requires long_k_pingpong, bm_total=64, fp4 H/W2, "
+            "direct_p2p_combine and an even number of 256-col subtiles"
+        )
     return mode
 
 
@@ -135,10 +150,11 @@ def compute_lds_bytes(cfg: Gemm2Config, *, h_from_lds: bool = False) -> int:
 
     # Mode C2 / C3: (BM_total, BN_D=256, BK=128)
     bk = 64 if cfg.mfma_shape == "32x32x64" else 128
+    n_sub_pass = 2 if cfg.wide_n else 1
     h_slot = cfg.bm_total * (bk // h_pack)
-    w_slot = 256 * (bk // w_pack)
+    w_slot = n_sub_pass * 256 * (bk // w_pack)
     relay_pitch = 256 + 16 if cfg.p_dtype == "fp8" else 512 + 16
-    epi_lds = cfg.bm_total * relay_pitch
+    epi_lds = n_sub_pass * cfg.bm_total * relay_pitch
     s8_bytes = cfg.bm_total * 32 if cfg.p_dtype == "fp8" else 0
     k_stages_c2 = (
         3
@@ -1622,6 +1638,7 @@ def _choose_head_tail_split(
     gx_u: fx.Uint32,
     *,
     allow_full_h: bool = True,
+    even_only: bool = False,
 ) -> tuple[
     fx.Int32,
     fx.Int32,
@@ -1634,14 +1651,16 @@ def _choose_head_tail_split(
 ]:
     # Choose 3-tier cascade (sub_h, ns_h, r_full_h, sub_m, mid_factor, r_full_m, sub_t, tail_factor)
     # minimizing (max_subtiles_per_wg, max_tile_calls_per_wg) with tie-break favoring larger sub_h/sub_m.
+    # even_only (wide-N GEMM2): every item covers whole subtile pairs.
+    min_sub = 2 if even_only else 1
     best_score = fx.Uint32(0xFFFFFFFF)
-    best_h = fx.Int32(1)
-    best_ns_h = n_subtiles_rt
+    best_h = fx.Int32(min_sub)
+    best_ns_h = n_subtiles_rt if min_sub == 1 else n_subtiles_rt.shrui(fx.Int32(1))
     best_r_full_h = fx.Int32(0)
-    best_sub_m = fx.Int32(1)
+    best_sub_m = fx.Int32(min_sub)
     best_mf = fx.Int32(1)
     best_r_full_m = fx.Int32(0)
-    best_sub_t = fx.Int32(1)
+    best_sub_t = fx.Int32(min_sub)
     best_tf = fx.Int32(1)
 
     t_u = fx.Uint32(total_tiles_i32)
@@ -1673,7 +1692,7 @@ def _choose_head_tail_split(
                 h_cand = fx.Int32(1)
 
         if (
-            (h_cand >= fx.Int32(1))
+            (h_cand >= fx.Int32(min_sub))
             & (h_cand <= n_subtiles_rt)
             & (((h_cand & fx.Int32(1)) == fx.Int32(0)) | (h_cand == fx.Int32(1)))
         ):
@@ -1718,7 +1737,7 @@ def _choose_head_tail_split(
                             else:
                                 sm_cand = h_cand
 
-                            if (sm_cand >= fx.Int32(1)) & (sm_cand <= h_cand):
+                            if (sm_cand >= fx.Int32(min_sub)) & (sm_cand <= h_cand):
                                 sm_u = fx.Uint32(sm_cand)
                                 if (h_u % sm_u) == fx.Uint32(0):
                                     mf_u = h_u // sm_u
@@ -1753,7 +1772,7 @@ def _choose_head_tail_split(
                                                     st_cand = fx.Int32(2)
                                                 else:
                                                     st_cand = fx.Int32(1)
-                                                if (st_cand >= fx.Int32(1)) & (
+                                                if (st_cand >= fx.Int32(min_sub)) & (
                                                     st_cand <= sm_cand
                                                 ):
                                                     st_u = fx.Uint32(st_cand)
@@ -1807,6 +1826,7 @@ def _choose_subtile_split(
     n_subtiles_rt: fx.Int32,
     gx_u: fx.Uint32,
     item_ovh_q12: fx.Int32 | None = None,
+    even_only: bool = False,
 ) -> tuple[fx.Int32, fx.Int32, fx.Int32]:
     # Choose largest sub_step in {n_subtiles_rt, 4, 2, 1} minimizing
     # (sub_step + item_overhead) * ceil(work / grid_x); overhead in 1/4096 subtile.
@@ -1839,7 +1859,7 @@ def _choose_subtile_split(
             best_cost_l = c2
             sub_step_l = fx.Int32(2)
             n_splits_l = ns2
-    if n_subtiles_rt >= fx.Int32(2):
+    if const_expr(not even_only) and n_subtiles_rt >= fx.Int32(2):
         ns1 = n_subtiles_rt
         w1 = fx.Uint32(total_tiles_i32) * fx.Uint32(ns1)
         c1 = _cost(w1, 1)
@@ -1908,7 +1928,14 @@ def _emit_mode_c2_or_c3(
     BD = cfg.bd_win
     bd_rt = fx.Int32(BD) if bd_win_i32 is None else fx.Int32(bd_win_i32)
     BM_total = cfg.bm_total
-    BM_half = max(16, BM_total // 2) if BM_total >= 32 else BM_total
+    wide_n = cfg.wide_n
+    sub_pass = 2 if wide_n else 1
+    if const_expr(wide_n):
+        BM_half = BM_total
+    else:
+        BM_half = max(16, BM_total // 2) if BM_total >= 32 else BM_total
+    # Data-row offset of wave half 1 (wide-N halves share rows, split N instead).
+    half_row_stride = 0 if wide_n else BM_half
     m_chunks = max(1, BM_half // 16)
     BN_D = 256
     n_subtiles_rt = bd_rt // fx.Int32(BN_D)
@@ -1939,9 +1966,9 @@ def _emit_mode_c2_or_c3(
 
     # LDS layout (K-loop aliases CShuffle relay when needed to stay <= 156 KiB)
     h_slot_bytes = BM_total * bk_h_bytes
-    w_slot_bytes = BN_D * bk_w_bytes
+    w_slot_bytes = sub_pass * BN_D * bk_w_bytes
     relay_pitch = 256 + 16 if cfg.p_dtype == "fp8" else 512 + 16
-    epi_lds_bytes = BM_total * relay_pitch
+    epi_lds_bytes = sub_pass * BM_total * relay_pitch
     s8_lds_bytes = BM_total * 32 if cfg.p_dtype == "fp8" else 0
     k_stages_c2 = (
         3
@@ -1965,6 +1992,8 @@ def _emit_mode_c2_or_c3(
     off_relay = (
         lds_base_i32 + fx.Int32(k_loop_bytes) if no_alias_relay_c2 else lds_base_i32
     )
+    if const_expr(wide_n and not no_alias_relay_c2):
+        raise ValueError("wide_n requires a non-aliased GEMM2 relay")
 
     # Global SRDs (bounded <= 0x7FFFF000 so DROP_OFF = 0x7FFFFFF0 is hardware-OOB)
     hq_rsrc = isa.buf_rsrc(hq_va, 0x7FFFF000)
@@ -2012,10 +2041,12 @@ def _emit_mode_c2_or_c3(
         # Load half of [BN_D=256, bk_w_bytes] from preshuffled W2 into LDS using 4 waves.
         total_bytes = BN_D * bk_w_bytes
         n_chunks = total_bytes // 4096
-        half_chunks = n_chunks // 2
+        # Wide-N: each half loads its own whole subtile into its half of the slot.
+        half_chunks = n_chunks if wide_n else n_chunks // 2
         k16_per_kb = bk_w_bytes // 16
         tid_g = w_rel * fx.Int32(64) + lane
-        chunk_base = half_idx * half_chunks * 4096
+        chunk_base = 0 if wide_n else half_idx * half_chunks * 4096
+        lds_half_off = half_idx * total_bytes if wide_n else 0
         n_col_byte_off = n_col_abs * fx.Int32(I_w_bytes)
 
         def _emit_w2_chunk(wave_off_v: fx.Int32, lds_dst_w: fx.Int32):
@@ -2046,7 +2077,7 @@ def _emit_mode_c2_or_c3(
                 wave_off = chunk_base + ch * 4096
                 _emit_w2_chunk(
                     fx.Int32(wave_off),
-                    lds_wb + fx.Int32(w_slot_off) + fx.Int32(wave_off),
+                    lds_wb + fx.Int32(w_slot_off) + fx.Int32(lds_half_off + wave_off),
                 )
 
     use_h_swz_c2 = (
@@ -2084,7 +2115,8 @@ def _emit_mode_c2_or_c3(
         lds_wb: fx.Int32,
         ch_only: int | None = None,
     ):
-        if const_expr(not h_from_lds):
+        # Wide-N: half 0 loads the shared H rows; half 1 issues nothing.
+        if const_expr((not h_from_lds) and not (wide_n and half_idx == 1)):
             half_bytes = BM_half * bk_h_bytes
             n_chunks = (half_bytes + 4095) // 4096
             tid_g = w_rel * fx.Int32(64) + lane
@@ -2159,11 +2191,11 @@ def _emit_mode_c2_or_c3(
 
         hs_list = []
         row0_s_base = (
-            row0 // fx.Int32(32) + fx.Int32(half_idx * (BM_half // 32))
+            row0 // fx.Int32(32) + fx.Int32(half_idx * (half_row_stride // 32))
         ) * fx.Int32(sn8_d * 256)
         for rg in range_constexpr(max(1, BM_half // 32)):
             if const_expr(h_from_lds):
-                rg_abs = fx.Int32(half_idx * (BM_half // 32) + rg)
+                rg_abs = fx.Int32(half_idx * (half_row_stride // 32) + rg)
                 off = (
                     hss_lds_off_i32
                     + (rg_abs * fx.Int32(sn8_d) + kb_half) * fx.Int32(256)
@@ -2171,7 +2203,7 @@ def _emit_mode_c2_or_c3(
                 )
                 hs_list.append(_lds_load_i32(off))
             else:
-                r_hss = row0 + fx.Int32(half_idx * BM_half + rg * 32)
+                r_hss = row0 + fx.Int32(half_idx * half_row_stride + rg * 32)
                 soff = (
                     row0_s_base + fx.Int32(rg * sn8_d * 256) + kb_half * fx.Int32(256)
                 )
@@ -2203,9 +2235,9 @@ def _emit_mode_c2_or_c3(
                 w2s_e_rsrc, lane * fx.Int32(4) + soff, 0, aux=isa.AUX_NONE
             )
         row0_s_base = (
-            row0 // fx.Int32(32) + fx.Int32(half_idx * (BM_half // 32))
+            row0 // fx.Int32(32) + fx.Int32(half_idx * (half_row_stride // 32))
         ) * fx.Int32(sn8_d * 256)
-        r_hss = row0 + fx.Int32(half_idx * BM_half + idx * 32)
+        r_hss = row0 + fx.Int32(half_idx * half_row_stride + idx * 32)
         soff = row0_s_base + fx.Int32(idx * sn8_d * 256) + kb_half * fx.Int32(256)
         hss_voff = (r_hss < row_end).select(
             lane * fx.Int32(4) + soff, fx.Int32(cl.DROP_OFF)
@@ -2304,7 +2336,9 @@ def _emit_mode_c2_or_c3(
         cross_sub_prefetch_c2 = use_3stage_c2_tile and no_alias_relay_c2
         n_hs_c2 = max(1, BM_half // 32)
         rw_rsrc = isa.buf_rsrc(sorted_weights_va, 0x7FFFF000)
+        # Relay rows are per wave half; data rows are shared by both halves in wide-N.
         half_row_base = m_half * fx.Int32(BM_half)
+        data_row_base = fx.Int32(0) if wide_n else half_row_base
         lds_wb_tile = isa._uni_i32(lds_base_i32 + w_rel * fx.Int32(1024))
         h_arena_off_tile = k_stages_c2 * w_slot_bytes
 
@@ -2328,6 +2362,9 @@ def _emit_mode_c2_or_c3(
         if const_expr(cross_sub_prefetch_c2 and (not h_fp8)):
             if n_sub_s < n_sub_e:
                 n_col_init = col_off_i32 + n_sub_s * fx.Int32(BN_D)
+                n_col_init_1 = (
+                    n_col_init + fx.Int32(BN_D) if const_expr(wide_n) else n_col_init
+                )
                 if m_half == fx.Int32(0):
                     _load_w2_to_lds_half(
                         w2_e_rsrc, fx.Int32(0), 0, 0, n_col_init, lds_wb_tile
@@ -2345,13 +2382,13 @@ def _emit_mode_c2_or_c3(
                         hs_c1 = hs_i0[1]
                 else:
                     _load_w2_to_lds_half(
-                        w2_e_rsrc, fx.Int32(0), 0, 1, n_col_init, lds_wb_tile
+                        w2_e_rsrc, fx.Int32(0), 0, 1, n_col_init_1, lds_wb_tile
                     )
                     _load_h_to_lds_half(
                         row0, row_end, fx.Int32(0), h_arena_off_tile, 1, lds_wb_tile
                     )
                     ws_i0, hs_i0 = _load_scales_c2(
-                        w2s_e_rsrc, fx.Int32(0), row0, row_end, 1, n_col_init
+                        w2s_e_rsrc, fx.Int32(0), row0, row_end, 1, n_col_init_1
                     )
                     ws_c0 = ws_i0[0]
                     ws_c1 = ws_i0[1]
@@ -2369,7 +2406,7 @@ def _emit_mode_c2_or_c3(
                     + fx.Int32(4) * m_lane
                     + kgrp
                 )
-                r_abs_c_t = row0 + half_row_base + row_in_half_t
+                r_abs_c_t = row0 + data_row_base + row_in_half_t
                 if const_expr(cfg.direct_p2p_combine):
                     own_r_t = fx.Int32(-1)
                     dst_r_t = fx.Int32(-1)
@@ -2402,7 +2439,7 @@ def _emit_mode_c2_or_c3(
         # Hoist tile-invariant rw_vals + initial n_sub_rt=0 slot 0 DMA/scales before N-subtile loop
         if const_expr(cross_sub_prefetch_c2):
             if const_expr(dedup_rw_c2):
-                r_rw_all = row0 + half_row_base + lane
+                r_rw_all = row0 + data_row_base + lane
                 rw_voff_all = (r_rw_all < row_end).select(
                     r_rw_all * fx.Int32(4), fx.Int32(cl.DROP_OFF)
                 )
@@ -2411,7 +2448,7 @@ def _emit_mode_c2_or_c3(
                 )
             else:
                 for gi_rw in range_constexpr(m_chunks):
-                    r_rw = row0 + half_row_base + fx.Int32(gi_rw * 16) + lane16
+                    r_rw = row0 + data_row_base + fx.Int32(gi_rw * 16) + lane16
                     rw_voff = (r_rw < row_end).select(
                         r_rw * fx.Int32(4), fx.Int32(cl.DROP_OFF)
                     )
@@ -2503,16 +2540,21 @@ def _emit_mode_c2_or_c3(
                         + w_cur_off
                         + lane * fx.Int32(16)
                     )
+                    if const_expr(wide_n):
+                        w_base_lane = w_base_lane + fx.Int32(
+                            half_idx * BN_D * bk_w_bytes
+                        )
                     h_base_lane_c2 = (
                         lds_base_i32
-                        + (fx.Int32(half_idx * BM_half) + lane16) * fx.Int32(bk_h_bytes)
+                        + (fx.Int32(half_idx * half_row_stride) + lane16)
+                        * fx.Int32(bk_h_bytes)
                         + h_cur_off
                         + kgrp_h_swz_off_c2
                     )
                     if const_expr(use_h_swz_fp8_c2):
                         h_row_base_fp8 = (
                             lds_base_i32
-                            + (fx.Int32(half_idx * BM_half) + lane16)
+                            + (fx.Int32(half_idx * half_row_stride) + lane16)
                             * fx.Int32(bk_h_bytes)
                             + h_cur_off
                         )
@@ -2577,7 +2619,10 @@ def _emit_mode_c2_or_c3(
                                 )
                                 h_frag = hv0.shuffle(hv1, list(range(8)))
                             else:
-                                h_row = fx.Int32(half_idx * BM_half + gi * 16) + lane16
+                                h_row = (
+                                    fx.Int32(half_idx * half_row_stride + gi * 16)
+                                    + lane16
+                                )
                                 h_base_gi = (
                                     h_lds_off_i32
                                     + h_row * fx.Int32(I_h_bytes)
@@ -2621,8 +2666,12 @@ def _emit_mode_c2_or_c3(
                             and (not dma_after)
                             and m_chunks >= 2
                         )
-                        n_w2_ch = (BN_D * bk_w_bytes) // 8192
-                        n_h_ch = (BM_half * bk_h_bytes + 4095) // 4096
+                        n_w2_ch = (BN_D * bk_w_bytes) // (4096 if wide_n else 8192)
+                        n_h_ch = (
+                            0
+                            if (wide_n and half_idx == 1)
+                            else (BM_half * bk_h_bytes + 4095) // 4096
+                        )
                         dma_items = (
                             [("w2", ch) for ch in range(n_w2_ch)]
                             + [("h", ch) for ch in range(n_h_ch)]
@@ -2984,8 +3033,12 @@ def _emit_mode_c2_or_c3(
                     return (s == fx.Int32(2)).select(fx.Int32(0), s + fx.Int32(1))
 
                 if const_expr(use_3stage_c2):
-                    n_w2_vmem = (BN_D * bk_w_bytes) // 8192
-                    n_h_vmem_min = (BM_half * bk_h_bytes) // 4096
+                    n_w2_vmem = (BN_D * bk_w_bytes) // (4096 if wide_n else 8192)
+                    n_h_vmem_min = (
+                        0
+                        if (wide_n and half_idx == 1)
+                        else (BM_half * bk_h_bytes) // 4096
+                    )
                     n_s_vmem_c2 = 2 + max(1, BM_half // 32)
                     vmcnt_keep_dma = n_w2_vmem + n_h_vmem_min
                     vmcnt_keep_dma_s = n_w2_vmem + n_h_vmem_min + n_s_vmem_c2
@@ -3163,10 +3216,8 @@ def _emit_mode_c2_or_c3(
                         and ((((n_kb - 2) // 2) % 3) != 1)
                     )
                     if const_expr(very_early_cross_sub_dma_c2):
-                        if n_sub_rt + fx.Int32(1) < n_sub_e:  # noqa: B023
-                            n_col_nxt_sub_k = col_off_i32 + (
-                                n_sub_rt + fx.Int32(1)  # noqa: B023
-                            ) * fx.Int32(BN_D)
+                        if n_sub_rt + fx.Int32(sub_pass) < n_sub_e:  # noqa: B023
+                            n_col_nxt_sub_k = n_col_h + fx.Int32(sub_pass * BN_D)
                             _load_w2_to_lds_half(
                                 w2_e_rsrc,
                                 fx.Int32(0),
@@ -3193,7 +3244,7 @@ def _emit_mode_c2_or_c3(
                             use_prio=False,
                         )
                         isa.rocdl.sched_barrier(0)
-                        if n_sub_rt + fx.Int32(1) < n_sub_e:  # noqa: B023
+                        if n_sub_rt + fx.Int32(sub_pass) < n_sub_e:  # noqa: B023
                             isa.wait_vmcnt_barrier(vmcnt_keep_dma)
                         else:
                             isa.wait_vmcnt_barrier(0)
@@ -3209,10 +3260,8 @@ def _emit_mode_c2_or_c3(
                         )
                         isa.wait_vmcnt_barrier(0)
                         if const_expr(early_cross_sub_dma_c2):  # noqa: SIM102
-                            if n_sub_rt + fx.Int32(1) < n_sub_e:  # noqa: B023
-                                n_col_nxt_sub_k = col_off_i32 + (
-                                    n_sub_rt + fx.Int32(1)  # noqa: B023
-                                ) * fx.Int32(BN_D)
+                            if n_sub_rt + fx.Int32(sub_pass) < n_sub_e:  # noqa: B023
+                                n_col_nxt_sub_k = n_col_h + fx.Int32(sub_pass * BN_D)
                                 _load_w2_to_lds_half(
                                     w2_e_rsrc,
                                     fx.Int32(0),
@@ -3309,7 +3358,12 @@ def _emit_mode_c2_or_c3(
             if m_half == fx.Int32(0):
                 _emit_kb_loop_for_half(0)
             else:
-                _emit_kb_loop_for_half(1)
+                _emit_kb_loop_for_half(
+                    1,
+                    n_col_h=(
+                        n_col_abs + fx.Int32(BN_D) if const_expr(wide_n) else n_col_abs
+                    ),
+                )
 
             early_cross_sub_dma_ep = (
                 cross_sub_prefetch_c2
@@ -3319,9 +3373,14 @@ def _emit_mode_c2_or_c3(
                 and ((((n_kb - 2) // 2) % 3) != 1)
             )
             if const_expr(cross_sub_prefetch_c2 and (not h_fp8)):  # noqa: SIM102
-                if n_sub_rt + fx.Int32(1) < n_sub_e:
-                    n_col_nxt_sub = col_off_i32 + (n_sub_rt + fx.Int32(1)) * fx.Int32(
-                        BN_D
+                if n_sub_rt + fx.Int32(sub_pass) < n_sub_e:
+                    n_col_nxt_sub = col_off_i32 + (
+                        n_sub_rt + fx.Int32(sub_pass)
+                    ) * fx.Int32(BN_D)
+                    n_col_nxt_sub_1 = (
+                        n_col_nxt_sub + fx.Int32(BN_D)
+                        if const_expr(wide_n)
+                        else n_col_nxt_sub
                     )
                     if m_half == fx.Int32(0):
                         if const_expr(not early_cross_sub_dma_ep):
@@ -3347,7 +3406,12 @@ def _emit_mode_c2_or_c3(
                     else:
                         if const_expr(not early_cross_sub_dma_ep):
                             _load_w2_to_lds_half(
-                                w2_e_rsrc, fx.Int32(0), 0, 1, n_col_nxt_sub, lds_wb_tile
+                                w2_e_rsrc,
+                                fx.Int32(0),
+                                0,
+                                1,
+                                n_col_nxt_sub_1,
+                                lds_wb_tile,
                             )
                             _load_h_to_lds_half(
                                 row0,
@@ -3358,7 +3422,7 @@ def _emit_mode_c2_or_c3(
                                 lds_wb_tile,
                             )
                         ws_ns, hs_ns = _load_scales_c2(
-                            w2s_e_rsrc, fx.Int32(0), row0, row_end, 1, n_col_nxt_sub
+                            w2s_e_rsrc, fx.Int32(0), row0, row_end, 1, n_col_nxt_sub_1
                         )
                         ws_c0 = ws_ns[0]
                         ws_c1 = ws_ns[1]
@@ -3399,7 +3463,7 @@ def _emit_mode_c2_or_c3(
             else:
                 rw_vals = []
                 for gi in range_constexpr(m_chunks):
-                    r_rw = row0 + half_row_base + fx.Int32(gi * 16) + lane16
+                    r_rw = row0 + data_row_base + fx.Int32(gi * 16) + lane16
                     rw_voff = (r_rw < row_end).select(
                         r_rw * fx.Int32(4), fx.Int32(cl.DROP_OFF)
                     )
@@ -3467,8 +3531,9 @@ def _emit_mode_c2_or_c3(
                             )
                             _lds_store_i32(wr_base + fx.Int32((2 * q + j) * 16), pk4)
                     if kgrp == fx.Int32(0):
-                        s8_r = half_row_base + fx.Int32(gi * 16) + lane16
-                        s8_c0 = (n_sub_rt & fx.Int32(1)) * fx.Int32(
+                        s8_r = data_row_base + fx.Int32(gi * 16) + lane16
+                        s8_sub_par = m_half if const_expr(wide_n) else n_sub_rt
+                        s8_c0 = (s8_sub_par & fx.Int32(1)) * fx.Int32(
                             8
                         ) + w_rel * fx.Int32(2)
                         e8_pk16_c2 = (e8_pair_c2[0] & fx.Int32(0xFF)) | (
@@ -3579,7 +3644,8 @@ def _emit_mode_c2_or_c3(
                         if (not h_fp8)
                         else p_dst_r_tile[rq]
                     )
-                base_b = dst_r * fx.Int32(row_bytes) + n_sub_rt * fx.Int32(
+                n_sub_st = n_sub_rt + m_half if const_expr(wide_n) else n_sub_rt
+                base_b = dst_r * fx.Int32(row_bytes) + n_sub_st * fx.Int32(
                     BN_D * p_elem_bytes
                 )
                 v4_c2 = []
@@ -3648,6 +3714,7 @@ def _emit_mode_c2_or_c3(
             if const_expr(cfg.p_dtype == "fp8") and (  # noqa: SIM102
                 ((n_sub_rt & fx.Int32(1)) == fx.Int32(1))
                 | (n_sub_rt == (n_sub_e - fx.Int32(1)))
+                | fx.Boolean(wide_n)
             ):
                 if wave * fx.Int32(s8_rows_per_wave) + lane < fx.Int32(
                     BM_total
@@ -3663,9 +3730,12 @@ def _emit_mode_c2_or_c3(
                             s8_dst_r < m_partial_rows_i32
                         )
                     if const_expr(cfg.direct_p2p_combine):
-                        if (n_sub_rt == n_sub_s) | (
-                            ((n_sub_rt & fx.Int32(1)) == fx.Int32(0))
-                            & (n_sub_rt == (n_sub_e - fx.Int32(1)))
+                        if (~fx.Boolean(wide_n)) & (
+                            (n_sub_rt == n_sub_s)
+                            | (
+                                ((n_sub_rt & fx.Int32(1)) == fx.Int32(0))
+                                & (n_sub_rt == (n_sub_e - fx.Int32(1)))
+                            )
                         ):
                             s8_lds_b_dc = (
                                 off_s8_half
@@ -3767,9 +3837,9 @@ def _emit_mode_c2_or_c3(
 
             if const_expr(not cross_sub_prefetch_c2):  # noqa: SIM114
                 isa.s_barrier()
-            elif n_sub_rt + fx.Int32(1) >= n_sub_e:
+            elif n_sub_rt + fx.Int32(sub_pass) >= n_sub_e:
                 isa.s_barrier()
-            n_sub_rt = n_sub_rt + fx.Int32(1)
+            n_sub_rt = n_sub_rt + fx.Int32(sub_pass)
 
     exp_offs_ptr = fx.inttoptr(
         fx.PointerType.get(T.i32, fx.AddressSpace.Global, 4), exp_tile_offs_va
@@ -3938,7 +4008,11 @@ def _emit_mode_c2_or_c3(
                     sub_t,
                     tail_factor,
                 ) = _choose_head_tail_split(
-                    total_g2_tiles_i32, n_subtiles_rt, gx_u, allow_full_h=h_fp8
+                    total_g2_tiles_i32,
+                    n_subtiles_rt,
+                    gx_u,
+                    allow_full_h=h_fp8,
+                    even_only=wide_n,
                 )
                 ht_factor = (
                     isa._uni_i32(mid_factor * tail_factor)
@@ -4111,7 +4185,7 @@ def _emit_mode_c2_or_c3(
                     )
                 )
             sub_step, n_splits, total_work_g2 = _choose_subtile_split(
-                total_g2_tiles_i32, n_subtiles_rt, gx_u, item_ovh_q12
+                total_g2_tiles_i32, n_subtiles_rt, gx_u, item_ovh_q12, even_only=wide_n
             )
             gx_i32 = fx.Int32(gx_u)
             batch_w0 = isa._uni_i32(
@@ -4313,7 +4387,7 @@ def _emit_mode_c2_or_c3(
 
     total_m_tiles = isa._uni_i32(fx.Int32(exp_offs_ptr[fx.Int32(cfg.num_experts_loc)]))
     sub_step, n_splits, total_work_c2 = _choose_subtile_split(
-        total_m_tiles, n_subtiles_rt, gx_u
+        total_m_tiles, n_subtiles_rt, gx_u, even_only=wide_n
     )
     w_id = fx.Int32(-1)
     if use_static_first_c2:

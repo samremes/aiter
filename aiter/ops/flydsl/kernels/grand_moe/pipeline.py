@@ -3206,6 +3206,7 @@ def _compile_grandpipe_persistent_wrapper(
             if gemm2_cfg.item_ovh_base_q12
             else ""
         )
+        + ("_wn" if gemm2_cfg.wide_n else "")
     )
 
     @flyc.kernel(name=kname, known_block_size=[cl.BLOCK_THREADS, 1, 1])
@@ -5660,6 +5661,22 @@ def get_compiled_pipeline(key: PipelineKey) -> dict:
         if use_small_t_grandpipe
         else (64 if use_bm64 else (128 if key.inter_dim_loc >= 640 else 64))
     )
+    # dp2p GEMM2 with <=64 rows per local expert: BM64 tiles where each 4-wave half computes
+    # its own 256-col subtile (two subtiles per pass) instead of splitting BM128 rows, so the
+    # mostly-empty upper half stops costing MFMA work. EP4 D4608 A4W4: -4..-5% at T512/1024;
+    # neutral at T2048, whose 4096 bucket keeps BM128. EP>=8 is unmeasured.
+    g2_wide_n = (
+        key.direct_p2p_combine
+        and key.ep_size == 4
+        and (not use_small_t_grandpipe)
+        and key.h_dtype == "fp4"
+        and key.w2_dtype == "fp4"
+        and n_win == 1
+        and bd_win % 512 == 0
+        and m_loc_est <= e_loc * 64
+    )
+    if g2_wide_n:
+        gemm2_bm = 64
 
     use_disp_inbox = (
         (use_grandpipe or use_small_t_grandpipe) and (world > 1) and key.input_sp
@@ -5744,6 +5761,7 @@ def get_compiled_pipeline(key: PipelineKey) -> dict:
         world=world,
         item_ovh_base_q12=g2_ovh_base_q12,
         item_ovh_tok_q12=g2_ovh_tok_q12,
+        wide_n=g2_wide_n,
     )
 
     prenorm_win_int4_ag = (
