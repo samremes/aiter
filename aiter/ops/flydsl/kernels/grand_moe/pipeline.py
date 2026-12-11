@@ -928,12 +928,18 @@ def _compile_ep_send_merged_kernel(
     disp_slot_bytes: int,
     wait_prev_epoch: bool,
     direct_p2p_combine: bool = False,
+    self_wgs: int = 0,
 ):
-    """Merged wait_prev_epoch + cnt_exch + self-stage + CU-P2P meta (+ orig_row) push + IOD SDMA."""
+    """Merged wait_prev_epoch + cnt_exch + self-stage + CU-P2P meta (+ orig_row) push + IOD SDMA.
+
+    ``self_wgs > 0`` stages the self rows on that many extra WGs, concurrently
+    with the 64 peer-push WGs, instead of serially after each peer WG's push.
+    """
     kname = (
         f"gm_ep_send_merged_W{world}_G{g_exp}_wp{int(wait_prev_epoch)}"
-        f"_dc{int(direct_p2p_combine)}"
+        f"_dc{int(direct_p2p_combine)}" + (f"_sw{self_wgs}" if self_wgs else "")
     )
+    n_peer_wgs = 64
 
     @flyc.kernel(name=kname, known_block_size=[256, 1, 1])
     def _merged_kernel(
@@ -963,12 +969,19 @@ def _compile_ep_send_merged_kernel(
         wg_x = fx.Int32(gpu.block_id("x"))
         wave_in_wg = tid >> fx.Int32(6)
         lane = tid & fx.Int32(63)
-        g_tid = wg_x * fx.Int32(256) + tid
-        g_stride = fx.Int32(64 * 256)
+        is_peer_wg = wg_x < fx.Int32(n_peer_wgs)
+        if fx.const_expr(self_wgs > 0):
+            g_tid = (wg_x - fx.Int32(n_peer_wgs)) * fx.Int32(256) + tid
+            g_stride = fx.Int32(self_wgs * 256)
+        else:
+            g_tid = wg_x * fx.Int32(256) + tid
+            g_stride = fx.Int32(n_peer_wgs * 256)
 
         epoch_i32 = isa._uni_i32(isa.agent_ld_u32(epoch_va))
         if fx.const_expr(wait_prev_epoch and world > 1):
-            if wave_in_wg == fx.Int32(0):
+            # The self slot is only touched by this rank's stream, so self WGs
+            # need not wait for the peers' previous epoch.
+            if (wave_in_wg == fx.Int32(0)) & is_peer_wg:
                 sdma.wait_ipc_flags_sys(
                     ipc_me_va,
                     cl.PH_DISP_CNT,
@@ -1169,10 +1182,12 @@ def _compile_ep_send_merged_kernel(
                         if done == fx.Int32(wgs_per_peer - 1):
                             isa.sys_st_u64(meta_flag_va, epoch_u64)
 
-        # 2. All 64 WGs: stage self (xq, xs, ids, w, ro) into local disp_inbox[slot][rank] with vectorized v4
+        # 2. Stage self (xq, xs, ids, w, ro) into local disp_inbox[slot][rank] with vectorized v4
         cnt_self = isa._uni_i32(
             isa.agent_ld_u32(disp_send_cnts_va + fx.Int64(rank_i32) * fx.Int64(4))
         )
+        if fx.const_expr(self_wgs > 0):
+            cnt_self = is_peer_wg.select(fx.Int32(0), cnt_self)
         if cnt_self > fx.Int32(0):
             self_slot_va = (
                 disp_pay_me_va
@@ -1279,7 +1294,7 @@ def _compile_ep_send_merged_kernel(
             w_b,
             l_rows_i32,
             rank_i32,
-        ).launch(grid=(64, 1, 1), block=(256, 1, 1), stream=stream)
+        ).launch(grid=(n_peer_wgs + self_wgs, 1, 1), block=(256, 1, 1), stream=stream)
 
     return isa.fast_launcher(_launch)
 
@@ -5683,8 +5698,12 @@ def get_compiled_pipeline(key: PipelineKey) -> dict:
     )
     # Tile-major GEMM1 lets streamed GEMM2 start on whole M-tiles early; with several M-tiles
     # per expert, slice-major keeps the expert's W1 slice L2-resident across them instead.
+    # use_bm64 already bounds routed rows per expert to one BM64 tile, which the T-bucket
+    # estimate overstates (A8W8 EP4 T2048: -2.5%).
     g1_tile_major = (
-        use_hrdy_stream and (key.ep_size > 1) and (m_loc_est <= e_loc * bm_gemm1)
+        use_hrdy_stream
+        and (key.ep_size > 1)
+        and (m_loc_est <= e_loc * bm_gemm1 or use_bm64)
     )
     # dp2p GEMM2 per-item overhead (claim, m-group load, remote-store drain) in W2-stream
     # bytes, fitted on EP4 D4608 sweeps: ~104 KiB per item + ~1.6 KB per routed tile row.
@@ -5948,6 +5967,7 @@ def get_compiled_pipeline(key: PipelineKey) -> dict:
                 key.disp_slot_bytes,
                 wait_prev_epoch=key.output_sp,
                 direct_p2p_combine=key.direct_p2p_combine,
+                self_wgs=128 if world == 4 else 0,
             )
 
     if world == 2 and key.tp2_relays > 0:

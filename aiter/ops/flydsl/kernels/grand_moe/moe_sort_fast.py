@@ -13,7 +13,7 @@ import functools
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
-from flydsl.expr import gpu, range_constexpr, rocdl
+from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 
 import aiter.ops.flydsl.kernels.grand_moe.common_isa as isa
@@ -74,6 +74,7 @@ class _CountLds:
 class _ScatterLds:
     cnt: fx.Array[fx.Int32, MAX_EXPERTS, 16]
     off: fx.Array[fx.Int32, MAX_EXPERTS, 16]
+    exp_cnts: fx.Array[fx.Int32, MAX_EXPERTS, 16]
     peer_cnts: fx.Array[fx.Int32, 8, 16]
 
 
@@ -228,6 +229,8 @@ def _compile_sort_kernels(
             )
             ids_src_base = disp_slot_va + w_l_rows * fx.Int64(xq_b + xs_b)
             ro_src_base = ids_src_base + w_l_rows * fx.Int64(topk * 8)
+            ids_rsrc = isa.buf_rsrc(ids_src_base, t_tokens * fx.Int32(topk * 4))
+            ro_rsrc = isa.buf_rsrc(ro_src_base, t_tokens * fx.Int32(4))
 
             stride_r = grid_x * fx.Int32(BLOCK_THREADS)
             row = wg_x * fx.Int32(BLOCK_THREADS) + tid
@@ -237,17 +240,38 @@ def _compile_sort_kernels(
                 lim = lds_peer_cnts[b]
                 hit_mask = fx.Int32(0)
                 if r_in_b < lim:
-                    ro_loc = isa.sys_ld_u32(ro_src_base + fx.Int64(row) * fx.Int64(4))
+                    # One batch of system-coherent loads per row instead of
+                    # topk + 1 serialized volatile round trips.
+                    ids_row = []
+                    if const_expr(topk % 4 == 0):
+                        for q in range_constexpr(topk // 4):
+                            v4_ids = isa.buf_load_v4i32(
+                                ids_rsrc,
+                                row * fx.Int32(topk * 4) + fx.Int32(q * 16),
+                                0,
+                                aux=isa.AUX_SYS,
+                            )
+                            for j in range_constexpr(4):
+                                ids_row.append(fx.Int32(v4_ids[j]))
+                    else:
+                        for s in range_constexpr(topk):
+                            ids_row.append(
+                                isa.buf_load_i32(
+                                    ids_rsrc,
+                                    row * fx.Int32(topk * 4) + fx.Int32(s * 4),
+                                    0,
+                                    aux=isa.AUX_SYS,
+                                )
+                            )
+                    ro_loc = isa.buf_load_i32(
+                        ro_rsrc, row * fx.Int32(4), 0, aux=isa.AUX_SYS
+                    )
                     isa.agent_st_u32(
                         disp_recv_order_va + fx.Int64(row) * fx.Int64(4),
                         b * l_rows_i32 + ro_loc,
                     )
                     for s in range_constexpr(topk):
-                        e = isa.sys_ld_u32(
-                            ids_src_base
-                            + (fx.Int64(row) * fx.Int64(topk) + fx.Int64(s))
-                            * fx.Int64(4)
-                        )
+                        e = ids_row[s]
                         if fx.Uint32(e) < fx.Uint32(num_experts):
                             is_loc = (
                                 (lds_local_mask[e] != fx.Int32(0)) if has_mask else True
@@ -483,6 +507,7 @@ def _compile_sort_kernels(
         lds = fx.SharedAllocator().allocate(_ScatterLds).peek()
         lds_cnt = lds.cnt.ptr
         lds_off = lds.off.ptr
+        lds_exc = lds.exp_cnts.ptr
         lds_peer_cnts = lds.peer_cnts.ptr
 
         topk_ids_ptr = _gptr(topk_ids_va, fx.Int32)
@@ -500,7 +525,11 @@ def _compile_sort_kernels(
 
         ids_src_base = fx.Int64(0)
         w_src_base = fx.Int64(0)
-        if ep_mode:
+        steps = ROUTES_PER_WG_SCATTER // BLOCK_THREADS
+        # EP: each thread owns `steps` consecutive routes of one token, so its
+        # ids/weights are one 16 B load each and the per-token metadata one load.
+        vec_ep = ep_mode and steps == 4 and topk % steps == 0
+        if const_expr(ep_mode):
             epoch_i32 = isa._uni_i32(isa.agent_ld_u32(epoch_va))
             slot_i32 = epoch_i32 & fx.Int32(1)
             w_l_rows = fx.Int64(world) * fx.Int64(l_rows_i32)
@@ -511,6 +540,38 @@ def _compile_sort_kernels(
             )
             ids_src_base = disp_slot_va + w_l_rows * fx.Int64(xq_b + xs_b)
             w_src_base = ids_src_base + w_l_rows * fx.Int64(topk * 4)
+            if const_expr(vec_ep):
+                exc_rsrc = isa.buf_rsrc(
+                    ws_va + fx.Int64(ws_exp_cnts_off * 4), num_experts * 4
+                )
+                exc_vals = []
+                for i in range_constexpr(items):
+                    exc_vals.append(
+                        isa.buf_load_i32(
+                            exc_rsrc, (tid + fx.Int32(i * BLOCK_THREADS)) * fx.Int32(4)
+                        )
+                    )
+                r0_v = wg_x * fx.Int32(ROUTES_PER_WG_SCATTER) + tid * fx.Int32(steps)
+                tok_v = r0_v // fx.Int32(topk)
+                slot0_v = r0_v % fx.Int32(topk)
+                ids_rsrc = isa.buf_rsrc(ids_src_base, total_routes * fx.Int32(4))
+                w_rsrc = isa.buf_rsrc(w_src_base, total_routes * fx.Int32(4))
+                tpo_rsrc = isa.buf_rsrc(
+                    tok_part_off_va, (t_tokens + fx.Int32(1)) * fx.Int32(4)
+                )
+                hm_rsrc = isa.buf_rsrc(ep_hit_mask_va, t_tokens * fx.Int32(4))
+                v_e = isa.buf_load_v4i32(
+                    ids_rsrc, r0_v * fx.Int32(4), 0, aux=isa.AUX_SYS
+                )
+                v_w = isa.buf_load_v4i32(w_rsrc, r0_v * fx.Int32(4), 0, aux=isa.AUX_SYS)
+                base_r_v = isa.buf_load_i32(
+                    tpo_rsrc, tok_v * fx.Int32(4), 0, aux=isa.AUX_SC1
+                )
+                hmask_v = isa.buf_load_i32(
+                    hm_rsrc, tok_v * fx.Int32(4), 0, aux=isa.AUX_SC1
+                )
+                for i in range_constexpr(items):
+                    lds_exc[tid + fx.Int32(i * BLOCK_THREADS)] = exc_vals[i]
             if tid < fx.Int32(world):
                 lds_peer_cnts[tid] = isa.agent_ld_u32(
                     disp_peer_counts_va + fx.Int64(tid) * fx.Int64(4)
@@ -524,7 +585,6 @@ def _compile_sort_kernels(
             gpu.barrier()
 
             r_base = wg_r_start + tid
-            steps = ROUTES_PER_WG_SCATTER // BLOCK_THREADS
 
             saved_e = []
             saved_tok_slot = []
@@ -533,7 +593,44 @@ def _compile_sort_kernels(
             saved_valid = []
             saved_route_dst = []
 
-            for step in range_constexpr(steps):
+            if const_expr(vec_ep):
+                b_v = tok_v // l_rows_i32
+                r_in_b_v = tok_v % l_rows_i32
+                # Clamp LDS indices so the guards can be evaluated together.
+                in_r = r0_v < total_routes
+                b_c = in_r.select(b_v, fx.Int32(0))
+                row_ok = in_r & (r_in_b_v < lds_peer_cnts[b_c])
+                for step in range_constexpr(steps):
+                    is_valid = fx.Int32(0)
+                    e = fx.Int32(v_e[step])
+                    tok_slot = fx.Int32(0)
+                    w = fx.Float32(0.0)
+                    rank = fx.Int32(0)
+                    route_dst = fx.Int32(-1)
+                    e_ok = fx.Uint32(e) < fx.Uint32(num_experts)
+                    e_c = e_ok.select(e, fx.Int32(0))
+                    if row_ok & e_ok & (lds_exc[e_c] > fx.Int32(0)):
+                        slot = slot0_v + fx.Int32(step)
+                        is_valid = fx.Int32(1)
+                        tok_slot = (slot << fx.Int32(24)) | tok_v
+                        w = fx.Int32(v_w[step]).bitcast(fx.Float32)
+                        rank = fx.atomic_add(
+                            lds_cnt + fx.Uint32(e),
+                            fx.Int32(1),
+                            syncscope="workgroup",
+                        )
+                        loc_r = isa.ctpop_i32(
+                            hmask_v & ((fx.Int32(1) << slot) - fx.Int32(1))
+                        )
+                        route_dst = base_r_v + loc_r
+                    saved_e.append(e)
+                    saved_tok_slot.append(tok_slot)
+                    saved_w.append(w)
+                    saved_rank.append(rank)
+                    saved_valid.append(is_valid)
+                    saved_route_dst.append(route_dst)
+
+            for step in range_constexpr(0 if vec_ep else steps):
                 r = r_base + fx.Int32(step * BLOCK_THREADS)
                 is_valid = fx.Int32(0)
                 e = fx.Int32(0)
@@ -618,10 +715,15 @@ def _compile_sort_kernels(
         sentinel = (fx.Int32(topk) << fx.Int32(24)) | t_tokens
         e_idx = wg_x
         while e_idx < fx.Int32(num_experts):
-            cnt_e = ws_exp_cnts_ptr[e_idx]
+            if const_expr(vec_ep):
+                cnt_e = lds_exc[e_idx]
+            else:
+                cnt_e = ws_exp_cnts_ptr[e_idx]
+            # Issue the per-expert loads with the count instead of after it.
+            exp_start = ws_offsets_ptr[e_idx]
+            exp_end = ws_offsets_ptr[e_idx + fx.Int32(1)]
+            local_e = ws_local_id_ptr[e_idx] if has_mask else e_idx
             if cnt_e > fx.Int32(0):
-                exp_start = ws_offsets_ptr[e_idx]
-                exp_end = ws_offsets_ptr[e_idx + fx.Int32(1)]
                 pad_start = exp_start + cnt_e
                 pad_len = exp_end - pad_start
                 if tid < pad_len:
@@ -629,7 +731,6 @@ def _compile_sort_kernels(
                     sorted_weights_ptr[pad_start + tid] = fx.Float32(0.0)
                     if ep_mode:
                         route_dst_ptr[pad_start + tid] = fx.Int32(-1)
-                local_e = ws_local_id_ptr[e_idx] if has_mask else e_idx
                 blk_start = exp_start >> fx.Int32(bm_shift)
                 nblks = (exp_end - exp_start) >> fx.Int32(bm_shift)
                 b = tid
