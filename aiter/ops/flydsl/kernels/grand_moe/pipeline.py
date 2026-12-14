@@ -5950,7 +5950,7 @@ def get_compiled_pipeline(key: PipelineKey) -> dict:
 
     if key.direct_p2p_combine:
         k_g2 = cl.CUS_PER_XCD
-    elif key.ep_size == 4 and key.tp_size == 1 and key.model_dim == 4608:
+    elif key.ep_size in (4, 8) and key.tp_size == 1 and key.model_dim == 4608:
         k_g2 = 20
     elif key.ep_size >= 4 or key.ep_size == 2:
         k_g2 = 24
@@ -8677,9 +8677,24 @@ def run_grand_moe_pipeline(
             and ctx.model_dim == 4608
             and t_global <= (3072 if a_dtype == "fp8" else 2048)
         )
+        # EP8 TP1 D4608 A4W4: windowed INT4 + r13 (g_exp=6 + Progressive Phase 3) beats
+        # direct P2P at T_global >= 16384 on real routing (-4.8% at 16K, -12.0%..-15.4% at 32K)
+        # and at T_global >= 32768 on uniform routing (-4.2%..-5.5%). Keep A8W8 on direct P2P
+        # for 31.5 dB FP8 combine and faster 2K..16K latency.
+        ep8_win_a4w4 = (
+            ctx.ep_size == 8
+            and ctx.tp_size == 1
+            and ctx.model_dim == 4608
+            and a_dtype == "fp4"
+            and t_global >= 16384
+        )
         use_direct_p2p = (
             (world > 1)
-            and (ctx.ep_size >= 8 or env_direct_p2p == "1" or ep4_small_t_p2p)
+            and (
+                (ctx.ep_size >= 8 and not ep8_win_a4w4)
+                or env_direct_p2p == "1"
+                or ep4_small_t_p2p
+            )
             and (ctx.ep_size > 1)
             and (ctx.topk <= 8)
             and (epi_mode == "raw_bf16")
