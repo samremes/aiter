@@ -926,6 +926,10 @@ def grand_moe(
         )
     is_guinterleave = gate_mode == "interleave"
 
+    if ctx is not None:
+        tp_size = ctx.tp_size
+        ep_size = ctx.ep_size
+
     world = tp_size * ep_size
     t_in = x.shape[0]
     if t_global is None:
