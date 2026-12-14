@@ -74,10 +74,11 @@ H_POLL_READY = 15
 # 2-Slot (epoch & 1) Device Control Buffer (int32 words)
 # ---------------------------------------------------------------------------
 CTRL_MAX_WINS = 16
+CTRL_MAX_DISP_GRPS = 16
 CTRL_WORDS_PER_SLOT = 131_072
 CTRL_SLOTS = 2
 CTRL_TOTAL_WORDS = CTRL_WORDS_PER_SLOT * CTRL_SLOTS
-CTRL_CLEAR_PREFIX_WORDS = 12_288
+CTRL_CLEAR_PREFIX_WORDS = 16_384
 
 CTRL_P1_WGS_DONE = 0
 CTRL_ALL_DONE = 1
@@ -104,7 +105,17 @@ CTRL_BAND_ENC_DONE_BASE = 5760
 CTRL_SLOT_CREDITS_BASE = 9856
 CTRL_TRACK1_BASE = 9_920  # 9920..11099 reserved for Track 1 (Phase 2 / GEMM2)
 CTRL_TRACK2_BASE = 11_100  # 11100..12287 reserved for Track 2 (EP preamble)
-CTRL_HRDY_BASE = 12_288
+CTRL_T2_META_DONE = CTRL_TRACK2_BASE + 0  # [8] peer meta push WG-done counters
+CTRL_T2_PLAN_DONE = CTRL_TRACK2_BASE + 16  # [8] multi-WG pack_plan done counters
+CTRL_T2_PLAN_READY = CTRL_TRACK2_BASE + 32  # [8] multi-WG pack_plan scan-ready flags
+CTRL_T2_PLAN_WG_CNT = CTRL_TRACK2_BASE + 64  # [8 * 32] per-(peer, wg) hit counts
+CTRL_T2_PLAN_WG_OFF = (
+    CTRL_TRACK2_BASE + 320
+)  # [8 * 64] per-(peer, wg) exclusive offs + total
+CTRL_T2_QP_DONE = CTRL_TRACK2_BASE + 832  # [16] per-stripe quant_pack WG-done counters
+CTRL_T2_SDMA_STAGE = CTRL_TRACK2_BASE + 848  # [1] in-order stripe SDMA commit cursor
+CTRL_GEMM1_GRP_XCD_CUR_BASE = 12_288  # 16 groups * 8 XCDs * 32 words = 4096 words
+CTRL_HRDY_BASE = 16_384
 CTRL_FULL_CLEAR_WORDS = CTRL_HRDY_BASE + CTRL_MAX_WINS * 16 * 32
 
 # ---------------------------------------------------------------------------
@@ -191,6 +202,7 @@ CA_DIRECT_COMB_ORIG_ROW_OFF = CA_TRACK1_BASE + 5
 CA_TRACK2_BASE = 96  # 96..127 reserved for Track 2
 CA_DISP_PAY_ME = CA_TRACK2_BASE + 0
 CA_PEER_DISP_PAY_TAB = CA_TRACK2_BASE + 1
+CA_DISP_GRP_TILE_OFFS = CA_TRACK2_BASE + 2
 
 
 # ---------------------------------------------------------------------------
@@ -524,6 +536,11 @@ def validate_ctrl_layout() -> None:
             CTRL_BAND_ENC_DONE_BASE + CTRL_MAX_WINS * 8 * 32,
         ),
         ("slot_credits", CTRL_SLOT_CREDITS_BASE, CTRL_SLOT_CREDITS_BASE + 2 * 32),
+        (
+            "gemm1_grp_xcd_cur",
+            CTRL_GEMM1_GRP_XCD_CUR_BASE,
+            CTRL_GEMM1_GRP_XCD_CUR_BASE + CTRL_MAX_DISP_GRPS * 8 * 32,
+        ),
         ("hrdy", CTRL_HRDY_BASE, CTRL_WORDS_PER_SLOT),
     ]
     for name, start, end in ctrl_regions:

@@ -450,7 +450,10 @@ class GrandMoeContext:
             max_mgroups * 16, dtype=torch.int32, device=self.device
         )
         self.fast_sort_ws = torch.zeros(
-            5 * num_experts_total + 16, dtype=torch.int32, device=self.device
+            5 * num_experts_total + 544, dtype=torch.int32, device=self.device
+        )
+        self.ep_tok_loc_excl = torch.empty(
+            world * l_rows_max, dtype=torch.int32, device=self.device
         )
         self.mgroup_tab = torch.empty(
             (max_mgroups, 4), dtype=torch.int32, device=self.device
@@ -499,6 +502,12 @@ class GrandMoeContext:
         )
         self.ep_first_grp = torch.empty(
             (world, l_rows_max), dtype=torch.int32, device=self.device
+        )
+        self.ep_plan_ws = torch.empty(
+            (world, 32 * cl.CTRL_MAX_DISP_GRPS), dtype=torch.int32, device=self.device
+        )
+        self.disp_grp_tile_offs = torch.zeros(
+            cl.CTRL_MAX_DISP_GRPS + 1, dtype=torch.int32, device=self.device
         )
         self.ep_pack_src_row = torch.empty(
             (world, l_rows_max), dtype=torch.int32, device=self.device
@@ -577,6 +586,9 @@ class GrandMoeContext:
         self.call_args_tab[cl.CA_DISP_PAY_ME] = int(self.disp_pay_me_va)
         self.call_args_tab[cl.CA_PEER_DISP_PAY_TAB] = int(
             self.peer_disp_pay_tab.data_ptr()
+        )
+        self.call_args_tab[cl.CA_DISP_GRP_TILE_OFFS] = int(
+            self.disp_grp_tile_offs.data_ptr()
         )
         self.ctx_ptrs_tab = self.call_args_tab[:23]
 

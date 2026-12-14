@@ -10,6 +10,7 @@ from dataclasses import dataclass
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
+from flydsl._mlir.dialects import llvm as _llvm
 from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr import math as fmath
 from flydsl.expr.typing import T
@@ -34,6 +35,7 @@ class Gemm1Config:
     is_guinterleave: bool = False
     keep_h_in_lds: bool = False
     disp_group_sync: bool = False
+    g_exp: int = 1
     experts_per_disp_group: int = 16
     world: int = 8
     hss_preshuffled: bool = True
@@ -553,8 +555,17 @@ def emit_gemm1_8w_body(
     *,
     cfg: Gemm1Config,
     hrdy_epoch_va: fx.Int64 | None = None,
+    disp_grp_tile_offs_va: fx.Int64 | None = None,
+    trace_phases: bool = False,
+    trace_pt_va: fx.Int64 | None = None,
 ) -> None:
     del sorted_eids_va
+    DISP_GRP_SYNC = cfg.disp_group_sync and (cfg.world > 1) and (cfg.g_exp > 1)
+    TRACE_GRP = trace_phases and (trace_pt_va is not None)
+    if DISP_GRP_SYNC and disp_grp_tile_offs_va is None:
+        raise ValueError(
+            "emit_gemm1_8w_body requires disp_grp_tile_offs_va when disp_group_sync=True"
+        )
     tp = resolve_tile_params(cfg)
     BM_TOTAL = tp["bm_total"]
     BM_HALF = BM_TOTAL // 2
@@ -647,7 +658,6 @@ def emit_gemm1_8w_body(
 
     # Early exit if 0 active m-groups (1 scalar load, 0 loops)
     total_m_tiles = isa._uni_i32(isa.agent_ld_u32(total_m_tiles_va))
-    total_work = total_m_tiles * fx.Int32(N_SLICES)
 
     claim_lds_off = fx.Int32(CLAIM_LDS_OFF)
     xq_rsrc = isa.buf_rsrc(xq_va, fx.Int64(t_in_i32) * fx.Int64(A_ROW_BYTES))
@@ -678,16 +688,18 @@ def emit_gemm1_8w_body(
     my_xcd = isa.hw_xcc_id()
     my_wg_in_xcd = isa._uni_i32(bid >> fx.Int32(3))
 
-    def _map_xcd_off(cur_xcd: fx.Int32, off: fx.Int32) -> fx.Int32:
+    def _map_xcd_off(
+        cur_xcd: fx.Int32, off: fx.Int32, m0_arg: fx.Int32, mcnt_arg: fx.Int32
+    ) -> fx.Int32:
         if const_expr(N_SLICES == 1):
-            q = total_work // fx.Int32(cl.XCD_COUNT)
-            rem = total_work & fx.Int32(cl.XCD_COUNT - 1)
-            xcd_start = cur_xcd * q + (cur_xcd < rem).select(cur_xcd, rem)
+            q = mcnt_arg // fx.Int32(cl.XCD_COUNT)
+            rem = mcnt_arg & fx.Int32(cl.XCD_COUNT - 1)
+            xcd_start = m0_arg + cur_xcd * q + (cur_xcd < rem).select(cur_xcd, rem)
             return xcd_start + off
         else:
-            qm = total_m_tiles // fx.Int32(cl.XCD_COUNT)
-            rm = total_m_tiles & fx.Int32(cl.XCD_COUNT - 1)
-            xcd_m_start = cur_xcd * qm + (cur_xcd < rm).select(cur_xcd, rm)
+            qm = mcnt_arg // fx.Int32(cl.XCD_COUNT)
+            rm = mcnt_arg & fx.Int32(cl.XCD_COUNT - 1)
+            xcd_m_start = m0_arg + cur_xcd * qm + (cur_xcd < rm).select(cur_xcd, rm)
             xcd_m_len = qm + (cur_xcd < rm).select(fx.Int32(1), fx.Int32(0))
             if const_expr(cfg.tile_major):
                 ns_loc = off % fx.Int32(N_SLICES)
@@ -698,18 +710,31 @@ def emit_gemm1_8w_body(
             mt_loc = xcd_m_start + (off % safe_mlen)
             return (mt_loc << fx.Int32(8)) | ns_loc
 
-    def _xcd_len(cur_xcd: fx.Int32) -> fx.Int32:
+    def _xcd_len(cur_xcd: fx.Int32, mcnt_arg: fx.Int32) -> fx.Int32:
         if const_expr(N_SLICES == 1):
-            q = total_work // fx.Int32(cl.XCD_COUNT)
-            rem = total_work & fx.Int32(cl.XCD_COUNT - 1)
+            q = mcnt_arg // fx.Int32(cl.XCD_COUNT)
+            rem = mcnt_arg & fx.Int32(cl.XCD_COUNT - 1)
             return q + (cur_xcd < rem).select(fx.Int32(1), fx.Int32(0))
         else:
-            qm = total_m_tiles // fx.Int32(cl.XCD_COUNT)
-            rm = total_m_tiles & fx.Int32(cl.XCD_COUNT - 1)
+            qm = mcnt_arg // fx.Int32(cl.XCD_COUNT)
+            rm = mcnt_arg & fx.Int32(cl.XCD_COUNT - 1)
             xcd_m_len = qm + (cur_xcd < rm).select(fx.Int32(1), fx.Int32(0))
             return xcd_m_len * fx.Int32(N_SLICES)
 
-    def _xcd_bulk_end(xcd_len: fx.Int32) -> fx.Int32:
+    def _xcd_bulk_end(xcd_len: fx.Int32, grp_arg: fx.Int32) -> fx.Int32:
+        if const_expr(DISP_GRP_SYNC):
+            if const_expr(W_FP8):
+                b0 = xcd_len & (~(wgs_per_xcd - fx.Int32(1)))
+            else:
+                rem_bulk = (xcd_len > wgs_per_xcd).select(
+                    xcd_len - wgs_per_xcd, fx.Int32(0)
+                )
+                b_al = rem_bulk & (~(wgs_per_xcd - fx.Int32(1)))
+                b0 = (xcd_len >= wgs_per_xcd).select(
+                    (b_al > wgs_per_xcd).select(b_al, wgs_per_xcd),
+                    fx.Int32(0),
+                )
+            return (grp_arg == fx.Int32(0)).select(b0, fx.Int32(0))
         if const_expr(W_FP8):
             bulk_aligned = xcd_len & (~(wgs_per_xcd - fx.Int32(1)))
             return (bulk_aligned > wgs_per_xcd).select(bulk_aligned, wgs_per_xcd)
@@ -720,25 +745,38 @@ def emit_gemm1_8w_body(
             bulk_aligned = rem_bulk & (~(wgs_per_xcd - fx.Int32(1)))
             return (bulk_aligned > wgs_per_xcd).select(bulk_aligned, wgs_per_xcd)
 
-    def _claim_next_work() -> fx.Int32:
+    def _claim_next_work(
+        grp_arg: fx.Int32, m0_arg: fx.Int32, mcnt_arg: fx.Int32
+    ) -> fx.Int32:
         if (wave == fx.Int32(7)) & (lane == fx.Int32(0)):
             got = fx.Int32(-1)
             slot_base = (epoch_i32 & fx.Int32(1)) * fx.Int32(cl.CTRL_WORDS_PER_SLOT)
             d = fx.Int32(0)
             while (d < fx.Int32(cl.XCD_COUNT)) & (got < fx.Int32(0)):
                 cur_xcd = (my_xcd + d) & fx.Int32(cl.XCD_COUNT - 1)
-                xcd_len = _xcd_len(cur_xcd)
-                bulk_end = _xcd_bulk_end(xcd_len)
+                xcd_len = _xcd_len(cur_xcd, mcnt_arg)
+                bulk_end = _xcd_bulk_end(xcd_len, grp_arg)
                 if xcd_len > bulk_end:
-                    cur_addr = ctrl_va + (
-                        fx.Int64(slot_base)
-                        + fx.Int64(cl.CTRL_GEMM1_XCD_CUR_BASE)
-                        + fx.Int64(cur_xcd) * fx.Int64(32)
-                    ) * fx.Int64(4)
+                    if const_expr(DISP_GRP_SYNC):
+                        cur_addr = ctrl_va + (
+                            fx.Int64(slot_base)
+                            + fx.Int64(cl.CTRL_GEMM1_GRP_XCD_CUR_BASE)
+                            + (
+                                fx.Int64(grp_arg) * fx.Int64(cl.XCD_COUNT)
+                                + fx.Int64(cur_xcd)
+                            )
+                            * fx.Int64(32)
+                        ) * fx.Int64(4)
+                    else:
+                        cur_addr = ctrl_va + (
+                            fx.Int64(slot_base)
+                            + fx.Int64(cl.CTRL_GEMM1_XCD_CUR_BASE)
+                            + fx.Int64(cur_xcd) * fx.Int64(32)
+                        ) * fx.Int64(4)
                     if isa.agent_ld_u32(cur_addr) < (xcd_len - bulk_end):
                         off = bulk_end + isa.agent_atomic_add_i32(cur_addr, fx.Int32(1))
                         if off < xcd_len:
-                            got = _map_xcd_off(cur_xcd, off)
+                            got = _map_xcd_off(cur_xcd, off, m0_arg, mcnt_arg)
                 d = d + fx.Int32(1)
             _lds_st_i32(lds_base_i32, claim_lds_off, got)
         isa.s_barrier()
@@ -746,6 +784,107 @@ def emit_gemm1_8w_body(
         if const_expr(CLAIM_NEEDS_POST_BARRIER):
             isa.s_barrier()
         return wid
+
+    def _advance_disp_group(
+        start_g: fx.Int32,
+    ) -> tuple[fx.Int32, fx.Int32, fx.Int32, fx.Int32, fx.Int32, fx.Int32]:
+        g_cur = isa._uni_i32(start_g)
+        wid = fx.Int32(-1)
+        out_m0 = fx.Int32(0)
+        out_mcnt = fx.Int32(0)
+        out_slim = fx.Int32(0)
+        out_soff = fx.Int32(0)
+        while (g_cur < fx.Int32(cfg.g_exp)) & (wid < fx.Int32(0)):
+            m0 = isa._uni_i32(
+                isa.agent_ld_u32(disp_grp_tile_offs_va + fx.Int64(g_cur) * fx.Int64(4))
+            )
+            m1 = isa._uni_i32(
+                isa.agent_ld_u32(
+                    disp_grp_tile_offs_va + fx.Int64(g_cur + fx.Int32(1)) * fx.Int64(4)
+                )
+            )
+            mcnt = isa._uni_i32(m1 - m0)
+            if mcnt > fx.Int32(0):
+                if const_expr(TRACE_GRP):  # noqa: SIM102
+                    if (bid == fx.Int32(0)) & (tid == fx.Int32(0)):
+                        isa.agent_st_u64(
+                            trace_pt_va
+                            + fx.Int64(fx.Int32(3 * 64) + g_cur * fx.Int32(2))
+                            * fx.Int64(8),
+                            isa.s_memrealtime(),
+                        )
+                if wave == fx.Int32(0):
+                    sdma.wait_ipc_flags_sys(
+                        ipc_me_va,
+                        cl.PH_DISP_DATA,
+                        g_cur,
+                        rank_i32,
+                        epoch_i32,
+                        cfg.world,
+                        lane,
+                        err_va,
+                        include_self=False,
+                    )
+                isa.s_barrier()
+                if tid == fx.Int32(0):
+                    slot_base_i = (epoch_i32 & fx.Int32(1)) * fx.Int32(
+                        cl.CTRL_WORDS_PER_SLOT
+                    )
+                    # Invalidate XCD L2 once per XCD (on its first non-empty group) to drop
+                    # stale disp_slot.xq lines from epoch - 2. Subsequent groups never share
+                    # 128B XQ cachelines (xq_b % 256 == 0) and XS bypasses L2 via AUX_SYS,
+                    # so skipping mid-flight L2 wipes preserves W1 reuse across groups.
+                    inv_va = ctrl_va + (
+                        fx.Int64(slot_base_i)
+                        + fx.Int64(cl.CTRL_GEMM1_GRP_XCD_CUR_BASE)
+                        + fx.Int64(my_xcd) * fx.Int64(32)
+                        + fx.Int64(1)
+                    ) * fx.Int64(4)
+                    if isa.agent_ld_u32(inv_va) < fx.Int32(1024):
+                        prev_inv = isa.agent_atomic_add_i32(inv_va, fx.Int32(1))
+                        if prev_inv == fx.Int32(0):
+                            _llvm.inline_asm(
+                                None,
+                                [],
+                                "buffer_inv sc0 sc1",
+                                "",
+                                has_side_effects=True,
+                            )
+                            isa.wait_vmcnt(0)
+                            isa.agent_atomic_add_i32(inv_va, fx.Int32(1024))
+                        else:
+                            while isa.agent_ld_u32(inv_va) < fx.Int32(1024):
+                                rocdl.s_sleep(1)
+                isa.s_barrier()
+                if const_expr(TRACE_GRP):  # noqa: SIM102
+                    if (bid == fx.Int32(0)) & (tid == fx.Int32(0)):
+                        isa.agent_st_u64(
+                            trace_pt_va
+                            + fx.Int64(
+                                fx.Int32(3 * 64) + g_cur * fx.Int32(2) + fx.Int32(1)
+                            )
+                            * fx.Int64(8),
+                            isa.s_memrealtime(),
+                        )
+                xlen = isa._uni_i32(_xcd_len(my_xcd, mcnt))
+                bend = isa._uni_i32(_xcd_bulk_end(xlen, g_cur))
+                slim = isa._uni_i32((bend < xlen).select(bend, xlen))
+                soff = my_wg_in_xcd
+                if soff < slim:
+                    wid = isa._uni_i32(_map_xcd_off(my_xcd, soff, m0, mcnt))
+                    soff = isa._uni_i32(soff + wgs_per_xcd)
+                else:
+                    wid = _claim_next_work(g_cur, m0, mcnt)
+                if wid >= fx.Int32(0):
+                    out_m0 = m0
+                    out_mcnt = mcnt
+                    out_slim = slim
+                    out_soff = soff
+                else:
+                    g_cur = isa._uni_i32(g_cur + fx.Int32(1))
+            else:
+                g_cur = isa._uni_i32(g_cur + fx.Int32(1))
+        return g_cur, out_m0, out_mcnt, out_slim, out_soff, wid
 
     lanes_per_row_x = KH_X // 16
     rows_per_dma_x = 64 // lanes_per_row_x
@@ -756,19 +895,26 @@ def emit_gemm1_8w_body(
     N_TILES_I = BN_I // 16
     W1_HALF_BYTES = N_TILES_I * KH_W * 16
 
-    my_xcd_len = isa._uni_i32(_xcd_len(my_xcd))
-    my_bulk_end = isa._uni_i32(_xcd_bulk_end(my_xcd_len))
-    my_static_limit = (my_bulk_end < my_xcd_len).select(my_bulk_end, my_xcd_len)
+    cur_grp = fx.Int32(0)
+    g_m0 = fx.Int32(0)
+    g_m_cnt = total_m_tiles
+    my_static_limit = fx.Int32(0)
     static_off = my_wg_in_xcd
-
     work_id = fx.Int32(-1)
-    if total_m_tiles > fx.Int32(0):
-        if static_off < my_static_limit:
-            work_id = isa._uni_i32(_map_xcd_off(my_xcd, static_off))
-            static_off = static_off + wgs_per_xcd
-        else:
-            work_id = _claim_next_work()
-    last_disp_grp = fx.Int32(-1)
+    if const_expr(DISP_GRP_SYNC):
+        cur_grp, g_m0, g_m_cnt, my_static_limit, static_off, work_id = (
+            _advance_disp_group(fx.Int32(0))
+        )
+    else:
+        my_xcd_len = isa._uni_i32(_xcd_len(my_xcd, g_m_cnt))
+        my_bulk_end = isa._uni_i32(_xcd_bulk_end(my_xcd_len, cur_grp))
+        my_static_limit = (my_bulk_end < my_xcd_len).select(my_bulk_end, my_xcd_len)
+        if total_m_tiles > fx.Int32(0):
+            if static_off < my_static_limit:
+                work_id = isa._uni_i32(_map_xcd_off(my_xcd, static_off, g_m0, g_m_cnt))
+                static_off = static_off + wgs_per_xcd
+            else:
+                work_id = _claim_next_work(cur_grp, g_m0, g_m_cnt)
 
     while work_id >= fx.Int32(0):
         m_tile = work_id if const_expr(N_SLICES == 1) else (work_id >> fx.Int32(8))
@@ -790,22 +936,6 @@ def emit_gemm1_8w_body(
             m_pack = ((m_row >> fx.Int32(5)) & fx.Int32(0xFFFF)) | (
                 (row_end >> fx.Int32(5)) << fx.Int32(16)
             )
-            if const_expr(cfg.disp_group_sync and cfg.world > 1):
-                disp_grp = e // fx.Int32(cfg.experts_per_disp_group)
-                if disp_grp != last_disp_grp:
-                    if wave == fx.Int32(0):
-                        sdma.wait_ipc_flags_sys(
-                            ipc_me_va,
-                            cl.PH_DISP_DATA,
-                            disp_grp,
-                            rank_i32,
-                            epoch_i32,
-                            cfg.world,
-                            lane,
-                            err_va,
-                        )
-                    isa.s_barrier()
-                    last_disp_grp = disp_grp
 
             # 64-bit per-expert weight base addresses (safe for > 4 GiB weights)
             w1_rsrc = isa.buf_rsrc(
@@ -4309,10 +4439,15 @@ def emit_gemm1_8w_body(
         if static_off < my_static_limit:
             if const_expr(not CLAIM_NEEDS_POST_BARRIER):
                 isa.s_barrier()
-            work_id = isa._uni_i32(_map_xcd_off(my_xcd, static_off))
+            work_id = isa._uni_i32(_map_xcd_off(my_xcd, static_off, g_m0, g_m_cnt))
             static_off = static_off + wgs_per_xcd
         else:
-            work_id = _claim_next_work()
+            work_id = _claim_next_work(cur_grp, g_m0, g_m_cnt)
+            if const_expr(DISP_GRP_SYNC):  # noqa: SIM102
+                if work_id < fx.Int32(0):
+                    cur_grp, g_m0, g_m_cnt, my_static_limit, static_off, work_id = (
+                        _advance_disp_group(cur_grp + fx.Int32(1))
+                    )
 
 
 @flyc.jit

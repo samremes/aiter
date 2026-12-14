@@ -191,13 +191,11 @@ def _sdma_commit_slot_with_pad(
             isa.sys_st_u64(wptr_va, pad_next)
             isa.wait_vmcnt(0)
             isa.sys_st_u64(db_va, pad_next)
-            isa.wait_vmcnt(0)
             isa.agent_st_u64(commit_va, pad_next)
             isa.wait_vmcnt(0)
         isa.sys_st_u64(wptr_va, next_bytes)
         isa.wait_vmcnt(0)
         isa.sys_st_u64(db_va, next_bytes)
-        isa.wait_vmcnt(0)
         isa.agent_st_u64(commit_va, next_bytes)
         isa.wait_vmcnt(0)
 
@@ -461,8 +459,9 @@ def sdma_put_batched_1d(
     *,
     mp: bool = True,
     q_sub: int = 0,
+    emit_signal: bool = True,
 ) -> None:
-    """Batch 1 <= N <= 7 COPY_LINEAR packets + 1 ATOMIC_SWAP64 into one 256B slot."""
+    """Batch 1 <= N <= 7 COPY_LINEAR packets (+ optional ATOMIC_SWAP64) into one 256B slot."""
     n = len(copies)
     if not (1 <= n <= 7):
         raise ValueError(f"sdma_put_batched_1d supports 1 <= N <= 7 copies, got {n}")
@@ -482,11 +481,15 @@ def sdma_put_batched_1d(
             _emit_copy_linear(slot_va, dw_off, src_va, dst_va, fx.Int32(nbytes))
             dw_off += 7
 
-        _emit_atomic_swap64(slot_va, dw_off, flag_va, epoch_u64)
-        dw_off += 8
+        if fx.const_expr(emit_signal):
+            _emit_atomic_swap64(slot_va, dw_off, flag_va, epoch_u64)
+            dw_off += 8
 
-        for dw in fx.range_constexpr(dw_off, 64):
-            _write_dw(slot_va, dw, PKT_NOP_DW0)
+        if dw_off & 1:
+            _write_dw(slot_va, dw_off, PKT_NOP_DW0)
+            dw_off += 1
+        for dw in fx.range_constexpr(dw_off, 64, 2):
+            isa.sys_st_u64(slot_va + fx.Int64(dw * 4), fx.Int64(0))
 
         _sdma_commit_slot_with_pad(
             h_row_va,
