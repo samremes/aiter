@@ -38,6 +38,9 @@ class Gemm2Config:
     wait_g1_done_before_w1: bool = False
     n_prod_g1: int = 256
     direct_p2p_combine: bool = False
+    # Non-SP direct P2P: sorted_ids already carry global token indices u in [0, t_global),
+    # so owner = u // l_rows and orig_row = u % l_rows without reading dc_orig_rsrc.
+    direct_p2p_no_orig: bool = False
     world: int = 1
     # Per-item overhead (claim, m-group load, end-of-item store drain) for the subtile
     # split chooser, in 1/4096 subtile: base + t_global * per_tok / tiles. 0 = ignore.
@@ -46,6 +49,8 @@ class Gemm2Config:
     # Wide-N: both 4-wave halves share the tile's bm_total (<= 64) rows and each computes
     # its own 256-col N-subtile, so one K-loop pass covers two subtiles.
     wide_n: bool = False
+    # Non-temporal streaming for single-tile W2 reads (avoids L2 thrashing at small T).
+    w2_nt: bool = False
 
 
 def resolve_gemm2_mode(cfg: Gemm2Config) -> str:
@@ -114,14 +119,14 @@ def _validate_cfg(cfg: Gemm2Config) -> str:
             )
     if cfg.wide_n and not (
         mode == "long_k_pingpong"
-        and cfg.bm_total == 64
+        and cfg.bm_total in (32, 64)
         and cfg.h_dtype == "fp4"
         and cfg.w2_dtype == "fp4"
         and cfg.direct_p2p_combine
         and cfg.bd_win % 512 == 0
     ):
         raise ValueError(
-            "wide_n requires long_k_pingpong, bm_total=64, fp4 H/W2, "
+            "wide_n requires long_k_pingpong, bm_total in (32, 64), fp4 H/W2, "
             "direct_p2p_combine and an even number of 256-col subtiles"
         )
     return mode
@@ -2008,12 +2013,13 @@ def _emit_mode_c2_or_c3(
     if const_expr(cfg.direct_p2p_combine):
         dc_slot = fx.Int32(epoch_i32) & fx.Int32(1)
         dc_slot_off = fx.Int64(dc_slot) * fx.Int64(direct_comb_slot_bytes)
-        dc_orig_base_va = (
-            fx.Int64(direct_comb_me_va)
-            + dc_slot_off
-            + fx.Int64(direct_comb_orig_row_off)
-        )
-        dc_orig_rsrc = isa.buf_rsrc(dc_orig_base_va, 0x7FFFF000)
+        if const_expr(not cfg.direct_p2p_no_orig):
+            dc_orig_base_va = (
+                fx.Int64(direct_comb_me_va)
+                + dc_slot_off
+                + fx.Int64(direct_comb_orig_row_off)
+            )
+            dc_orig_rsrc = isa.buf_rsrc(dc_orig_base_va, 0x7FFFF000)
         dc_peer_rsrcs = []
         for p_dc in range_constexpr(cfg.world):
             p_dc_va = (
@@ -2074,7 +2080,12 @@ def _emit_mode_c2_or_c3(
             else:
                 g_voff_seq = g_voff_base
             isa.buf_dma_lds_16b(
-                lds_dst_w, w2_rsrc, g_voff_seq, 0, uniform_lds=True, aux=isa.AUX_SC0
+                lds_dst_w,
+                w2_rsrc,
+                g_voff_seq,
+                0,
+                uniform_lds=True,
+                aux=isa.AUX_NT if const_expr(cfg.w2_nt) else isa.AUX_SC0,
             )
 
         for ch in range_constexpr(half_chunks):
@@ -2275,11 +2286,13 @@ def _emit_mode_c2_or_c3(
         valid_u = (fx.Uint32(u) < fx.Uint32(t_valid_i32)) & (
             fx.Uint32(topk_slot) < fx.Uint32(cfg.topk)
         )
-        orig_voff = valid_u.select(u * fx.Int32(4), fx.Int32(cl.DROP_OFF))
-        orig_row = isa.buf_load_i32(dc_orig_rsrc, orig_voff, 0, aux=isa.AUX_SYS)
-        owner_rank = valid_u.select(
-            fx.Int32(fx.Uint32(u) // fx.Uint32(fx.Int32(l_rows_i32))), fx.Int32(-1)
-        )
+        owner_raw = fx.Int32(fx.Uint32(u) // fx.Uint32(fx.Int32(l_rows_i32)))
+        owner_rank = valid_u.select(owner_raw, fx.Int32(-1))
+        if const_expr(cfg.direct_p2p_no_orig):
+            orig_row = u - owner_raw * fx.Int32(l_rows_i32)
+        else:
+            orig_voff = valid_u.select(u * fx.Int32(4), fx.Int32(cl.DROP_OFF))
+            orig_row = isa.buf_load_i32(dc_orig_rsrc, orig_voff, 0, aux=isa.AUX_SYS)
         dst_slot_row = valid_u.select(
             orig_row * fx.Int32(cfg.topk) + fx.Int32(topk_slot), fx.Int32(-1)
         )

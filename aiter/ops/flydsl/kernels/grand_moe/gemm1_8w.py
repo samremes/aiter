@@ -169,10 +169,38 @@ def resolve_tile_params(cfg: Gemm1Config) -> dict:
         else:
             bn_i = min(cfg.inter_dim_loc, 384)
         w1_aux = isa.AUX_SC0
+    elif mode == "l2_sweep_nt":
+        bm_total = 64
+        bn_i = min(cfg.inter_dim_loc, 256 if is_a8w8 else 384)
+        w1_aux = isa.AUX_NT
+    elif mode == "l2_sweep_256_nt":
+        bm_total = 64
+        bn_i = min(cfg.inter_dim_loc, 256)
+        w1_aux = isa.AUX_NT
+    elif mode == "m2_nt1_nt":
+        bm_total = 128
+        bn_i = min(cfg.inter_dim_loc, 128 if is_a8w8 else 256)
+        w1_aux = isa.AUX_NT
+    elif mode == "small_m_nt":
+        bm_total = 32
+        bn_i = min(cfg.inter_dim_loc, 256 if is_a8w8 else 384)
+        w1_aux = isa.AUX_NT
+    elif mode == "small_m_256_nt":
+        bm_total = 32
+        bn_i = min(cfg.inter_dim_loc, 256)
+        w1_aux = isa.AUX_NT
+    elif mode == "l2_sweep_128":
+        bm_total = 64
+        bn_i = min(cfg.inter_dim_loc, 128)
+        w1_aux = isa.AUX_NONE if is_a8w8 else isa.AUX_SC0
     elif mode == "l2_sweep_192":
         bm_total = 64
         bn_i = min(cfg.inter_dim_loc, 192)
         w1_aux = isa.AUX_SC0
+    elif mode == "l2_sweep_256":
+        bm_total = 64
+        bn_i = min(cfg.inter_dim_loc, 256)
+        w1_aux = isa.AUX_NONE if is_a8w8 else isa.AUX_SC0
     elif mode == "m2_nt1":
         bm_total = 128
         if is_a8w8 and cfg.inter_dim_loc >= 256 and (cfg.inter_dim_loc % 128) == 0:
@@ -206,6 +234,14 @@ def resolve_tile_params(cfg: Gemm1Config) -> dict:
         else:
             bn_i = min(cfg.inter_dim_loc, 384)
         w1_aux = isa.AUX_NONE if is_a8w8 else isa.AUX_NT
+    elif mode == "small_m_256":
+        bm_total = 32
+        bn_i = min(cfg.inter_dim_loc, 256)
+        w1_aux = isa.AUX_NONE if is_a8w8 else isa.AUX_SC0
+    elif mode == "small_m_128":
+        bm_total = 32
+        bn_i = min(cfg.inter_dim_loc, 128)
+        w1_aux = isa.AUX_NONE if is_a8w8 else isa.AUX_SC0
     else:
         raise ValueError(f"Unsupported tile_mode={cfg.tile_mode}")
 

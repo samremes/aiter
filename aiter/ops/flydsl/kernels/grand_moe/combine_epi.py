@@ -7540,19 +7540,30 @@ def emit_direct_p2p_owner_reduce_8w(
     model_dim: int,
     topk: int,
     num_experts_total: int,
+    world: int = 1,
+    output_sp: bool = True,
+    peer_ag_tab_va: fx.Int64 | int = 0,
+    ag_slot0_off: int = 0,
+    ag_slot_bytes: int = 0,
+    l_rows_i32: fx.Int32 | int = 0,
+    rank_i32: fx.Int32 | int = 0,
+    ag_mode: str = "cu_c8_ipc",
 ) -> None:
     """k-slot owner reduce for Direct CU-P2P fp8_blockwise_1x32 combine.
 
-    Flat over (row, 16-col chunk) so every thread works. Loads all top-k ids
-    up front, then issues all slot loads before a single wait. Invalid slots
-    load from an out-of-range offset, so the buffer returns zeros. Slots are
-    summed in order s = 0..topk-1.
+    - ``output_sp=True``: flat over (row, 16-col chunk) writing BF16 to ``out_va``.
+    - ``output_sp=False, ag_mode in ("cu_c8_ipc", "cu_c8_fg")``: flat over
+      (row, 8-col chunk) so every lane writes ONE contiguous 16 B BF16 vector
+      (1024 B/wave coalesced, zero gaps) to local ``out_va`` and ring-staggered
+      over xGMI (``AUX_SYS_NT``) into remote peers' AG slot.
+    - ``output_sp=False, ag_mode == "sdma_1d"``: flat over (row, 8-col chunk)
+      writing coalesced 16 B BF16 with ``AUX_SYS`` to local ``out_va`` so the
+      subsequent IOD SDMA ``sdma_put_1d`` reads coherent memory directly.
     """
     tid = fx.Int32(gpu.thread_id("x"))
     wg_x = fx.Int32(gpu.block_id("x"))
     grid_x = fx.Int32(gpu.grid_dim.x)
 
-    n_chunks_16 = model_dim // 16
     slot = epoch_i32 & fx.Int32(1)
     slot_base_va = direct_comb_me_va + fx.Int64(slot) * fx.Int64(direct_comb_slot_bytes)
     fp8_rsrc = isa.buf_rsrc(slot_base_va, fx.Int32(direct_comb_s8_off))
@@ -7560,11 +7571,110 @@ def emit_direct_p2p_owner_reduce_8w(
         slot_base_va + fx.Int64(direct_comb_s8_off),
         fx.Int32(direct_comb_slot_bytes - direct_comb_s8_off),
     )
-    out_rsrc = isa.buf_rsrc(out_va, valid_owner_rows_i32 * fx.Int32(model_dim * 2))
-    ids_rsrc = isa.buf_rsrc(topk_ids_va, valid_owner_rows_i32 * fx.Int32(topk * 4))
+    row_base_i64 = (
+        fx.Int64(fx.Int32(rank_i32)) * fx.Int64(fx.Int32(l_rows_i32))
+        if fx.const_expr(not output_sp)
+        else fx.Int64(0)
+    )
+    out_bytes = valid_owner_rows_i32 * fx.Int32(model_dim * 2)
+    out_rsrc = isa.buf_rsrc(
+        out_va + row_base_i64 * fx.Int64(model_dim * 2),
+        out_bytes,
+    )
+    ids_rsrc = isa.buf_rsrc(
+        topk_ids_va + row_base_i64 * fx.Int64(topk * 4),
+        valid_owner_rows_i32 * fx.Int32(topk * 4),
+    )
     oob = fx.Int32(0x7FFFFF00)
-
     s8_row_bytes = model_dim // 32
+
+    if fx.const_expr((not output_sp) and (world > 1)):
+        # Coalesced 8-element (16 B BF16) per-lane layout: 64 lanes = 1024 B contiguous!
+        do_cu_push = ag_mode in ("cu_c8_ipc", "cu_c8_fg")
+        local_out_aux = isa.AUX_SYS if ag_mode == "sdma_1d" else isa.AUX_SC1
+        if fx.const_expr(do_cu_push):
+            ag_slot_off = (
+                fx.Int64(ag_slot0_off)
+                + fx.Int64(slot) * fx.Int64(ag_slot_bytes)
+                + row_base_i64 * fx.Int64(model_dim * 2)
+            )
+            # Ring-staggered peer order: step s in 1..world-1 -> peer = (rank + s) % world
+            # Eliminates N:1 incast onto rank 0!
+            ag_peer_rsrcs = []
+            for p_step in fx.range_constexpr(1, world):
+                p_tgt = (fx.Int32(rank_i32) + fx.Int32(p_step)) % fx.Int32(world)
+                p_base_va = isa._uni_i64(
+                    isa.agent_ld_u64(
+                        fx.Int64(peer_ag_tab_va) + fx.Int64(p_tgt) * fx.Int64(8)
+                    )
+                )
+                ag_peer_rsrcs.append(isa.buf_rsrc(p_base_va + ag_slot_off, out_bytes))
+
+        n_chunks_8 = model_dim // 8
+        total_8 = valid_owner_rows_i32 * fx.Int32(n_chunks_8)
+        g = wg_x * fx.Int32(cl.BLOCK_THREADS) + tid
+        while g < total_8:
+            r = g // fx.Int32(n_chunks_8)
+            c8 = g - r * fx.Int32(n_chunks_8)
+            s8_byte_in_row = c8 >> fx.Int32(2)
+            s8_word_off = s8_byte_in_row & fx.Int32(~3)
+            s8_byte_shift = (s8_byte_in_row & fx.Int32(3)) * fx.Int32(8)
+            ids_off = r * fx.Int32(topk * 4)
+            eids = []
+            if fx.const_expr(topk % 4 == 0):
+                for q in fx.range_constexpr(topk // 4):
+                    v4 = isa.buf_load_v4i32(ids_rsrc, ids_off + fx.Int32(16 * q), 0)
+                    for j in fx.range_constexpr(4):
+                        eids.append(fx.Int32(v4[j]))
+            else:
+                for s in fx.range_constexpr(topk):
+                    eids.append(
+                        isa.buf_load_i32(ids_rsrc, ids_off + fx.Int32(4 * s), 0)
+                    )
+            isa.wait_vmcnt(0)
+            v_fp8_0 = []
+            v_fp8_1 = []
+            v_s8 = []
+            for s in fx.range_constexpr(topk):
+                ok = fx.Uint32(eids[s]) < fx.Uint32(num_experts_total)
+                slot_row = r * fx.Int32(topk) + fx.Int32(s)
+                fp8_voff = ok.select(
+                    slot_row * fx.Int32(model_dim) + c8 * fx.Int32(8), oob
+                )
+                s8_voff = ok.select(
+                    slot_row * fx.Int32(s8_row_bytes) + s8_word_off, oob
+                )
+                v_fp8_0.append(isa.buf_load_i32(fp8_rsrc, fp8_voff, 0, aux=isa.AUX_SYS))
+                v_fp8_1.append(
+                    isa.buf_load_i32(
+                        fp8_rsrc, fp8_voff + fx.Int32(4), 0, aux=isa.AUX_SYS
+                    )
+                )
+                v_s8.append(isa.buf_load_i32(s8_rsrc, s8_voff, 0, aux=isa.AUX_SYS))
+            isa.wait_vmcnt(0)
+            acc = [fx.Float32(0.0)] * 8
+            for s in fx.range_constexpr(topk):
+                e8 = (v_s8[s].shrui(s8_byte_shift)) & fx.Int32(0xFF)
+                sc_f32 = (e8 << fx.Int32(23)).bitcast(fx.Float32)
+                vals0 = isa.unpack_fp8x4_f32(v_fp8_0[s], sc_f32)
+                vals1 = isa.unpack_fp8x4_f32(v_fp8_1[s], sc_f32)
+                for k_i in fx.range_constexpr(4):
+                    acc[k_i] = acc[k_i] + vals0[k_i]
+                    acc[4 + k_i] = acc[4 + k_i] + vals1[k_i]
+            out_w = [_pack_bf16x2(acc[2 * j], acc[2 * j + 1]) for j in range(4)]
+            v4_out = fx.Vector.from_elements(out_w, fx.Int32)
+            out_voff = r * fx.Int32(model_dim * 2) + c8 * fx.Int32(16)
+            isa.buf_store_v4i32(v4_out, out_rsrc, out_voff, 0, aux=local_out_aux)
+            if fx.const_expr(do_cu_push):
+                for p_idx in fx.range_constexpr(world - 1):
+                    isa.buf_store_v4i32(
+                        v4_out, ag_peer_rsrcs[p_idx], out_voff, 0, aux=isa.AUX_SYS_NT
+                    )
+            g = g + grid_x * fx.Int32(cl.BLOCK_THREADS)
+        isa.wait_vmcnt(0)
+        return
+
+    n_chunks_16 = model_dim // 16
     total = valid_owner_rows_i32 * fx.Int32(n_chunks_16)
     g = wg_x * fx.Int32(cl.BLOCK_THREADS) + tid
     while g < total:

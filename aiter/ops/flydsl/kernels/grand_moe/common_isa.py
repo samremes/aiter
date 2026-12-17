@@ -799,6 +799,8 @@ def fast_launcher(exe):
     """Wrap a @flyc.jit launcher with tensor_shim._run_compiled for ~2 us dispatch."""
     import inspect
 
+    import flydsl.compiler as _flyc
+
     from aiter.ops.flydsl.kernels import tensor_shim as _ts
 
     fn = getattr(exe, "func", getattr(exe, "__wrapped__", exe))
@@ -807,18 +809,27 @@ def fast_launcher(exe):
     n_non_stream = len(params) - 1 if has_stream else len(params)
     defaults = [p.default for p in params[:n_non_stream]]
 
-    def _call(*args, stream=None):
-        if not has_stream:
-            return _ts._run_compiled(exe, *args)
-        if stream is None and len(args) > n_non_stream:
-            return _ts._run_compiled(exe, *args)
+    def _full_args(args, stream):
+        if not has_stream or (stream is None and len(args) > n_non_stream):
+            return args
+        s_arg = params[-1].default if stream is None else stream
         if len(args) < n_non_stream:
-            padded = list(args) + defaults[len(args) : n_non_stream]
-            return _ts._run_compiled(
-                exe, *padded, params[-1].default if stream is None else stream
-            )
-        return _ts._run_compiled(
-            exe, *args, params[-1].default if stream is None else stream
-        )
+            return (*args, *defaults[len(args) : n_non_stream], s_arg)
+        return (*args, s_arg)
 
+    def _call(*args, stream=None):
+        return _ts._run_compiled(exe, *_full_args(args, stream))
+
+    def _preload(*args, stream=None):
+        if getattr(exe, "_cf", None) is not None:
+            return
+        full_args = _full_args(args, stream)
+        try:
+            cf = _flyc.compile(exe, *full_args, compile_only=True)
+        except TypeError:
+            cf = _ts._preload_compiled(exe, *full_args)
+        if callable(cf):
+            exe._cf = cf
+
+    _call.preload = _preload
     return _call
