@@ -1102,9 +1102,24 @@ def grand_moe(
     )
 
 
+def precompile_grand_moe(
+    ctx: GrandMoeContext,
+    specs: list[dict] | tuple[dict, ...],
+    *,
+    device: torch.device | int | None = None,
+):
+    """Precompile and eagerly load all unique Grand MoE pipeline bundles across ``specs``."""
+    return _pipe.precompile_grand_moe_pipelines(ctx, specs, device=device)
+
+
+default_precompile_token_counts = _pipe.default_precompile_token_counts
+
+
 __all__ = [
     "GrandMoeContext",
     "GrandMoeResult",
+    "default_precompile_token_counts",
     "grand_moe",
+    "precompile_grand_moe",
     "prepare_grand_moe_weights",
 ]

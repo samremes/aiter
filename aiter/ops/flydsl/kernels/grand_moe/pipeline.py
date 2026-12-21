@@ -9452,55 +9452,54 @@ def _prepare_sparse_ep_dispatch(
     return ids_recv, w_recv, w_l_rows
 
 
-def run_grand_moe_pipeline(
+_PRECOMPILE_ANCHOR_TOKENS = (64, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768)
+
+
+def default_precompile_token_counts(
+    min_tokens: int = 512,
+    max_tokens: int = 8192,
+) -> tuple[int, ...]:
+    """Return representative ``t_global`` values covering every ``PipelineKey`` regime in ``[min_tokens, max_tokens]``."""
+    lo = max(1, int(min_tokens))
+    hi = max(lo, int(max_tokens))
+    pts = [lo]
+    for t in _PRECOMPILE_ANCHOR_TOKENS:
+        if lo < t < hi:
+            pts.append(t)
+    if hi != lo:
+        pts.append(hi)
+    return tuple(pts)
+
+
+def select_pipeline_key(
     ctx,
-    x: torch.Tensor,
-    topk_ids: torch.Tensor,
-    topk_weights: torch.Tensor,
-    w1: torch.Tensor,
-    w2: torch.Tensor,
-    w1_scale: torch.Tensor,
-    w2_scale: torch.Tensor,
     *,
     t_global: int,
     input_sp: bool,
     output_sp: bool,
     a_dtype: str,
-    x_scale: torch.Tensor | None,
+    w1_dtype: str,
     h_dtype: str,
+    w2_dtype: str,
     p_dtype: str,
     wire_format: str,
     act: str,
     situ_beta1: float,
     situ_beta2: float,
-    clamp_limit: float,
     epi_mode: str,
     out_dtype: str,
-    residual: torch.Tensor | None,
-    norm_weight: torch.Tensor | None,
-    eps: float,
     unit_offset_norm: bool,
     is_guinterleave: bool = False,
-    out: torch.Tensor,
-    residual_out: torch.Tensor | None,
-    out_scale: torch.Tensor | None,
-) -> None:
-    """Execute full Grand MoE WP-A..E pipeline (100% stream-aware, zero host sync)."""
+    x_is_bf16: bool = True,
+) -> tuple[PipelineKey, bool, bool, int, bool]:
+    """Select the exact ``PipelineKey`` and runtime routing flags for ``(ctx, t_global, ...)``."""
     world = ctx.world
-    rank = ctx.rank
     l_rows = cl.sp_owner_rows(t_global, world)
-    valid_owner_rows = (
-        x.shape[0] if input_sp else max(0, min(l_rows, t_global - rank * l_rows))
-    )
-    valid_rows_per_rank = x.shape[0] if input_sp else -1
 
     p_hit = cl.p_hit_ep_group(ctx.num_experts_total, ctx.topk, ctx.ep_size)
     dense_mode = p_hit > 0.95
     dense_combine = dense_mode or (not input_sp)
     small_t_fused = t_global <= 1024
-
-    w1_dtype = "fp8" if w1.dtype == torch.float8_e4m3fn else "fp4"
-    w2_dtype = "fp8" if w2.dtype == torch.float8_e4m3fn else "fp4"
 
     small_t_fused_lds_h = small_t_fused and _can_use_fused_lds_h(
         ctx.model_dim,
@@ -9566,8 +9565,6 @@ def run_grand_moe_pipeline(
             and (l_rows > 0)
             and (ctx.num_experts_total <= _msf.MAX_EXPERTS)
         )
-    if use_direct_p2p:
-        ctx.ensure_direct_comb_ipc()
 
     r13_all = _r13_all_default()
     req_g_exp = _parse_disp_grp_env()
@@ -9606,7 +9603,7 @@ def run_grand_moe_pipeline(
         and (not dense_mode)
         and (l_rows > 0)
         and (ctx.num_experts_total <= _msf.MAX_EXPERTS)
-        and (x.dtype == torch.bfloat16)
+        and x_is_bf16
     )
 
     req_sm_mode = os.environ.get("GRAND_MOE_SMALL_M_MODE", "auto").strip()
@@ -9721,14 +9718,243 @@ def run_grand_moe_pipeline(
         small_m_mode=eff_sm_mode,
         nonsp_ag_mode=eff_nonsp_ag_mode,
     )
+    return key, use_direct_p2p, dense_mode, g_exp, use_par_prologue
+
+
+def _preload_bundle(
+    bundle: dict,
+    key: PipelineKey,
+    stream,
+    *,
+    include_nonsp_fused: bool = False,
+) -> None:
+    """Compile and eagerly load active FlyDSL launchers in ``bundle`` without launching."""
+    names = ["build_tile_meta", "small_t_grandpipe", "grandpipe"]
+    if key.ep_size > 1 and (not key.direct_p2p_combine) and (not key.input_sp):
+        names.append("compact_ep_route")
+    if include_nonsp_fused:
+        names.append("nonsp_fused_preamble")
+    if key.input_sp and (key.tp_size * key.ep_size) > 1:
+        names.extend(
+            [
+                "wait_prev_epoch",
+                "disp_ag",
+                "disp_unpack_meta",
+                "ep_pack",
+                "ep_quant_pack",
+                "ep_cnt_exch",
+                "ep_send_sdma",
+                "ep_send_merged",
+                "ep_pack_plan_par",
+                "ep_qp_meta_small",
+                "ep_qp_meta_large",
+                "ep_qp_g0",
+                "ep_qp_meta_g",
+            ]
+        )
+    for name in names:
+        fn = bundle.get(name)
+        preload_def = getattr(fn, "preload_default", None)
+        if callable(preload_def):
+            preload_def(stream=stream)
+
+
+def precompile_grand_moe_pipelines(
+    ctx,
+    specs: list[dict] | tuple[dict, ...],
+    *,
+    device: torch.device | int | None = None,
+) -> list[PipelineKey]:
+    """Precompile and eagerly load all unique ``PipelineKey`` bundles across ``specs``.
+
+    When ``ctx.world > 1`` and ``ctx.group`` is initialized, distinct cold keys are compiled in
+    parallel across ranks (round-robin), synchronized via ``dist.barrier(ctx.group)``, and then
+    loaded from the shared FlyDSL disk cache on the remaining ranks so live serving hits zero
+    mid-run compile stalls.
+    """
+    import gc
+
+    keys: list[PipelineKey] = []
+    seen: set[PipelineKey] = set()
+    include_nonsp_fused_by_key: dict[PipelineKey, bool] = {}
+    need_dp2p_ipc = False
+
+    for spec in specs:
+        tok_counts = spec.get("token_counts") or default_precompile_token_counts()
+        is_guinterleave = (
+            spec.get("is_guinterleave")
+            if "is_guinterleave" in spec
+            else (spec.get("gate_mode", "separated") == "interleave")
+        )
+        for t_val in tok_counts:
+            t_int = int(t_val)
+            if t_int <= 0:
+                continue
+            key, use_dp2p, _, _, _ = select_pipeline_key(
+                ctx,
+                t_global=t_int,
+                input_sp=bool(spec.get("input_sp", False)),
+                output_sp=bool(spec.get("output_sp", False)),
+                a_dtype=str(spec.get("a_dtype", "fp8")),
+                w1_dtype=str(spec.get("w1_dtype", spec.get("a_dtype", "fp8"))),
+                h_dtype=str(spec.get("h_dtype", "fp4")),
+                w2_dtype=str(
+                    spec.get(
+                        "w2_dtype", spec.get("w1_dtype", spec.get("a_dtype", "fp8"))
+                    )
+                ),
+                p_dtype=str(spec.get("p_dtype", "fp8")),
+                wire_format=str(spec.get("wire_format", "int4")),
+                act=str(spec.get("act", "situ_glu")),
+                situ_beta1=float(spec.get("situ_beta1", 4.0)),
+                situ_beta2=float(spec.get("situ_beta2", 25.0)),
+                epi_mode=str(spec.get("epi_mode", "raw_bf16")),
+                out_dtype=str(spec.get("out_dtype", "bf16")),
+                unit_offset_norm=bool(spec.get("unit_offset_norm", False)),
+                is_guinterleave=bool(is_guinterleave),
+                x_is_bf16=bool(spec.get("x_is_bf16", True)),
+            )
+            if use_dp2p:
+                need_dp2p_ipc = True
+            if t_int <= 256 and not key.input_sp:
+                include_nonsp_fused_by_key[key] = True
+            if key not in seen:
+                seen.add(key)
+                keys.append(key)
+
+    if not keys:
+        return []
+    if need_dp2p_ipc:
+        ctx.ensure_direct_comb_ipc()
+
+    target_dev = (
+        ctx.device
+        if device is None
+        else (torch.device("cuda", device) if isinstance(device, int) else device)
+    )
+    cur_stream = _ts.current_stream_arg(target_dev)
+    world = ctx.world
+    rank = ctx.rank
+    distributed = (
+        (world > 1)
+        and (ctx.group is not None)
+        and dist.is_initialized()
+        and (not torch.cuda.is_current_stream_capturing())
+    )
+
+    if distributed:
+        own_keys = [k for i, k in enumerate(keys) if (i % world) == rank]
+        own_set = set(own_keys)
+        for key in own_keys:
+            bundle = get_compiled_pipeline(key)
+            _preload_bundle(
+                bundle,
+                key,
+                cur_stream,
+                include_nonsp_fused=include_nonsp_fused_by_key.get(key, False),
+            )
+        dist.barrier(group=ctx.group)
+        for key in keys:
+            if key in own_set:
+                continue
+            bundle = get_compiled_pipeline(key)
+            _preload_bundle(
+                bundle,
+                key,
+                cur_stream,
+                include_nonsp_fused=include_nonsp_fused_by_key.get(key, False),
+            )
+        gc.collect()
+        dist.barrier(group=ctx.group)
+    else:
+        for key in keys:
+            bundle = get_compiled_pipeline(key)
+            _preload_bundle(
+                bundle,
+                key,
+                cur_stream,
+                include_nonsp_fused=include_nonsp_fused_by_key.get(key, False),
+            )
+        gc.collect()
+
+    return keys
+
+
+def run_grand_moe_pipeline(
+    ctx,
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    w1_scale: torch.Tensor,
+    w2_scale: torch.Tensor,
+    *,
+    t_global: int,
+    input_sp: bool,
+    output_sp: bool,
+    a_dtype: str,
+    x_scale: torch.Tensor | None,
+    h_dtype: str,
+    p_dtype: str,
+    wire_format: str,
+    act: str,
+    situ_beta1: float,
+    situ_beta2: float,
+    clamp_limit: float,
+    epi_mode: str,
+    out_dtype: str,
+    residual: torch.Tensor | None,
+    norm_weight: torch.Tensor | None,
+    eps: float,
+    unit_offset_norm: bool,
+    is_guinterleave: bool = False,
+    out: torch.Tensor,
+    residual_out: torch.Tensor | None,
+    out_scale: torch.Tensor | None,
+) -> None:
+    """Execute full Grand MoE WP-A..E pipeline (100% stream-aware, zero host sync)."""
+    world = ctx.world
+    rank = ctx.rank
+    l_rows = cl.sp_owner_rows(t_global, world)
+    valid_owner_rows = (
+        x.shape[0] if input_sp else max(0, min(l_rows, t_global - rank * l_rows))
+    )
+    valid_rows_per_rank = x.shape[0] if input_sp else -1
+
+    w1_dtype = "fp8" if w1.dtype == torch.float8_e4m3fn else "fp4"
+    w2_dtype = "fp8" if w2.dtype == torch.float8_e4m3fn else "fp4"
+
+    key, use_direct_p2p, dense_mode, g_exp, use_par_prologue = select_pipeline_key(
+        ctx,
+        t_global=t_global,
+        input_sp=input_sp,
+        output_sp=output_sp,
+        a_dtype=a_dtype,
+        w1_dtype=w1_dtype,
+        h_dtype=h_dtype,
+        w2_dtype=w2_dtype,
+        p_dtype=p_dtype,
+        wire_format=wire_format,
+        act=act,
+        situ_beta1=situ_beta1,
+        situ_beta2=situ_beta2,
+        epi_mode=epi_mode,
+        out_dtype=out_dtype,
+        unit_offset_norm=unit_offset_norm,
+        is_guinterleave=is_guinterleave,
+        x_is_bf16=(x.dtype == torch.bfloat16),
+    )
+    if use_direct_p2p:
+        ctx.ensure_direct_comb_ipc()
+
     cold_miss = key not in _PIPELINE_CACHE
     bundle = get_compiled_pipeline(key)
     cur_stream = _ts.current_stream_arg(x.device)
 
-    # Synchronize ranks after cold-compiling the heavy GrandPipe kernel so multi-second
-    # per-rank LLVM compile skew cannot trip DEFAULT_TIMEOUT_TICKS (~2 s) on the first
-    # cross-rank transition (e.g. first SP step after non-SP). Never runs on warm calls
-    # or during CUDAGraph capture.
+    # Synchronize ranks after cold-compiling a new PipelineKey bundle so multi-second
+    # per-rank LLVM compile skew cannot cause peer-wait stalls on cross-rank transitions.
+    # Never runs on warm calls or during CUDAGraph capture.
     if (
         cold_miss
         and (world > 1)
@@ -9736,10 +9962,12 @@ def run_grand_moe_pipeline(
         and dist.is_initialized()
         and (not torch.cuda.is_current_stream_capturing())
     ):
-        gp_fn = bundle.get("small_t_grandpipe") or bundle.get("grandpipe")
-        preload_fn = getattr(gp_fn, "preload", None)
-        if callable(preload_fn):
-            preload_fn(0, stream=cur_stream)
+        _preload_bundle(
+            bundle,
+            key,
+            cur_stream,
+            include_nonsp_fused=(not input_sp and t_global <= 256),
+        )
         dist.barrier(group=ctx.group)
 
     use_nonsp_fused_pre = (

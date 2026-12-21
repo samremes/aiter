@@ -829,7 +829,24 @@ def fast_launcher(exe):
         except TypeError:
             cf = _ts._preload_compiled(exe, *full_args)
         if callable(cf):
+            keepalive = getattr(cf, "_keepalive", None)
+            if keepalive is not None and hasattr(keepalive, "_get_func_exe"):
+                keepalive._get_func_exe()
             exe._cf = cf
 
+    def _preload_default(stream=None):
+        if getattr(exe, "_cf", None) is not None:
+            return
+        dummy_args = []
+        for p in params[:n_non_stream]:
+            ann = p.annotation
+            ann_s = str(ann)
+            if ann is float or ann is fx.Float32 or "Float" in ann_s:
+                dummy_args.append(0.0)
+            else:
+                dummy_args.append(0)
+        _preload(*dummy_args, stream=stream)
+
     _call.preload = _preload
+    _call.preload_default = _preload_default
     return _call
